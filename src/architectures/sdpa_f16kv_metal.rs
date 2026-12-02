@@ -54,19 +54,22 @@ template <int D>
   threadgroup float max_scores[BN];
   threadgroup float sum_exp_scores[BN];
 
-  const int block_idx = tid.z;
-  const int head_idx = tid.y;
-  const int batch = tid.x;
-  const int kv_head_idx = head_idx / gqa_factor;
-  const int row = batch * q_heads + head_idx;
-  queries += row * D + simd_lid * elem_per_thread;
-  keys += batch * k_batch_stride + kv_head_idx * k_head_stride
-      + (block_idx * BN + simd_gid) * D + simd_lid * elem_per_thread;
-  values += batch * v_batch_stride + kv_head_idx * v_head_stride
-      + (block_idx * BN + simd_gid) * D + simd_lid * elem_per_thread;
-  out += row * BLOCKS * D + block_idx * D + simd_lid * elem_per_thread;
-  sums += row * BLOCKS + block_idx;
-  maxs += row * BLOCKS + block_idx;
+  const ulong block_idx = ulong(tid.z);
+  const ulong head_idx = ulong(tid.y);
+  const ulong batch = ulong(tid.x);
+  const ulong kv_head_idx = head_idx / ulong(gqa_factor);
+  const ulong row = batch * ulong(q_heads) + head_idx;
+  queries += row * ulong(D) + ulong(simd_lid) * ulong(elem_per_thread);
+  keys += batch * ulong(k_batch_stride) + kv_head_idx * ulong(k_head_stride)
+      + (block_idx * ulong(BN) + ulong(simd_gid)) * ulong(D)
+      + ulong(simd_lid) * ulong(elem_per_thread);
+  values += batch * ulong(v_batch_stride) + kv_head_idx * ulong(v_head_stride)
+      + (block_idx * ulong(BN) + ulong(simd_gid)) * ulong(D)
+      + ulong(simd_lid) * ulong(elem_per_thread);
+  out += row * ulong(BLOCKS) * ulong(D) + block_idx * ulong(D)
+      + ulong(simd_lid) * ulong(elem_per_thread);
+  sums += row * ulong(BLOCKS) + block_idx;
+  maxs += row * ulong(BLOCKS) + block_idx;
 
   // Keep the query's half rounding, as the widened-cache path does.
   for (int i = 0; i < elem_per_thread; i++) {
@@ -74,24 +77,26 @@ template <int D>
     o[i] = 0;
   }
 
-  float max_score = -1e9;
-  float sum_exp_score = 0;
-  for (int i = block_idx * BN + simd_gid; i < N; i += BLOCKS * BN) {
-    float score = 0;
+  bool has_score = false;
+  float max_score = 0.0f;
+  float sum_exp_score = 0.0f;
+  for (int i = int(tid.z) * BN + int(simd_gid); i < N; i += BLOCKS * BN) {
+    float score = 0.0f;
     for (int j = 0; j < elem_per_thread; j++) {
       score += q[j] * float(keys[j]);
     }
     score = simd_sum(score);
-    const float new_max = max(max_score, score);
-    const float factor = fast::exp(max_score - new_max);
+    const float new_max = has_score ? max(max_score, score) : score;
+    const float factor = has_score ? fast::exp(max_score - new_max) : 0.0f;
     const float exp_score = fast::exp(score - new_max);
     max_score = new_max;
+    has_score = true;
     sum_exp_score = sum_exp_score * factor + exp_score;
     for (int j = 0; j < elem_per_thread; j++) {
       o[j] = o[j] * factor + exp_score * float(values[j]);
     }
-    keys += BLOCKS * stride;
-    values += BLOCKS * stride;
+    keys += ulong(BLOCKS) * ulong(stride);
+    values += ulong(BLOCKS) * ulong(stride);
   }
 
   if (simd_lid == 0) {
@@ -99,17 +104,19 @@ template <int D>
     sum_exp_scores[simd_gid] = sum_exp_score;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  max_score = (simd_lid < BN) ? max_scores[simd_lid] : -1e9;
-  const float new_max = simd_max(max_score);
-  const float factor = fast::exp(max_score - new_max);
-  sum_exp_score = (simd_lid < BN) ? sum_exp_scores[simd_lid] : 0;
-  sum_exp_score = simd_sum(sum_exp_score * factor);
-  if (simd_gid == 0) {
-    sums[0] = sum_exp_score;
-    maxs[0] = new_max;
+  const float my_sum = (simd_lid < BN) ? sum_exp_scores[simd_lid] : 0.0f;
+  const float my_max = (my_sum > 0.0f) ? max_scores[simd_lid] : -INFINITY;
+  const float new_max = simd_max(my_max);
+  const float factor = (my_sum > 0.0f) ? fast::exp(my_max - new_max) : 0.0f;
+  const float total_sum = simd_sum(my_sum * factor);
+  if (simd_gid == 0 && simd_lid == 0) {
+    sums[0] = total_sum;
+    maxs[0] = (total_sum > 0.0f) ? new_max : 0.0f;
   }
+  const float sg_scale = (sum_exp_scores[simd_gid] > 0.0f)
+      ? fast::exp(max_scores[simd_gid] - new_max) : 0.0f;
   for (int i = 0; i < elem_per_thread; i++) {
-    outputs[simd_lid * BN + simd_gid] = o[i] * fast::exp(max_scores[simd_gid] - new_max);
+    outputs[simd_lid * BN + simd_gid] = o[i] * sg_scale;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_gid == 0) {
       float output = outputs[simd_lid * BN];
@@ -138,16 +145,19 @@ template <int D>
   float o[elem_per_thread];
   threadgroup float outputs[BN * BD];
 
-  const int row = tid.y;
-  partials += row * BLOCKS * D + simd_gid * D + simd_lid * elem_per_thread;
-  sums += row * BLOCKS;
-  maxs += row * BLOCKS;
-  out += row * D + simd_gid * elem_per_thread;
+  const ulong row = ulong(tid.y);
+  partials += (row * ulong(BLOCKS) + ulong(simd_gid)) * ulong(D)
+      + ulong(simd_lid) * ulong(elem_per_thread);
+  sums += row * ulong(BLOCKS);
+  maxs += row * ulong(BLOCKS);
+  out += row * ulong(D) + ulong(simd_gid) * ulong(elem_per_thread);
 
-  const float max_score = maxs[simd_lid];
-  const float new_max = simd_max(max_score);
-  const float factor = fast::exp(max_score - new_max);
-  const float sum_exp_score = simd_sum(sums[simd_lid] * factor);
+  const float my_sum = sums[simd_lid];
+  const float my_max = (my_sum > 0.0f) ? maxs[simd_lid] : -INFINITY;
+  const float new_max = simd_max(my_max);
+  const float factor = (my_sum > 0.0f) ? fast::exp(my_max - new_max) : 0.0f;
+  const float sum_exp_score = simd_sum(my_sum * factor);
+  const float inv_sum = (sum_exp_score > 0.0f) ? (1.0f / sum_exp_score) : 0.0f;
 
   for (int i = 0; i < elem_per_thread; i++) {
     o[i] = partials[i];
@@ -155,7 +165,7 @@ template <int D>
   for (int i = 0; i < elem_per_thread; i++) {
     outputs[simd_lid * BD + simd_gid] = o[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
+    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) * inv_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (simd_lid == 0) {
@@ -220,16 +230,21 @@ kernel void dinf_sdpa_f16kv_prefill(
   const int batch = int(group.z);
   const int kv_head = head / gqa_factor;
   const int offset = kv_len - q_len;
+  const ulong u_batch = ulong(batch);
+  const ulong u_head = ulong(head);
+  const ulong u_kv_head = ulong(kv_head);
+  const ulong u_q_heads = ulong(q_heads);
+  const ulong u_q_len = ulong(q_len);
 
   // Device tensors; the tensor ops bound partial tiles by these extents.
   auto q_tensor = tensor(
-      queries + ((batch * q_heads + head) * q_len) * D,
+      queries + ((u_batch * u_q_heads + u_head) * u_q_len) * ulong(D),
       dextents<int32_t, 2>(D, q_len), array<int, 2>({1, D}));
   auto k_tensor = tensor(
-      keys + batch * k_batch_stride + kv_head * k_head_stride,
+      keys + u_batch * ulong(k_batch_stride) + u_kv_head * ulong(k_head_stride),
       dextents<int32_t, 2>(D, kv_len), array<int, 2>({1, D}));
   auto v_tensor = tensor(
-      values + batch * v_batch_stride + kv_head * v_head_stride,
+      values + u_batch * ulong(v_batch_stride) + u_kv_head * ulong(v_head_stride),
       dextents<int32_t, 2>(D, kv_len), array<int, 2>({1, D}));
   auto p_tensor = tensor(p_tile, dextents<int32_t, 2>(BK, BQ));
   auto s_out = tensor(s_tile, dextents<int32_t, 2>(BK, BQ));
@@ -252,7 +267,7 @@ kernel void dinf_sdpa_f16kv_prefill(
   const int tile_end = min(kv_len, offset + min(q_start + BQ, q_len));
   float o[COLS];
   for (int c = 0; c < COLS; ++c) o[c] = 0.0f;
-  float m = -INFINITY;
+  float m = 0.0f;
   float l = 0.0f;
 
   for (int k_start = 0; k_start < tile_end; k_start += BK) {
@@ -266,22 +281,33 @@ kernel void dinf_sdpa_f16kv_prefill(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float scores[SCORES];
-    float tile_max = -INFINITY;
+    bool valid[SCORES];
+    float tile_max = 0.0f;
+    uint tile_any = 0u;
     for (int j = 0; j < SCORES; ++j) {
       const int col = sub * SCORES + j;
-      const float value = k_start + col < visible_end
-          ? s_tile[row * BK + col] * scale : -INFINITY;
+      valid[j] = (q_row < q_len) && (k_start + col < visible_end);
+      const float value = valid[j] ? s_tile[row * BK + col] * scale : 0.0f;
       scores[j] = value;
-      tile_max = max(tile_max, value);
+      if (valid[j]) {
+        tile_max = tile_any != 0u ? max(tile_max, value) : value;
+        tile_any = 1u;
+      }
     }
     for (ushort width = ROW_THREADS / 2; width > 0; width /= 2) {
-      tile_max = max(tile_max, simd_shuffle_xor(tile_max, width));
+      const float other_max = simd_shuffle_xor(tile_max, width);
+      const uint other_any = simd_shuffle_xor(tile_any, width);
+      if (other_any != 0u) {
+        tile_max = tile_any != 0u ? max(tile_max, other_max) : other_max;
+        tile_any = 1u;
+      }
     }
-    const float new_m = max(m, tile_max);
-    const float alpha = new_m == -INFINITY ? 1.0f : exp(m - new_m);
+    const bool had_valid = (l > 0.0f);
+    const float new_m = tile_any != 0u ? (had_valid ? max(m, tile_max) : tile_max) : m;
+    const float alpha = had_valid ? (tile_any != 0u ? exp(m - new_m) : 1.0f) : 0.0f;
     float partial = 0.0f;
     for (int j = 0; j < SCORES; ++j) {
-      const float p = scores[j] == -INFINITY ? 0.0f : exp(scores[j] - new_m);
+      const float p = valid[j] ? exp(scores[j] - new_m) : 0.0f;
       partial += p;
       p_tile[row * BK + sub * SCORES + j] = p;
     }
@@ -306,8 +332,9 @@ kernel void dinf_sdpa_f16kv_prefill(
   if (q_row < q_len) {
     // Token-major output [batch, q_len, heads, D]: the caller's head-merge
     // layout becomes a view instead of a copy.
-    device float* o_row = out + ((batch * q_len + q_row) * q_heads + head) * D;
-    const float inv = 1.0f / l;
+    device float* o_row =
+        out + ((u_batch * u_q_len + ulong(q_row)) * u_q_heads + u_head) * ulong(D);
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
     for (int c = 0; c < COLS; ++c) o_row[sub * COLS + c] = o[c] * inv;
   }
 }
@@ -322,13 +349,16 @@ static PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeli
     OnceLock::new();
 
 fn pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<ComputePipeline> {
+    use objc2_metal::{MTLCompileOptions, MTLMathMode};
     let cache = PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(pipeline) = cache.lock().unwrap().get(&(device.id(), name)) {
         return Ok(pipeline.clone());
     }
+    let options = MTLCompileOptions::new();
+    options.setMathMode(MTLMathMode::Safe);
     let library = device
         .metal_device()
-        .new_library_with_source(SDPA_F16KV_MSL, None)
+        .new_library_with_source(SDPA_F16KV_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let function = library
         .get_function(name, None)
@@ -370,7 +400,9 @@ pub(crate) fn try_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Resu
     }
     let (batch, q_heads, q_seq, head_dim) = q.dims4()?;
     let (k_batch, kv_heads, kv_seq, k_dim) = k.dims4()?;
-    if q_seq != 1
+    if batch == 0
+        || q_heads == 0
+        || q_seq != 1
         || kv_seq == 0
         || k.dims4()? != v.dims4()?
         || k_batch != batch
@@ -378,6 +410,13 @@ pub(crate) fn try_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Resu
         || kv_heads == 0
         || !q_heads.is_multiple_of(kv_heads)
         || kernel_names(head_dim).is_none()
+        || i32::try_from(q_heads / kv_heads).is_err()
+        || i32::try_from(kv_seq).is_err()
+        || i32::try_from(q_heads).is_err()
+        || u32::try_from(k.stride()[0]).is_err()
+        || u32::try_from(k.stride()[1]).is_err()
+        || u32::try_from(v.stride()[0]).is_err()
+        || u32::try_from(v.stride()[1]).is_err()
     {
         return Ok(None);
     }
@@ -454,52 +493,79 @@ impl CustomOp3 for DecodeSdpa {
                 candle_core::Error::Msg("decode attention geometry exceeds u32".into())
             })
         };
-        let rows = batch * q_heads;
+        let to_i32 = |value: usize| {
+            i32::try_from(value).map_err(|_| {
+                candle_core::Error::Msg("decode attention geometry exceeds i32".into())
+            })
+        };
+        let rows = batch
+            .checked_mul(q_heads)
+            .ok_or_else(|| candle_core::Error::Msg("decode attention row count overflow".into()))?;
+        let partial_elems = rows
+            .checked_mul(BLOCKS)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("decode attention partial buffer overflow".into())
+            })?;
+        let stat_elems = rows.checked_mul(BLOCKS).ok_or_else(|| {
+            candle_core::Error::Msg("decode attention stats buffer overflow".into())
+        })?;
+        let out_elems = rows.checked_mul(head_dim).ok_or_else(|| {
+            candle_core::Error::Msg("decode attention output buffer overflow".into())
+        })?;
         let device = q.device();
         let partials = device
             .new_buffer_builder()
-            .with_size_for(rows * BLOCKS * head_dim, DType::F32)
+            .with_size_for(partial_elems, DType::F32)
             .with_label("dinf-sdpa-f16kv-partials")
             .build()?;
         let sums = device
             .new_buffer_builder()
-            .with_size_for(rows * BLOCKS, DType::F32)
+            .with_size_for(stat_elems, DType::F32)
             .with_label("dinf-sdpa-f16kv-sums")
             .build()?;
         let maxs = device
             .new_buffer_builder()
-            .with_size_for(rows * BLOCKS, DType::F32)
+            .with_size_for(stat_elems, DType::F32)
             .with_label("dinf-sdpa-f16kv-maxs")
             .build()?;
         let output = device
             .new_buffer_builder()
-            .with_size_for(rows * head_dim, DType::F32)
+            .with_size_for(out_elems, DType::F32)
             .with_label("dinf-sdpa-f16kv-output")
             .build()?;
         let f16 = DType::F16.size_in_bytes();
+        let q_offset_bytes = q_layout
+            .start_offset()
+            .checked_mul(DType::F32.size_in_bytes())
+            .ok_or_else(|| candle_core::Error::Msg("decode query byte offset overflow".into()))?;
+        let k_offset_bytes = k_layout
+            .start_offset()
+            .checked_mul(f16)
+            .ok_or_else(|| candle_core::Error::Msg("decode key byte offset overflow".into()))?;
+        let v_offset_bytes = v_layout
+            .start_offset()
+            .checked_mul(f16)
+            .ok_or_else(|| candle_core::Error::Msg("decode value byte offset overflow".into()))?;
         {
             let pipeline = pipeline(device, pass1_name)?;
             let encoder = device.command_encoder()?;
             encoder.set_label("dinf-sdpa-f16kv-pass1");
             encoder.set_compute_pipeline_state(&pipeline);
             let e: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
-            e.set_input_buffer(
-                0,
-                Some(q.buffer()),
-                q_layout.start_offset() * DType::F32.size_in_bytes(),
-            );
-            e.set_input_buffer(1, Some(k.buffer()), k_layout.start_offset() * f16);
-            e.set_input_buffer(2, Some(v.buffer()), v_layout.start_offset() * f16);
+            e.set_input_buffer(0, Some(q.buffer()), q_offset_bytes);
+            e.set_input_buffer(1, Some(k.buffer()), k_offset_bytes);
+            e.set_input_buffer(2, Some(v.buffer()), v_offset_bytes);
             e.set_output_buffer(3, Some(&partials), 0);
             e.set_output_buffer(4, Some(&sums), 0);
             e.set_output_buffer(5, Some(&maxs), 0);
-            e.set_bytes(6, &(to_u32(q_heads / kv_heads)? as i32));
-            e.set_bytes(7, &(to_u32(kv_seq)? as i32));
+            e.set_bytes(6, &to_i32(q_heads / kv_heads)?);
+            e.set_bytes(7, &to_i32(kv_seq)?);
             e.set_bytes(8, &to_u32(self.k_strides[1])?);
             e.set_bytes(9, &to_u32(self.v_strides[1])?);
             e.set_bytes(10, &to_u32(self.k_strides[0])?);
             e.set_bytes(11, &to_u32(self.v_strides[0])?);
-            e.set_bytes(12, &(to_u32(q_heads)? as i32));
+            e.set_bytes(12, &to_i32(q_heads)?);
             e.set_bytes(13, &self.scale);
             e.dispatch_thread_groups(
                 objc2_metal::MTLSize {
@@ -538,7 +604,7 @@ impl CustomOp3 for DecodeSdpa {
             );
         }
         Ok((
-            MetalStorage::new(output, device.clone(), rows * head_dim, DType::F32),
+            MetalStorage::new(output, device.clone(), out_elems, DType::F32),
             Shape::from((batch, q_heads, 1, head_dim)),
         ))
     }
@@ -548,7 +614,7 @@ fn prefill_pipeline(
     device: &candle_core::MetalDevice,
     name: &'static str,
 ) -> Result<ComputePipeline> {
-    use objc2_metal::{MTLCompileOptions, MTLLanguageVersion};
+    use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLMathMode};
     static PREFILL: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
         OnceLock::new();
     let cache = PREFILL.get_or_init(|| Mutex::new(HashMap::new()));
@@ -557,6 +623,7 @@ fn prefill_pipeline(
     }
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    options.setMathMode(MTLMathMode::Safe);
     let library = device
         .metal_device()
         .new_library_with_source(SDPA_F16KV_PREFILL_MSL, Some(&options))
@@ -606,7 +673,9 @@ pub(crate) fn try_prefill(
     }
     let (batch, q_heads, q_len, head_dim) = q.dims4()?;
     let (k_batch, kv_heads, kv_len, k_dim) = k.dims4()?;
-    if q_len == 0
+    if batch == 0
+        || q_heads == 0
+        || q_len == 0
         || kv_len < q_len
         || k.dims4()? != v.dims4()?
         || k_batch != batch
@@ -614,6 +683,14 @@ pub(crate) fn try_prefill(
         || kv_heads == 0
         || !q_heads.is_multiple_of(kv_heads)
         || !matches!(head_dim, 64 | 128)
+        || i32::try_from(q_heads / kv_heads).is_err()
+        || i32::try_from(q_len).is_err()
+        || i32::try_from(kv_len).is_err()
+        || i32::try_from(q_heads).is_err()
+        || u32::try_from(k.stride()[0]).is_err()
+        || u32::try_from(k.stride()[1]).is_err()
+        || u32::try_from(v.stride()[0]).is_err()
+        || u32::try_from(v.stride()[1]).is_err()
     {
         return Ok(None);
     }
@@ -695,7 +772,18 @@ impl CustomOp3 for PrefillSdpa {
                 candle_core::Error::Msg("prefill attention geometry exceeds u32".into())
             })
         };
-        let elements = batch * q_heads * q_len * head_dim;
+        let to_i32 = |value: usize| {
+            i32::try_from(value).map_err(|_| {
+                candle_core::Error::Msg("prefill attention geometry exceeds i32".into())
+            })
+        };
+        let elements = batch
+            .checked_mul(q_heads)
+            .and_then(|v| v.checked_mul(q_len))
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("prefill attention output buffer overflow".into())
+            })?;
         let device = q.device();
         let output = device
             .new_buffer_builder()
@@ -708,18 +796,30 @@ impl CustomOp3 for PrefillSdpa {
         encoder.set_compute_pipeline_state(&pipeline);
         let e: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
         let f16 = DType::F16.size_in_bytes();
-        e.set_input_buffer(0, Some(q.buffer()), q_layout.start_offset() * f16);
-        e.set_input_buffer(1, Some(k.buffer()), k_layout.start_offset() * f16);
-        e.set_input_buffer(2, Some(v.buffer()), v_layout.start_offset() * f16);
+        let q_offset_bytes = q_layout
+            .start_offset()
+            .checked_mul(f16)
+            .ok_or_else(|| candle_core::Error::Msg("prefill query byte offset overflow".into()))?;
+        let k_offset_bytes = k_layout
+            .start_offset()
+            .checked_mul(f16)
+            .ok_or_else(|| candle_core::Error::Msg("prefill key byte offset overflow".into()))?;
+        let v_offset_bytes = v_layout
+            .start_offset()
+            .checked_mul(f16)
+            .ok_or_else(|| candle_core::Error::Msg("prefill value byte offset overflow".into()))?;
+        e.set_input_buffer(0, Some(q.buffer()), q_offset_bytes);
+        e.set_input_buffer(1, Some(k.buffer()), k_offset_bytes);
+        e.set_input_buffer(2, Some(v.buffer()), v_offset_bytes);
         e.set_output_buffer(3, Some(&output), 0);
-        e.set_bytes(4, &(to_u32(q_heads / kv_heads)? as i32));
-        e.set_bytes(5, &(to_u32(q_len)? as i32));
-        e.set_bytes(6, &(to_u32(kv_len)? as i32));
+        e.set_bytes(4, &to_i32(q_heads / kv_heads)?);
+        e.set_bytes(5, &to_i32(q_len)?);
+        e.set_bytes(6, &to_i32(kv_len)?);
         e.set_bytes(7, &to_u32(self.k_strides[1])?);
         e.set_bytes(8, &to_u32(self.v_strides[1])?);
         e.set_bytes(9, &to_u32(self.k_strides[0])?);
         e.set_bytes(10, &to_u32(self.v_strides[0])?);
-        e.set_bytes(11, &(to_u32(q_heads)? as i32));
+        e.set_bytes(11, &to_i32(q_heads)?);
         e.set_bytes(12, &self.scale);
         // Scores in float, P in half, the P V tile in float (32 query rows).
         let shared = 32 * 32 * 4 + 32 * 32 * 4 + 32 * head_dim * 4;
@@ -816,7 +916,8 @@ template <int D>
     o[i] = 0.0f;
   }
 
-  float max_score = -INFINITY;
+  float max_score = 0.0f;
+  bool has_score = false;
   float sum_exp_score = 0.0f;
   for (int i = block_idx * BN + int(simd_gid); i < N; i += Q8_BLOCKS * BN) {
     const device uchar* k_rec = k_base + ulong(i) * record_bytes;
@@ -838,10 +939,11 @@ template <int D>
     }
     score = simd_sum(score) * k_scale;
 
-    const float new_max = max(max_score, score);
-    const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+    const float new_max = has_score ? max(max_score, score) : score;
+    const float factor = has_score ? fast::exp(max_score - new_max) : 0.0f;
     const float exp_score = fast::exp(score - new_max);
     max_score = new_max;
+    has_score = true;
     sum_exp_score = sum_exp_score * factor + exp_score;
 
     const float v_norm = *reinterpret_cast<const device float*>(v_rec + D);
@@ -1028,7 +1130,7 @@ template <int D>
   for (int c = 0; c < COLS; ++c) {
     o[c] = 0.0f;
   }
-  float m = -INFINITY;
+  float m = 0.0f;
   float l = 0.0f;
 
   const float k_factor = p.scale * inv_scale_sqrt_d;
@@ -1111,26 +1213,35 @@ template <int D>
 
     // Phase 2: Online softmax over the 32 keys; fold v_scales into P in place.
     float scores[4];
-    float tile_max = -INFINITY;
+    bool valid[4];
+    float tile_max = 0.0f;
+    uint tile_any = 0u;
     for (int j = 0; j < 4; ++j) {
       const int col = c4 + j;
-      const bool valid = (q_row < q_len) && (kb + col < visible_end);
-      const float val = valid ? (s_tile[row * BK + col] * k_scales[col]) : -INFINITY;
+      valid[j] = (q_row < q_len) && (kb + col < visible_end);
+      const float val = valid[j] ? (s_tile[row * BK + col] * k_scales[col]) : 0.0f;
       scores[j] = val;
-      tile_max = max(tile_max, val);
+      if (valid[j]) {
+        tile_max = tile_any != 0u ? max(tile_max, val) : val;
+        tile_any = 1u;
+      }
     }
-    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
-    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
-    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+    for (ushort width = 4; width > 0; width >>= 1) {
+      const float other_max = simd_shuffle_xor(tile_max, width);
+      const uint other_any = simd_shuffle_xor(tile_any, width);
+      if (other_any != 0u) {
+        tile_max = tile_any != 0u ? max(tile_max, other_max) : other_max;
+        tile_any = 1u;
+      }
+    }
 
-    const float new_m = max(m, tile_max);
-    const float alpha = (m == -INFINITY || tile_max == -INFINITY)
-        ? (m == -INFINITY ? 0.0f : 1.0f)
-        : exp(m - new_m);
+    const bool had_valid = (l > 0.0f);
+    const float new_m = tile_any != 0u ? (had_valid ? max(m, tile_max) : tile_max) : m;
+    const float alpha = had_valid ? (tile_any != 0u ? exp(m - new_m) : 1.0f) : 0.0f;
     float partial = 0.0f;
     for (int j = 0; j < 4; ++j) {
       const int col = c4 + j;
-      const float prob = (scores[j] == -INFINITY) ? 0.0f : exp(scores[j] - new_m);
+      const float prob = valid[j] ? exp(scores[j] - new_m) : 0.0f;
       partial += prob;
       s_tile[row * BK + col] = prob * v_scales[col];
     }
@@ -1232,10 +1343,12 @@ template <int D>
   const ulong row = ulong(index) / ulong(dim);
   const ulong d = ulong(index) % ulong(dim);
   const device float2* stats = row_stats + row * ulong(splits);
-  float row_max = -INFINITY;
+  float row_max = 0.0f;
+  bool has_row_max = false;
   for (uint s = 0; s < splits; ++s) {
     if (stats[s].y > 0.0f) {
-      row_max = max(row_max, stats[s].x);
+      row_max = has_row_max ? max(row_max, stats[s].x) : stats[s].x;
+      has_row_max = true;
     }
   }
   float sum = 0.0f;
@@ -1515,7 +1628,7 @@ fn q8_tensor_pipeline(
     device: &candle_core::MetalDevice,
     name: &'static str,
 ) -> Result<ComputePipeline> {
-    use objc2_metal::{MTLCompileOptions, MTLLanguageVersion};
+    use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLMathMode};
     static TENSOR: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
         OnceLock::new();
     let cache = TENSOR.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1524,6 +1637,7 @@ fn q8_tensor_pipeline(
     }
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    options.setMathMode(MTLMathMode::Safe);
     let library = device
         .metal_device()
         .new_library_with_source(SDPA_Q8KV_TENSOR_MSL, Some(&options))
@@ -1574,13 +1688,16 @@ fn q8_tensor_splits(tile_groups: usize, kv_len: usize) -> usize {
 }
 
 fn q8_pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<ComputePipeline> {
+    use objc2_metal::{MTLCompileOptions, MTLMathMode};
     let cache = Q8_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(pipeline) = cache.lock().unwrap().get(&(device.id(), name)) {
         return Ok(pipeline.clone());
     }
+    let options = MTLCompileOptions::new();
+    options.setMathMode(MTLMathMode::Safe);
     let library = device
         .metal_device()
-        .new_library_with_source(SDPA_Q8KV_MSL, None)
+        .new_library_with_source(SDPA_Q8KV_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let function = library
         .get_function(name, None)
@@ -2706,6 +2823,8 @@ mod tests {
             (24, 4, 37, 128, 256, false),
             (8, 2, 45, 99, 64, true),
             (16, 4, 37, 260, 128, true),
+            // Causal split-K shape where early query tiles have splits with zero visible keys.
+            (8, 2, 256, 287, 128, true),
             (8, 2, 17, 128, 512, true),
         ] {
             let scale = 1.0 / (head_dim as f32).sqrt();
@@ -2906,6 +3025,60 @@ mod tests {
             );
             drop(signs);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_sdpa_prefill_msl_avoids_neg_inf_sentinel_comparisons() {
+        for source in [SDPA_F16KV_PREFILL_MSL, SDPA_Q8KV_MSL] {
+            assert!(
+                !source.contains("== -INFINITY"),
+                "Metal SDPA kernel must track validity explicitly instead of comparing against -INFINITY"
+            );
+        }
+    }
+
+    #[test]
+    fn metal_f16kv_sdpa_avoids_magic_sentinel_and_32bit_offsets() -> anyhow::Result<()> {
+        assert!(
+            !SDPA_F16KV_MSL.contains("-1e9"),
+            "F16 KV decode SDPA must not use a -1e9 sentinel for softmax max"
+        );
+        assert!(SDPA_F16KV_MSL.contains("if (simd_gid == 0 && simd_lid == 0)"));
+        assert!(SDPA_F16KV_MSL.contains("sum_exp_score > 0.0f"));
+        assert!(SDPA_F16KV_MSL.contains("const ulong row ="));
+        assert!(SDPA_F16KV_PREFILL_MSL.contains("const ulong u_batch ="));
+        assert!(SDPA_F16KV_PREFILL_MSL.contains("u_batch * ulong(k_batch_stride)"));
+
+        // CPU inputs cleanly decline Metal fast paths.
+        let q = Tensor::zeros((1, 2, 1, 64), DType::F32, &Device::Cpu)?;
+        let k = Tensor::zeros((1, 2, 4, 64), DType::F16, &Device::Cpu)?;
+        let v = Tensor::zeros((1, 2, 4, 64), DType::F16, &Device::Cpu)?;
+        assert!(try_decode(&q, &k, &v, 0.125)?.is_none());
+        assert!(try_prefill(&q, &k, &v, 0.125)?.is_none());
+
+        // On Metal, verify decode handles very large negative scores (< -1e9) accurately.
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let q_big = Tensor::full(10_000.0f32, (1, 1, 1, 64), &device)?;
+        let k_neg = Tensor::full(-2_000.0f32, (1, 1, 4, 64), &device)?.to_dtype(DType::F16)?;
+        let v_vals = Tensor::from_vec(
+            (0..4 * 64)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
+                .collect::<Vec<_>>(),
+            (1, 1, 4, 64),
+            &device,
+        )?
+        .to_dtype(DType::F16)?;
+        let out = try_decode(&q_big, &k_neg, &v_vals, 1.0)?
+            .expect("Metal F16 decode runs on large negative scores")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "large negative scores must produce finite output"
+        );
         Ok(())
     }
 }

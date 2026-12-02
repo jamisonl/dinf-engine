@@ -26,23 +26,23 @@ kernel void dinf_dflash_select_path_f32(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint draft_rows = block_size - 1;
   const uint hidden_offset = 0;
-  const uint predecessor_offset = block_size * rank;
+  const uint predecessor_offset = draft_rows * rank;
   const uint successor_offset = predecessor_offset + predecessor_rows * rank;
-  const uint successor_rows = (block_size - 1) * top_k;
+  const uint successor_rows = draft_rows * top_k;
   const uint unary_offset = successor_offset + successor_rows * rank;
 
-  for (uint position = 0; position + 1 < block_size; ++position) {
+  for (uint position = 0; position < draft_rows; ++position) {
     if (tid < top_k) {
       const uint predecessor_row = position == 0
           ? 0
           : 1 + (position - 1) * top_k + selected;
       const uint successor_row = position * top_k + tid;
-      const uint hidden_row = position + 1;
-      float score = packed[unary_offset + hidden_row * top_k + tid];
+      float score = packed[unary_offset + position * top_k + tid];
       for (uint column = 0; column < rank; ++column) {
         score += packed[predecessor_offset + predecessor_row * rank + column]
-            * packed[hidden_offset + hidden_row * rank + column]
+            * packed[hidden_offset + position * rank + column]
             * packed[successor_offset + successor_row * rank + column];
       }
       scores[tid] = score;
@@ -56,7 +56,7 @@ kernel void dinf_dflash_select_path_f32(
         }
       }
       selected = best;
-      output[position] = candidates[(position + 1) * top_k + best];
+      output[position] = candidates[position * top_k + best];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -130,13 +130,14 @@ impl CustomOp2 for DFlashSelectPath {
         if self.block_size < 2 || self.top_k == 0 || self.top_k > 16 || self.rank == 0 {
             candle_core::bail!("DFlash path selection geometry differs")
         }
-        let successor_rows = (self.block_size - 1) * self.top_k;
-        let expected_packed = self.block_size * self.rank
+        let draft_rows = self.block_size - 1;
+        let successor_rows = draft_rows * self.top_k;
+        let expected_packed = draft_rows * self.rank
             + self.predecessor_rows * self.rank
             + successor_rows * self.rank
-            + self.block_size * self.top_k;
+            + draft_rows * self.top_k;
         if packed_layout.shape().elem_count() != expected_packed
-            || candidates_layout.shape().elem_count() != self.block_size * self.top_k
+            || candidates_layout.shape().elem_count() != draft_rows * self.top_k
             || self.predecessor_rows != 1 + self.block_size.saturating_sub(2) * self.top_k
         {
             candle_core::bail!("DFlash path selection input shape differs")
@@ -250,9 +251,10 @@ mod tests {
             return Ok(());
         };
         let (block_size, top_k, rank) = (8, 4, 13);
+        let draft_rows = block_size - 1;
         let predecessor_rows = 1 + (block_size - 2) * top_k;
-        let successor_rows = (block_size - 1) * top_k;
-        let hidden_values = (0..block_size * rank)
+        let successor_rows = draft_rows * top_k;
+        let hidden_values = (0..draft_rows * rank)
             .map(|index| ((index * 29 % 101) as f32 - 50.0) / 31.0)
             .collect::<Vec<_>>();
         let predecessor_values = (0..predecessor_rows * rank)
@@ -261,13 +263,13 @@ mod tests {
         let successor_values = (0..successor_rows * rank)
             .map(|index| ((index * 47 % 137) as f32 - 68.0) / 41.0)
             .collect::<Vec<_>>();
-        let unary_values = (0..block_size * top_k)
+        let unary_values = (0..draft_rows * top_k)
             .map(|index| ((index * 17 % 61) as f32 - 30.0) / 19.0)
             .collect::<Vec<_>>();
-        let candidate_values = (0..block_size * top_k)
+        let candidate_values = (0..draft_rows * top_k)
             .map(|index| (1000 + index) as u32)
             .collect::<Vec<_>>();
-        let hidden = Tensor::from_vec(hidden_values.clone(), (block_size, rank), &device)?;
+        let hidden = Tensor::from_vec(hidden_values.clone(), (draft_rows, rank), &device)?;
         let predecessors = Tensor::from_vec(
             predecessor_values.clone(),
             (predecessor_rows, rank),
@@ -275,8 +277,8 @@ mod tests {
         )?;
         let successors =
             Tensor::from_vec(successor_values.clone(), (successor_rows, rank), &device)?;
-        let unary = Tensor::from_vec(unary_values.clone(), (block_size, top_k), &device)?;
-        let candidates = Tensor::from_vec(candidate_values.clone(), (block_size, top_k), &device)?;
+        let unary = Tensor::from_vec(unary_values.clone(), (draft_rows, top_k), &device)?;
+        let candidates = Tensor::from_vec(candidate_values.clone(), (draft_rows, top_k), &device)?;
         let actual = try_select_path(
             &hidden,
             &predecessors,
@@ -290,8 +292,8 @@ mod tests {
         .to_vec1::<u32>()?;
 
         let mut selected = 0usize;
-        let mut expected = Vec::with_capacity(block_size - 1);
-        for position in 0..block_size - 1 {
+        let mut expected = Vec::with_capacity(draft_rows);
+        for position in 0..draft_rows {
             let predecessor_row = if position == 0 {
                 0
             } else {
@@ -300,11 +302,10 @@ mod tests {
             let mut scores = Vec::with_capacity(top_k);
             for candidate in 0..top_k {
                 let successor_row = position * top_k + candidate;
-                let hidden_row = position + 1;
-                let mut score = unary_values[hidden_row * top_k + candidate];
+                let mut score = unary_values[position * top_k + candidate];
                 for column in 0..rank {
                     score += predecessor_values[predecessor_row * rank + column]
-                        * hidden_values[hidden_row * rank + column]
+                        * hidden_values[position * rank + column]
                         * successor_values[successor_row * rank + column];
                 }
                 scores.push(score);
@@ -316,7 +317,7 @@ mod tests {
                     best
                 }
             });
-            expected.push(candidate_values[(position + 1) * top_k + selected]);
+            expected.push(candidate_values[position * top_k + selected]);
         }
         assert_eq!(actual, expected);
         Ok(())

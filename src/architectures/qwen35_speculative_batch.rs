@@ -133,12 +133,14 @@ impl Qwen35Stage {
                 }
                 Qwen35Block::GatedAttention(block) => {
                     let normed = block.attn_norm.forward(&hidden)?;
+                    let tight_memory = self.tight_prefill_memory.load(Ordering::Relaxed);
                     let (q, k, v) = block.input_projections.forward(
                         &normed,
                         lanes * rows,
                         false,
                         block.num_heads * block.head_dim * 2,
                         block.num_kv_heads * block.head_dim,
+                        tight_memory,
                     )?;
                     let mut outputs = Vec::with_capacity(lanes);
                     for (lane, cache) in next.iter_mut().enumerate() {
@@ -160,7 +162,13 @@ impl Qwen35Stage {
                         cache[layer] = state.map(LayerCache::Attention);
                     }
                     block
-                        .output_and_ffn(&hidden, &Tensor::cat(&outputs, 1)?, false, None)?
+                        .output_and_ffn(
+                            &hidden,
+                            &Tensor::cat(&outputs, 1)?,
+                            false,
+                            None,
+                            tight_memory,
+                        )?
                         .0
                 }
             };

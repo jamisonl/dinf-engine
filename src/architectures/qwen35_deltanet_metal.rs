@@ -8,7 +8,7 @@ use candle_core::{
     Tensor,
 };
 use candle_metal_kernels::metal::ComputePipeline;
-use objc2_metal::{MTLComputePipelineState, MTLDevice};
+use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLGPUFamily};
 
 const DELTANET_MSL: &str = concat!(
     include_str!("activation.metal"),
@@ -73,6 +73,7 @@ kernel void qwen35_conv_scan_f32(
     constant uint &seq_len          [[buffer(4)]],
     constant uint &conv_dim         [[buffer(5)]],
     constant uint &kernel_size      [[buffer(6)]],
+    device float *state_out         [[buffer(7)]],
     uint channel [[thread_position_in_grid]]) {
     if (channel >= conv_dim) {
         return;
@@ -96,9 +97,66 @@ kernel void qwen35_conv_scan_f32(
         output[token * conv_dim + channel] = value / (1.0f + exp(-value));
     }
 
-    const uint state_offset = seq_len * conv_dim + channel * kernel_size;
+    const uint state_offset = channel * kernel_size;
     for (uint k = 0; k < kernel_size; ++k) {
-        output[state_offset + k] = history[k];
+        state_out[state_offset + k] = history[k];
+    }
+}
+
+// Parallel 2D causal 1D convolution for prompt prefill: every (token, channel)
+// is independent, replacing the O(seq_len) sequential loop per channel with
+// coalesced 64-channel threadgroups and writing final conv_state on the last
+// token row.
+kernel void qwen35_conv_scan_2d_f32(
+    device const float *input       [[buffer(0)]],
+    device const float *state       [[buffer(1)]],
+    device const float *weight      [[buffer(2)]],
+    device float *output            [[buffer(3)]],
+    constant uint &seq_len          [[buffer(4)]],
+    constant uint &conv_dim         [[buffer(5)]],
+    constant uint &kernel_size      [[buffer(6)]],
+    device float *state_out         [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const uint channel = gid.x;
+    const uint token = gid.y;
+    if (channel >= conv_dim || token >= seq_len) {
+        return;
+    }
+    const uint w_off = channel * kernel_size;
+    const bool write_state = (token + 1 == seq_len);
+    float value = 0.0f;
+    for (uint k = 0; k < kernel_size; ++k) {
+        const int src = int(token) + int(k) - int(kernel_size - 1);
+        const float x = src < 0
+            ? state[w_off + uint(int(kernel_size) + src)]
+            : input[ulong(src) * ulong(conv_dim) + ulong(channel)];
+        value += x * weight[w_off + k];
+        if (write_state) {
+            state_out[w_off + k] = x;
+        }
+    }
+    output[ulong(token) * ulong(conv_dim) + ulong(channel)] =
+        value / (1.0f + exp(-value));
+}
+
+kernel void qwen35_conv_replay_f32(
+    device const float *initial_state [[buffer(0)]],
+    device const float *conv_inputs   [[buffer(1)]],
+    device float *state_out           [[buffer(2)]],
+    constant uint &conv_dim           [[buffer(3)]],
+    constant uint &kernel_size        [[buffer(4)]],
+    constant uint &replay_len         [[buffer(5)]],
+    uint channel [[thread_position_in_grid]]) {
+    if (channel >= conv_dim) {
+        return;
+    }
+    const uint state_offset = channel * kernel_size;
+    for (uint col = 0; col < kernel_size; ++col) {
+        const uint src = replay_len + col;
+        const float value = src < kernel_size
+            ? initial_state[state_offset + src]
+            : conv_inputs[(src - kernel_size) * conv_dim + channel];
+        state_out[state_offset + col] = value;
     }
 }
 
@@ -490,13 +548,17 @@ kernel void qwen35_deltanet_prefill_f32(
     device const float *beta_raw    [[buffer(3)]],
     device const float *a           [[buffer(4)]],
     device const float *dt_bias     [[buffer(5)]],
-    device float *output            [[buffer(6)]],
+    device float *y_out             [[buffer(6)]],
     constant uint &seq_len          [[buffer(7)]],
     constant uint &n_k_heads        [[buffer(8)]],
     constant uint &n_v_heads        [[buffer(9)]],
     constant uint &key_dim          [[buffer(10)]],
     constant uint &value_dim        [[buffer(11)]],
     constant uint &record_replay    [[buffer(12)]],
+    device float *state_out         [[buffer(13)]],
+    device float *keys_out          [[buffer(14)]],
+    device float *deltas_out        [[buffer(15)]],
+    device float *decays_out        [[buffer(16)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
@@ -513,13 +575,6 @@ kernel void qwen35_deltanet_prefill_f32(
     const uint total_value_dim = n_v_heads * value_dim;
     const uint conv_dim = total_key_dim * 2 + total_value_dim;
     const uint qk_head = head % n_k_heads;
-    const uint state_output_offset = seq_len * total_value_dim;
-    const uint state_elements = n_v_heads * key_dim * value_dim;
-    const uint key_output_offset = state_output_offset + state_elements;
-    const uint delta_output_offset = key_output_offset
-        + seq_len * n_v_heads * key_dim;
-    const uint decay_output_offset = delta_output_offset
-        + seq_len * n_v_heads * value_dim;
 
     for (uint token = 0; token < seq_len; ++token) {
         float q_sum = 0.0f;
@@ -555,12 +610,10 @@ kernel void qwen35_deltanet_prefill_f32(
 
         if (record_replay != 0) {
             for (uint column = tid; column < key_dim; column += threads) {
-                output[key_output_offset
-                    + (token * n_v_heads + head) * key_dim + column] =
-                    k_values[column] * k_scale;
+                keys_out[gate_offset * key_dim + column] = k_values[column] * k_scale;
             }
             if (tid == 0) {
-                output[decay_output_offset + token * n_v_heads + head] = decay;
+                decays_out[gate_offset] = decay;
             }
         }
 
@@ -571,7 +624,7 @@ kernel void qwen35_deltanet_prefill_f32(
                 const uint state_index = head_state_offset + column * value_dim;
                 const float previous = token == 0
                     ? state[state_index]
-                    : output[state_output_offset + state_index];
+                    : state_out[state_index];
                 retrieved += decay * previous * (k_values[column] * k_scale);
             }
 
@@ -583,16 +636,15 @@ kernel void qwen35_deltanet_prefill_f32(
                 const uint state_index = head_state_offset + column * value_dim;
                 const float previous = token == 0
                     ? state[state_index]
-                    : output[state_output_offset + state_index];
+                    : state_out[state_index];
                 const float k = k_values[column] * k_scale;
                 const float next = decay * previous + k * delta;
-                output[state_output_offset + state_index] = next;
+                state_out[state_index] = next;
                 y += next * (q_values[column] * q_scale);
             }
-            output[token * total_value_dim + head * value_dim + value] = y;
+            y_out[token * total_value_dim + head * value_dim + value] = y;
             if (record_replay != 0) {
-                output[delta_output_offset
-                    + (token * n_v_heads + head) * value_dim + value] = delta;
+                deltas_out[gate_offset * value_dim + value] = delta;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -628,6 +680,40 @@ kernel void qwen35_deltanet_replay_f32(
     }
     output[gid] = next;
 }
+
+kernel void qwen35_deltanet_replay_vec4_f32(
+    device const float *state  [[buffer(0)]],
+    device const float *keys   [[buffer(1)]],
+    device const float *deltas [[buffer(2)]],
+    device const float *decays [[buffer(3)]],
+    device float *output       [[buffer(4)]],
+    constant uint &rows        [[buffer(5)]],
+    constant uint &n_heads     [[buffer(6)]],
+    constant uint &key_dim     [[buffer(7)]],
+    constant uint &value_dim   [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint value_dim4 = value_dim >> 2;
+    const uint vec_elements = n_heads * key_dim * value_dim4;
+    if (gid >= vec_elements) {
+        return;
+    }
+    const uint head_stride = key_dim * value_dim4;
+    const uint head = gid / head_stride;
+    const uint head_index = gid - head * head_stride;
+    const uint key = head_index / value_dim4;
+    const uint val_offset = (head_index - key * value_dim4) << 2;
+    const uint state_offset = gid << 2;
+    float4 next = float4(*(device const packed_float4 *)(state + state_offset));
+    for (uint row = 0; row < rows; ++row) {
+        const uint rh = row * n_heads + head;
+        const float d = decays[rh];
+        const float kv = keys[rh * key_dim + key];
+        const float4 dv = float4(*(device const packed_float4 *)(
+            deltas + rh * value_dim + val_offset));
+        next = d * next + kv * dv;
+    }
+    *(device packed_float4 *)(output + state_offset) = packed_float4(next);
+}
 "#,
 );
 
@@ -652,13 +738,17 @@ kernel void qwen35_deltanet_prefill_onchip_128_f32(
     device const float *beta_raw    [[buffer(3)]],
     device const float *a           [[buffer(4)]],
     device const float *dt_bias     [[buffer(5)]],
-    device float *output            [[buffer(6)]],
+    device float *y_out             [[buffer(6)]],
     constant uint &seq_len          [[buffer(7)]],
     constant uint &n_k_heads        [[buffer(8)]],
     constant uint &n_v_heads        [[buffer(9)]],
     constant uint &key_dim          [[buffer(10)]],
     constant uint &value_dim        [[buffer(11)]],
     constant uint &record_replay    [[buffer(12)]],
+    device float *state_out         [[buffer(13)]],
+    device float *keys_out          [[buffer(14)]],
+    device float *deltas_out        [[buffer(15)]],
+    device float *decays_out        [[buffer(16)]],
     uint group [[threadgroup_position_in_grid]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -672,7 +762,8 @@ kernel void qwen35_deltanet_prefill_onchip_128_f32(
     }
 
     const uint head = group / GroupsPerHead;
-    const uint value = (group % GroupsPerHead) * RowsPerGroup + simdgroup;
+    const uint value_base = (group % GroupsPerHead) * RowsPerGroup;
+    const uint value = value_base + simdgroup;
     if (head >= n_v_heads) {
         return;
     }
@@ -680,23 +771,27 @@ kernel void qwen35_deltanet_prefill_onchip_128_f32(
     const uint total_key_dim = n_k_heads * key_dim;
     const uint total_value_dim = n_v_heads * value_dim;
     const uint conv_dim = total_key_dim * 2 + total_value_dim;
-    const uint state_elements = n_v_heads * key_dim * value_dim;
-    const uint state_output_offset = seq_len * total_value_dim;
-    const uint key_output_offset = state_output_offset + state_elements;
-    const uint delta_output_offset = key_output_offset
-        + seq_len * n_v_heads * key_dim;
-    const uint decay_output_offset = delta_output_offset
-        + seq_len * n_v_heads * value_dim;
     const uint qk_head = head % n_k_heads;
     const uint key0 = lane * 4;
+    const uint tid = simdgroup * 32 + lane;
 
-    // The state layout is [key][value]; this lane owns keys key0..key0+3 of
-    // one value column.
+    // Coalesced float4 tile load into threadgroup scratch (2 KiB) so 4
+    // simdgroups share 16-byte loads instead of 4x stride-512B scalar loads.
     const uint state_head_offset = head * key_dim * value_dim;
-    float s[4];
-    for (uint j = 0; j < 4; ++j) {
-        s[j] = state[state_head_offset + (key0 + j) * value_dim + value];
-    }
+    threadgroup float st[128][4];
+    const float4 init_v = float4(*(device const packed_float4 *)(
+        state + state_head_offset + tid * value_dim + value_base));
+    st[tid][0] = init_v.x;
+    st[tid][1] = init_v.y;
+    st[tid][2] = init_v.z;
+    st[tid][3] = init_v.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[4] = {
+        st[key0 + 0][simdgroup],
+        st[key0 + 1][simdgroup],
+        st[key0 + 2][simdgroup],
+        st[key0 + 3][simdgroup],
+    };
 
     for (uint token = 0; token < seq_len; ++token) {
         const uint q_offset = token * conv_dim + qk_head * key_dim + key0;
@@ -716,10 +811,10 @@ kernel void qwen35_deltanet_prefill_onchip_128_f32(
 
         if (record_replay != 0 && value == 0) {
             for (uint j = 0; j < 4; ++j) {
-                output[key_output_offset + gate_offset * key_dim + key0 + j] = kk[j];
+                keys_out[gate_offset * key_dim + key0 + j] = kk[j];
             }
             if (lane == 0) {
-                output[decay_output_offset + gate_offset] = decay;
+                decays_out[gate_offset] = decay;
             }
         }
 
@@ -738,17 +833,22 @@ kernel void qwen35_deltanet_prefill_onchip_128_f32(
         }
         y = simd_sum(y);
         if (lane == 0) {
-            output[token * total_value_dim + head * value_dim + value] = y;
+            y_out[token * total_value_dim + head * value_dim + value] = y;
             if (record_replay != 0) {
-                output[delta_output_offset + gate_offset * value_dim + value] = delta;
+                deltas_out[gate_offset * value_dim + value] = delta;
             }
         }
     }
 
-    for (uint j = 0; j < 4; ++j) {
-        output[state_output_offset + state_head_offset
-            + (key0 + j) * value_dim + value] = s[j];
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    st[key0 + 0][simdgroup] = s[0];
+    st[key0 + 1][simdgroup] = s[1];
+    st[key0 + 2][simdgroup] = s[2];
+    st[key0 + 3][simdgroup] = s[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    *(device packed_float4 *)(
+        state_out + state_head_offset + tid * value_dim + value_base) =
+        packed_float4(st[tid][0], st[tid][1], st[tid][2], st[tid][3]);
 }
 
 // The kernel above, split in two so the sequential token loop carries only
@@ -811,11 +911,15 @@ kernel void qwen35_deltanet_prefill_onchip_prepped_128_f32(
     device const float *state       [[buffer(0)]],
     device const float *conv        [[buffer(1)]],
     device const float *prep        [[buffer(2)]],
-    device float *output            [[buffer(3)]],
+    device float *y_out             [[buffer(3)]],
     constant uint &seq_len          [[buffer(4)]],
     constant uint &n_k_heads        [[buffer(5)]],
     constant uint &n_v_heads        [[buffer(6)]],
     constant uint &record_replay    [[buffer(7)]],
+    device float *state_out         [[buffer(8)]],
+    device float *keys_out          [[buffer(9)]],
+    device float *deltas_out        [[buffer(10)]],
+    device float *decays_out        [[buffer(11)]],
     uint group [[threadgroup_position_in_grid]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -831,7 +935,8 @@ kernel void qwen35_deltanet_prefill_onchip_prepped_128_f32(
     }
 
     const uint head = group / GroupsPerHead;
-    const uint value = (group % GroupsPerHead) * RowsPerGroup + simdgroup;
+    const uint value_base = (group % GroupsPerHead) * RowsPerGroup;
+    const uint value = value_base + simdgroup;
     if (head >= n_v_heads) {
         return;
     }
@@ -839,22 +944,26 @@ kernel void qwen35_deltanet_prefill_onchip_prepped_128_f32(
     const uint total_key_dim = n_k_heads * key_dim;
     const uint total_value_dim = n_v_heads * value_dim;
     const uint conv_dim = total_key_dim * 2 + total_value_dim;
-    const uint state_elements = n_v_heads * key_dim * value_dim;
-    const uint state_output_offset = seq_len * total_value_dim;
-    const uint key_output_offset = state_output_offset + state_elements;
-    const uint delta_output_offset = key_output_offset
-        + seq_len * n_v_heads * key_dim;
-    const uint decay_output_offset = delta_output_offset
-        + seq_len * n_v_heads * value_dim;
     const uint qk_head = head % n_k_heads;
     const uint key0 = lane * 4;
+    const uint tid = simdgroup * 32 + lane;
     const uint gates = seq_len * 2 * total_key_dim;
 
     const uint state_head_offset = head * key_dim * value_dim;
-    float s[4];
-    for (uint j = 0; j < 4; ++j) {
-        s[j] = state[state_head_offset + (key0 + j) * value_dim + value];
-    }
+    threadgroup float st[128][4];
+    const float4 init_v = float4(*(device const packed_float4 *)(
+        state + state_head_offset + tid * value_dim + value_base));
+    st[tid][0] = init_v.x;
+    st[tid][1] = init_v.y;
+    st[tid][2] = init_v.z;
+    st[tid][3] = init_v.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[4] = {
+        st[key0 + 0][simdgroup],
+        st[key0 + 1][simdgroup],
+        st[key0 + 2][simdgroup],
+        st[key0 + 3][simdgroup],
+    };
 
     float4 qn, kn;
     float v, beta, decay;
@@ -881,10 +990,10 @@ kernel void qwen35_deltanet_prefill_onchip_prepped_128_f32(
 
         if (record_replay != 0 && value == 0) {
             for (uint j = 0; j < 4; ++j) {
-                output[key_output_offset + gate_offset * key_dim + key0 + j] = kk[j];
+                keys_out[gate_offset * key_dim + key0 + j] = kk[j];
             }
             if (lane == 0) {
-                output[decay_output_offset + gate_offset] = tdecay;
+                decays_out[gate_offset] = tdecay;
             }
         }
 
@@ -901,23 +1010,925 @@ kernel void qwen35_deltanet_prefill_onchip_prepped_128_f32(
         }
         y = simd_sum(y);
         if (lane == 0) {
-            output[token * total_value_dim + head * value_dim + value] = y;
+            y_out[token * total_value_dim + head * value_dim + value] = y;
             if (record_replay != 0) {
-                output[delta_output_offset + gate_offset * value_dim + value] = delta;
+                deltas_out[gate_offset * value_dim + value] = delta;
             }
         }
     }
 
-    for (uint j = 0; j < 4; ++j) {
-        output[state_output_offset + state_head_offset
-            + (key0 + j) * value_dim + value] = s[j];
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    st[key0 + 0][simdgroup] = s[0];
+    st[key0 + 1][simdgroup] = s[1];
+    st[key0 + 2][simdgroup] = s[2];
+    st[key0 + 3][simdgroup] = s[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    *(device packed_float4 *)(
+        state_out + state_head_offset + tid * value_dim + value_base) =
+        packed_float4(st[tid][0], st[tid][1], st[tid][2], st[tid][3]);
 }
 "#,
 );
 
 static DELTANET_PREFILL_PREP_PIPELINE: PipelineCache = OnceLock::new();
 static DELTANET_PREPPED_SCAN_PIPELINE: PipelineCache = OnceLock::new();
+
+// Chunkwise WY parallel Gated-DeltaNet prefill (chunk size C=32, D=128, FP32
+// simdgroup_float8x8). Keeps threadgroup memory <= 8.5 KiB per TG (3 TGs/core
+// on Apple Silicon) and inverts (I + A) in 3 block-doubling steps (8->16->32)
+// with 4 threadgroup barriers instead of a serial row loop.
+const WY_PREFILL_MSL: &str = concat!(
+    include_str!("activation.metal"),
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void qwen35_deltanet_wy_qk_norm_32_f32(
+    device const float *conv        [[buffer(0)]],
+    device float *qk_norm           [[buffer(1)]],
+    constant uint &seq_len          [[buffer(2)]],
+    constant uint &n_k_heads        [[buffer(3)]],
+    constant uint &n_v_heads        [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint C = 32;
+    constexpr uint D = 128;
+    const uint chunk = group / n_k_heads;
+    const uint k_head = group % n_k_heads;
+    const uint total_key_dim = n_k_heads * D;
+    const uint conv_dim = total_key_dim * 2 + n_v_heads * D;
+    const uint key0 = lane * 4;
+    const ulong base_out = ulong(chunk * n_k_heads + k_head) * (2ul * C * D);
+    const float q_inv_sqrt_d = rsqrt(float(D));
+
+    for (uint t = sg; t < C; t += 4) {
+        const uint tok = chunk * C + t;
+        const ulong dst_q = base_out + ulong(t) * D + key0;
+        const ulong dst_k = dst_q + ulong(C * D);
+        if (tok < seq_len) {
+            const ulong src = ulong(tok) * conv_dim + k_head * D + key0;
+            const float4 q = float4(*(device const packed_float4 *)(conv + src));
+            const float4 k = float4(*(device const packed_float4 *)(conv + src + total_key_dim));
+            const float q_sum = simd_sum(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            const float k_sum = simd_sum(k.x * k.x + k.y * k.y + k.z * k.z + k.w * k.w);
+            const float q_scale = rsqrt(q_sum + 1.0e-12f) * q_inv_sqrt_d;
+            const float k_scale = rsqrt(k_sum + 1.0e-12f);
+            *(device packed_float4 *)(qk_norm + dst_q) =
+                packed_float4(q.x * q_scale, q.y * q_scale, q.z * q_scale, q.w * q_scale);
+            *(device packed_float4 *)(qk_norm + dst_k) =
+                packed_float4(k.x * k_scale, k.y * k_scale, k.z * k_scale, k.w * k_scale);
+        } else {
+            *(device packed_float4 *)(qk_norm + dst_q) = packed_float4(0.0f);
+            *(device packed_float4 *)(qk_norm + dst_k) = packed_float4(0.0f);
+        }
+    }
+}
+
+kernel void qwen35_deltanet_wy_prep_32_f32(
+    device const float *conv        [[buffer(0)]],
+    device const float *qk_norm     [[buffer(1)]],
+    device const float *alpha_raw   [[buffer(2)]],
+    device const float *beta_raw    [[buffer(3)]],
+    device const float *a           [[buffer(4)]],
+    device const float *dt_bias     [[buffer(5)]],
+    device float *g_cum             [[buffer(6)]],
+    device float *wu_w              [[buffer(7)]],
+    device float *wu_u              [[buffer(8)]],
+    constant uint &seq_len          [[buffer(9)]],
+    constant uint &n_k_heads        [[buffer(10)]],
+    constant uint &n_v_heads        [[buffer(11)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint C = 32;
+    constexpr uint D = 128;
+    const uint chunk = group / n_v_heads;
+    const uint head = group % n_v_heads;
+    const uint qk_head = head % n_k_heads;
+    const uint clen = min(C, seq_len - chunk * C);
+    const uint total_key_dim = n_k_heads * D;
+    const uint conv_dim = total_key_dim * 2 + n_v_heads * D;
+
+    threadgroup float M[C][C];
+    threadgroup float scratch[C][32];
+    threadgroup float g_buf[C];
+    threadgroup float beta_buf[C];
+
+    if (sg == 0) {
+        float g_val = 0.0f;
+        if (lane < clen) {
+            const uint tok = chunk * C + lane;
+            const uint goff = tok * n_v_heads + head;
+            beta_buf[lane] = 1.0f / (1.0f + exp(-beta_raw[goff]));
+            const float dt = dinf_softplus(alpha_raw[goff] + dt_bias[head]);
+            g_val = a[head] * dt;
+        } else {
+            beta_buf[lane] = 0.0f;
+        }
+        const float ps = simd_prefix_inclusive_sum(g_val);
+        g_buf[lane] = ps;
+        g_cum[(ulong(chunk) * n_v_heads + head) * C + lane] = ps;
+    }
+
+    device const float *K_ptr =
+        qk_norm + ((ulong(chunk) * n_k_heads + qk_head) * 2ul + 1ul) * (C * D);
+
+    // M = K @ K^T (lower triangle needed for A[r, c] with c < r).
+    simdgroup_float8x8 acc[4];
+    for (uint c = 0; c < 4; ++c) {
+        acc[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    const uint row_base = sg * 8;
+    for (uint k_strip = 0; k_strip < D; k_strip += 32) {
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            const float4 v = float4(*(device const packed_float4 *)(K_ptr + r * D + k_strip + c4));
+            scratch[r][c4 + 0] = v.x;
+            scratch[r][c4 + 1] = v.y;
+            scratch[r][c4 + 2] = v.z;
+            scratch[r][c4 + 3] = v.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 ka;
+            simdgroup_load(ka, &scratch[row_base][kk], 32);
+            for (uint cb = 0; cb <= sg; ++cb) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, &scratch[cb * 8][kk], 32, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc[cb], ka, kb, acc[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint cb = 0; cb <= sg; ++cb) {
+        simdgroup_store(acc[cb], &M[row_base][cb * 8], C);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Build A[r, c] = beta[r] * exp(G[r] - G[c]) * (K[r] . K[c]) for c < r.
+    for (uint idx = tid; idx < C * C; idx += 128) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31;
+        if (c < r && r < clen) {
+            M[r][c] = beta_buf[r] * exp(g_buf[r] - g_buf[c]) * M[r][c];
+        } else if (c == r) {
+            M[r][c] = 1.0f;
+        } else {
+            M[r][c] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Invert unit lower-triangular (I + A) in 3 block-doubling steps:
+    // 1. Invert each 8x8 diagonal block independently (one simdgroup per block).
+    {
+        const uint b = sg * 8;
+        for (uint r = 1; r < 8; ++r) {
+            const float a_rc = (lane < r) ? M[b + r][b + lane] : 0.0f;
+            float val = -a_rc;
+            for (uint k = 1; k < r; ++k) {
+                const float a_rk = simd_shuffle(a_rc, k);
+                if (lane < k) {
+                    val -= a_rk * M[b + k][b + lane];
+                }
+            }
+            if (lane < r) {
+                M[b + r][b + lane] = val;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Merge to two 16x16 blocks: T10 = -T11 @ A10 @ T00, T32 = -T33 @ A32 @ T22.
+    if (sg == 0 || sg == 1) {
+        const uint b0 = sg * 16;
+        const uint b1 = b0 + 8;
+        simdgroup_float8x8 t00, t11, a10, tmp;
+        simdgroup_load(t00, &M[b0][b0], C);
+        simdgroup_load(t11, &M[b1][b1], C);
+        simdgroup_load(a10, &M[b1][b0], C);
+        simdgroup_multiply(tmp, a10, t00);
+        simdgroup_store(tmp, &scratch[0][sg * 8], 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < 64; i += 32) {
+            scratch[i >> 3][sg * 8 + (i & 7)] = -scratch[i >> 3][sg * 8 + (i & 7)];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(tmp, &scratch[0][sg * 8], 32);
+        simdgroup_multiply(a10, t11, tmp);
+        simdgroup_store(a10, &M[b1][b0], C);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Merge to full 32x32: T_lo = -T_bot @ A_lo @ T_top (4 SGs, one 8x8 block each).
+    {
+        const uint br = sg >> 1;
+        const uint bc = sg & 1;
+        simdgroup_float8x8 a0, a1, t0, t1, tmp;
+        simdgroup_load(a0, &M[16 + br * 8][0], C);
+        simdgroup_load(a1, &M[16 + br * 8][8], C);
+        simdgroup_load(t0, &M[0][bc * 8], C);
+        simdgroup_load(t1, &M[8][bc * 8], C);
+        simdgroup_multiply(tmp, a0, t0);
+        simdgroup_multiply_accumulate(tmp, a1, t1, tmp);
+        simdgroup_store(tmp, &scratch[br * 8][bc * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 16 * 16; i += 128) {
+        const uint r = i >> 4;
+        const uint c = i & 15;
+        scratch[r][c] = -scratch[r][c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint br = sg >> 1;
+        const uint bc = sg & 1;
+        simdgroup_float8x8 tb0, tb1, n0, n1, res;
+        simdgroup_load(tb0, &M[16 + br * 8][16], C);
+        simdgroup_load(tb1, &M[16 + br * 8][24], C);
+        simdgroup_load(n0, &scratch[0][bc * 8], 32);
+        simdgroup_load(n1, &scratch[8][bc * 8], 32);
+        simdgroup_multiply(res, tb0, n0);
+        simdgroup_multiply_accumulate(res, tb1, n1, res);
+        simdgroup_store(res, &M[16 + br * 8][bc * 8], C);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *W_out = wu_w + (ulong(chunk) * n_v_heads + head) * (C * D);
+    device float *U_out = wu_u + (ulong(chunk) * n_v_heads + head) * (C * D);
+
+    // W = T @ (beta * exp(G) * K) and U = T @ (beta * V), 32 output cols per strip.
+    for (uint col_strip = 0; col_strip < D; col_strip += 32) {
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            if (r < clen) {
+                const float scale = beta_buf[r] * exp(g_buf[r]);
+                const float4 kv =
+                    float4(*(device const packed_float4 *)(K_ptr + r * D + col_strip + c4));
+                scratch[r][c4 + 0] = kv.x * scale;
+                scratch[r][c4 + 1] = kv.y * scale;
+                scratch[r][c4 + 2] = kv.z * scale;
+                scratch[r][c4 + 3] = kv.w * scale;
+            } else {
+                scratch[r][c4 + 0] = 0.0f;
+                scratch[r][c4 + 1] = 0.0f;
+                scratch[r][c4 + 2] = 0.0f;
+                scratch[r][c4 + 3] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 w_acc[4];
+        for (uint cb = 0; cb < 4; ++cb) {
+            w_acc[cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint kk = 0; kk <= row_base; kk += 8) {
+            simdgroup_float8x8 ta;
+            simdgroup_load(ta, &M[row_base][kk], C);
+            for (uint cb = 0; cb < 4; ++cb) {
+                simdgroup_float8x8 tb;
+                simdgroup_load(tb, &scratch[kk][cb * 8], 32);
+                simdgroup_multiply_accumulate(w_acc[cb], ta, tb, w_acc[cb]);
+            }
+        }
+        for (uint cb = 0; cb < 4; ++cb) {
+            simdgroup_store(w_acc[cb], W_out + row_base * D + col_strip + cb * 8, D);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            if (r < clen) {
+                const float scale = beta_buf[r];
+                const ulong v_off = ulong(chunk * C + r) * conv_dim
+                    + 2 * total_key_dim + head * D + col_strip + c4;
+                const float4 vv = float4(*(device const packed_float4 *)(conv + v_off));
+                scratch[r][c4 + 0] = vv.x * scale;
+                scratch[r][c4 + 1] = vv.y * scale;
+                scratch[r][c4 + 2] = vv.z * scale;
+                scratch[r][c4 + 3] = vv.w * scale;
+            } else {
+                scratch[r][c4 + 0] = 0.0f;
+                scratch[r][c4 + 1] = 0.0f;
+                scratch[r][c4 + 2] = 0.0f;
+                scratch[r][c4 + 3] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 u_acc[4];
+        for (uint cb = 0; cb < 4; ++cb) {
+            u_acc[cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint kk = 0; kk <= row_base; kk += 8) {
+            simdgroup_float8x8 ta;
+            simdgroup_load(ta, &M[row_base][kk], C);
+            for (uint cb = 0; cb < 4; ++cb) {
+                simdgroup_float8x8 tb;
+                simdgroup_load(tb, &scratch[kk][cb * 8], 32);
+                simdgroup_multiply_accumulate(u_acc[cb], ta, tb, u_acc[cb]);
+            }
+        }
+        for (uint cb = 0; cb < 4; ++cb) {
+            simdgroup_store(u_acc[cb], U_out + row_base * D + col_strip + cb * 8, D);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void qwen35_deltanet_wy_state_32_f32(
+    device const float *state       [[buffer(0)]],
+    device const float *qk_norm     [[buffer(1)]],
+    device const float *g_cum       [[buffer(2)]],
+    device const float *wu_w        [[buffer(3)]],
+    device float *wu_u              [[buffer(4)]],
+    device float *y_out             [[buffer(5)]],
+    device float *state_out         [[buffer(6)]],
+    constant uint &seq_len          [[buffer(7)]],
+    constant uint &n_k_heads        [[buffer(8)]],
+    constant uint &n_v_heads        [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint C = 32;
+    constexpr uint D = 128;
+    const uint head = group >> 2;
+    const uint v_base = (group & 3) * 32;
+    const uint v_sg = v_base + sg * 8;
+    const uint qk_head = head % n_k_heads;
+    const uint total_value_dim = n_v_heads * D;
+    const uint num_chunks = (seq_len + C - 1) / C;
+
+    // Each simdgroup keeps its [128, 8] slice of S resident in registers.
+    simdgroup_float8x8 S[16];
+    const ulong state_head_off = ulong(head) * (D * D);
+    for (uint kb = 0; kb < 16; ++kb) {
+        simdgroup_load(S[kb], state + state_head_off + (kb * 8) * D + v_sg, D);
+    }
+
+    threadgroup float A_tg[C][32];
+    threadgroup float B_tg[C][32];
+    threadgroup float g_buf[C];
+    threadgroup float eg_buf[C];
+    threadgroup float eg_end_buf[C];
+    threadgroup float diag[8][8];
+
+    for (uint c = 0; c < num_chunks; ++c) {
+        const uint clen = min(C, seq_len - c * C);
+        if (tid < C) {
+            g_buf[tid] = g_cum[(ulong(c) * n_v_heads + head) * C + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float g_end = g_buf[clen - 1];
+        if (tid < C) {
+            eg_buf[tid] = (tid < clen) ? exp(g_buf[tid]) : 0.0f;
+            eg_end_buf[tid] = (tid < clen) ? exp(g_end - g_buf[tid]) : 0.0f;
+        }
+        if (tid < 64) {
+            const uint dr = tid >> 3;
+            const uint dc = tid & 7;
+            diag[dr][dc] = (dr == dc) ? exp(g_end) : 0.0f;
+        }
+
+        const ulong ch_off = (ulong(c) * n_v_heads + head) * (C * D);
+        device const float *W_ptr = wu_w + ch_off;
+        device float *U_ptr = wu_u + ch_off;
+        const ulong qk_off = (ulong(c) * n_k_heads + qk_head) * (2ul * C * D);
+        device const float *Q_ptr = qk_norm + qk_off;
+        device const float *K_ptr = Q_ptr + (C * D);
+
+        // 1. V_new = U - W @ S (overwrite wu_u in place and keep slice in B_tg).
+        simdgroup_float8x8 ws[4];
+        for (uint t8 = 0; t8 < 4; ++t8) {
+            ws[t8] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint k_strip = 0; k_strip < D; k_strip += 32) {
+            for (uint i = tid; i < C * 8; i += 128) {
+                const uint r = i >> 3;
+                const uint c4 = (i & 7) << 2;
+                const float4 wv =
+                    float4(*(device const packed_float4 *)(W_ptr + r * D + k_strip + c4));
+                A_tg[r][c4 + 0] = wv.x;
+                A_tg[r][c4 + 1] = wv.y;
+                A_tg[r][c4 + 2] = wv.z;
+                A_tg[r][c4 + 3] = wv.w;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kb = 0; kb < 4; ++kb) {
+                const uint s_idx = (k_strip >> 3) + kb;
+                for (uint t8 = 0; t8 < 4; ++t8) {
+                    simdgroup_float8x8 wm;
+                    simdgroup_load(wm, &A_tg[t8 * 8][kb * 8], 32);
+                    simdgroup_multiply_accumulate(ws[t8], wm, S[s_idx], ws[t8]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint t8 = 0; t8 < 4; ++t8) {
+            simdgroup_store(ws[t8], &B_tg[t8 * 8][sg * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            if (r < clen) {
+                const float4 uv =
+                    float4(*(device const packed_float4 *)(U_ptr + r * D + v_base + c4));
+                const float4 vn = float4(
+                    uv.x - B_tg[r][c4 + 0],
+                    uv.y - B_tg[r][c4 + 1],
+                    uv.z - B_tg[r][c4 + 2],
+                    uv.w - B_tg[r][c4 + 3]);
+                B_tg[r][c4 + 0] = vn.x;
+                B_tg[r][c4 + 1] = vn.y;
+                B_tg[r][c4 + 2] = vn.z;
+                B_tg[r][c4 + 3] = vn.w;
+                *(device packed_float4 *)(U_ptr + r * D + v_base + c4) =
+                    packed_float4(vn.x, vn.y, vn.z, vn.w);
+            } else {
+                B_tg[r][c4 + 0] = 0.0f;
+                B_tg[r][c4 + 1] = 0.0f;
+                B_tg[r][c4 + 2] = 0.0f;
+                B_tg[r][c4 + 3] = 0.0f;
+                *(device packed_float4 *)(U_ptr + r * D + v_base + c4) = packed_float4(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. O_inter = (Q * exp(G)) @ S (write to y_out).
+        simdgroup_float8x8 oi[4];
+        for (uint t8 = 0; t8 < 4; ++t8) {
+            oi[t8] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint k_strip = 0; k_strip < D; k_strip += 32) {
+            for (uint i = tid; i < C * 8; i += 128) {
+                const uint r = i >> 3;
+                const uint c4 = (i & 7) << 2;
+                if (r < clen) {
+                    const float eg = eg_buf[r];
+                    const float4 qv =
+                        float4(*(device const packed_float4 *)(Q_ptr + r * D + k_strip + c4));
+                    A_tg[r][c4 + 0] = qv.x * eg;
+                    A_tg[r][c4 + 1] = qv.y * eg;
+                    A_tg[r][c4 + 2] = qv.z * eg;
+                    A_tg[r][c4 + 3] = qv.w * eg;
+                } else {
+                    A_tg[r][c4 + 0] = 0.0f;
+                    A_tg[r][c4 + 1] = 0.0f;
+                    A_tg[r][c4 + 2] = 0.0f;
+                    A_tg[r][c4 + 3] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kb = 0; kb < 4; ++kb) {
+                const uint s_idx = (k_strip >> 3) + kb;
+                for (uint t8 = 0; t8 < 4; ++t8) {
+                    simdgroup_float8x8 qm;
+                    simdgroup_load(qm, &A_tg[t8 * 8][kb * 8], 32);
+                    simdgroup_multiply_accumulate(oi[t8], qm, S[s_idx], oi[t8]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint t8 = 0; t8 < 4; ++t8) {
+            simdgroup_store(oi[t8], &A_tg[t8 * 8][sg * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            if (r < clen) {
+                const ulong y_off =
+                    ulong(c * C + r) * total_value_dim + head * D + v_base + c4;
+                *(device packed_float4 *)(y_out + y_off) = packed_float4(
+                    A_tg[r][c4 + 0], A_tg[r][c4 + 1], A_tg[r][c4 + 2], A_tg[r][c4 + 3]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. S = exp(G_end) * S + (K * exp(G_end - G))^T @ V_new.
+        simdgroup_float8x8 dmat;
+        simdgroup_load(dmat, &diag[0][0], 8);
+        for (uint kb = 0; kb < 16; ++kb) {
+            simdgroup_multiply(S[kb], S[kb], dmat);
+        }
+        for (uint k_strip = 0; k_strip < D; k_strip += 32) {
+            for (uint i = tid; i < C * 8; i += 128) {
+                const uint r = i >> 3;
+                const uint c4 = (i & 7) << 2;
+                if (r < clen) {
+                    const float eg = eg_end_buf[r];
+                    const float4 kv =
+                        float4(*(device const packed_float4 *)(K_ptr + r * D + k_strip + c4));
+                    A_tg[r][c4 + 0] = kv.x * eg;
+                    A_tg[r][c4 + 1] = kv.y * eg;
+                    A_tg[r][c4 + 2] = kv.z * eg;
+                    A_tg[r][c4 + 3] = kv.w * eg;
+                } else {
+                    A_tg[r][c4 + 0] = 0.0f;
+                    A_tg[r][c4 + 1] = 0.0f;
+                    A_tg[r][c4 + 2] = 0.0f;
+                    A_tg[r][c4 + 3] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint t8 = 0; t8 < 4; ++t8) {
+                simdgroup_float8x8 vn_mat;
+                simdgroup_load(vn_mat, &B_tg[t8 * 8][sg * 8], 32);
+                for (uint kb = 0; kb < 4; ++kb) {
+                    simdgroup_float8x8 kt_mat;
+                    simdgroup_load(kt_mat, &A_tg[t8 * 8][kb * 8], 32, ulong2(0), true);
+                    simdgroup_multiply_accumulate(
+                        S[(k_strip >> 3) + kb], kt_mat, vn_mat, S[(k_strip >> 3) + kb]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint kb = 0; kb < 16; ++kb) {
+        simdgroup_store(S[kb], state_out + state_head_off + (kb * 8) * D + v_sg, D);
+    }
+}
+
+kernel void qwen35_deltanet_wy_intra_32_f32(
+    device const float *qk_norm     [[buffer(0)]],
+    device const float *g_cum       [[buffer(1)]],
+    device const float *v_new       [[buffer(2)]],
+    device float *y_out             [[buffer(3)]],
+    constant uint &seq_len          [[buffer(4)]],
+    constant uint &n_k_heads        [[buffer(5)]],
+    constant uint &n_v_heads        [[buffer(6)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint C = 32;
+    constexpr uint D = 128;
+    const uint chunk = group / n_v_heads;
+    const uint head = group % n_v_heads;
+    const uint qk_head = head % n_k_heads;
+    const uint clen = min(C, seq_len - chunk * C);
+    const uint total_value_dim = n_v_heads * D;
+
+    threadgroup float P[C][C];
+    threadgroup float scratch[C][32];
+    threadgroup float g_buf[C];
+
+    if (tid < C) {
+        g_buf[tid] = g_cum[(ulong(chunk) * n_v_heads + head) * C + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong qk_off = (ulong(chunk) * n_k_heads + qk_head) * (2ul * C * D);
+    device const float *Q_ptr = qk_norm + qk_off;
+    device const float *K_ptr = Q_ptr + (C * D);
+    device const float *VN_ptr = v_new + (ulong(chunk) * n_v_heads + head) * (C * D);
+
+    // P = Q @ K^T (lower triangle + diagonal: c <= r).
+    simdgroup_float8x8 acc[4];
+    for (uint c = 0; c < 4; ++c) {
+        acc[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    const uint row_base = sg * 8;
+    for (uint k_strip = 0; k_strip < D; k_strip += 16) {
+        for (uint i = tid; i < C * 4; i += 128) {
+            const uint r = i >> 2;
+            const uint c4 = (i & 3) << 2;
+            const float4 qv = float4(*(device const packed_float4 *)(Q_ptr + r * D + k_strip + c4));
+            const float4 kv = float4(*(device const packed_float4 *)(K_ptr + r * D + k_strip + c4));
+            scratch[r][c4 + 0] = qv.x;
+            scratch[r][c4 + 1] = qv.y;
+            scratch[r][c4 + 2] = qv.z;
+            scratch[r][c4 + 3] = qv.w;
+            scratch[r][16 + c4 + 0] = kv.x;
+            scratch[r][16 + c4 + 1] = kv.y;
+            scratch[r][16 + c4 + 2] = kv.z;
+            scratch[r][16 + c4 + 3] = kv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 16; kk += 8) {
+            simdgroup_float8x8 qa;
+            simdgroup_load(qa, &scratch[row_base][kk], 32);
+            for (uint cb = 0; cb <= sg; ++cb) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, &scratch[cb * 8][16 + kk], 32, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc[cb], qa, kb, acc[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint cb = 0; cb <= sg; ++cb) {
+        simdgroup_store(acc[cb], &P[row_base][cb * 8], C);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < C * C; idx += 128) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31;
+        if (c <= r && r < clen) {
+            P[r][c] = exp(g_buf[r] - g_buf[c]) * P[r][c];
+        } else {
+            P[r][c] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // y_out += P @ V_new (lower-triangular P, 32 columns per strip).
+    for (uint col_strip = 0; col_strip < D; col_strip += 32) {
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            const float4 vv =
+                float4(*(device const packed_float4 *)(VN_ptr + r * D + col_strip + c4));
+            scratch[r][c4 + 0] = vv.x;
+            scratch[r][c4 + 1] = vv.y;
+            scratch[r][c4 + 2] = vv.z;
+            scratch[r][c4 + 3] = vv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 o_acc[4];
+        for (uint cb = 0; cb < 4; ++cb) {
+            o_acc[cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint kk = 0; kk <= row_base; kk += 8) {
+            simdgroup_float8x8 pa;
+            simdgroup_load(pa, &P[row_base][kk], C);
+            for (uint cb = 0; cb < 4; ++cb) {
+                simdgroup_float8x8 vb;
+                simdgroup_load(vb, &scratch[kk][cb * 8], 32);
+                simdgroup_multiply_accumulate(o_acc[cb], pa, vb, o_acc[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint cb = 0; cb < 4; ++cb) {
+            simdgroup_store(o_acc[cb], &scratch[row_base][cb * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            if (r < clen) {
+                const ulong y_off =
+                    ulong(chunk * C + r) * total_value_dim + head * D + col_strip + c4;
+                const float4 prev = float4(*(device const packed_float4 *)(y_out + y_off));
+                *(device packed_float4 *)(y_out + y_off) = packed_float4(
+                    prev.x + scratch[r][c4 + 0],
+                    prev.y + scratch[r][c4 + 1],
+                    prev.z + scratch[r][c4 + 2],
+                    prev.w + scratch[r][c4 + 3]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Fused intra-chunk WY output + per-head RMSNorm + SiLU(gate) -> F16.
+// Eliminates the standalone head RMSNorm/SiLU gate dispatch and the downstream
+// F32->F16 activation staging pass before out_proj.
+kernel void qwen35_deltanet_wy_intra_32_gated_f16(
+    device const float *qk_norm     [[buffer(0)]],
+    device const float *g_cum       [[buffer(1)]],
+    device const float *v_new       [[buffer(2)]],
+    device float *y_out             [[buffer(3)]],
+    device const float *gate        [[buffer(4)]],
+    device const float *norm_weight [[buffer(5)]],
+    device half *gated_f16_out      [[buffer(6)]],
+    constant uint &seq_len          [[buffer(7)]],
+    constant uint &n_k_heads        [[buffer(8)]],
+    constant uint &n_v_heads        [[buffer(9)]],
+    constant float &norm_eps        [[buffer(10)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint C = 32;
+    constexpr uint D = 128;
+    const uint chunk = group / n_v_heads;
+    const uint head = group % n_v_heads;
+    const uint qk_head = head % n_k_heads;
+    const uint clen = min(C, seq_len - chunk * C);
+    const uint total_value_dim = n_v_heads * D;
+
+    threadgroup float P[C][C];
+    threadgroup float scratch[C][32];
+    threadgroup float g_buf[C];
+    threadgroup float sum_sq[C];
+
+    if (tid < C) {
+        g_buf[tid] = g_cum[(ulong(chunk) * n_v_heads + head) * C + tid];
+        sum_sq[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong qk_off = (ulong(chunk) * n_k_heads + qk_head) * (2ul * C * D);
+    device const float *Q_ptr = qk_norm + qk_off;
+    device const float *K_ptr = Q_ptr + (C * D);
+    device const float *VN_ptr = v_new + (ulong(chunk) * n_v_heads + head) * (C * D);
+
+    // P = Q @ K^T (lower triangle + diagonal: c <= r).
+    simdgroup_float8x8 acc[4];
+    for (uint c = 0; c < 4; ++c) {
+        acc[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    const uint row_base = sg * 8;
+    for (uint k_strip = 0; k_strip < D; k_strip += 16) {
+        for (uint i = tid; i < C * 4; i += 128) {
+            const uint r = i >> 2;
+            const uint c4 = (i & 3) << 2;
+            const float4 qv = float4(*(device const packed_float4 *)(Q_ptr + r * D + k_strip + c4));
+            const float4 kv = float4(*(device const packed_float4 *)(K_ptr + r * D + k_strip + c4));
+            scratch[r][c4 + 0] = qv.x;
+            scratch[r][c4 + 1] = qv.y;
+            scratch[r][c4 + 2] = qv.z;
+            scratch[r][c4 + 3] = qv.w;
+            scratch[r][16 + c4 + 0] = kv.x;
+            scratch[r][16 + c4 + 1] = kv.y;
+            scratch[r][16 + c4 + 2] = kv.z;
+            scratch[r][16 + c4 + 3] = kv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 16; kk += 8) {
+            simdgroup_float8x8 qa;
+            simdgroup_load(qa, &scratch[row_base][kk], 32);
+            for (uint cb = 0; cb <= sg; ++cb) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, &scratch[cb * 8][16 + kk], 32, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc[cb], qa, kb, acc[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint cb = 0; cb <= sg; ++cb) {
+        simdgroup_store(acc[cb], &P[row_base][cb * 8], C);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < C * C; idx += 128) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31;
+        if (c <= r && r < clen) {
+            P[r][c] = exp(g_buf[r] - g_buf[c]) * P[r][c];
+        } else {
+            P[r][c] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Combine y = O_inter + P @ V_new across 4 strips while accumulating row sum_sq.
+    for (uint col_strip = 0; col_strip < D; col_strip += 32) {
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            const float4 vv =
+                float4(*(device const packed_float4 *)(VN_ptr + r * D + col_strip + c4));
+            scratch[r][c4 + 0] = vv.x;
+            scratch[r][c4 + 1] = vv.y;
+            scratch[r][c4 + 2] = vv.z;
+            scratch[r][c4 + 3] = vv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 o_acc[4];
+        for (uint cb = 0; cb < 4; ++cb) {
+            o_acc[cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint kk = 0; kk <= row_base; kk += 8) {
+            simdgroup_float8x8 pa;
+            simdgroup_load(pa, &P[row_base][kk], C);
+            for (uint cb = 0; cb < 4; ++cb) {
+                simdgroup_float8x8 vb;
+                simdgroup_load(vb, &scratch[kk][cb * 8], 32);
+                simdgroup_multiply_accumulate(o_acc[cb], pa, vb, o_acc[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint cb = 0; cb < 4; ++cb) {
+            simdgroup_store(o_acc[cb], &scratch[row_base][cb * 8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < C * 8; i += 128) {
+            const uint r = i >> 3;
+            const uint c4 = (i & 7) << 2;
+            float sq = 0.0f;
+            if (r < clen) {
+                const ulong y_off =
+                    ulong(chunk * C + r) * total_value_dim + head * D + col_strip + c4;
+                const float4 prev = float4(*(device const packed_float4 *)(y_out + y_off));
+                const float4 yv = float4(
+                    prev.x + scratch[r][c4 + 0],
+                    prev.y + scratch[r][c4 + 1],
+                    prev.z + scratch[r][c4 + 2],
+                    prev.w + scratch[r][c4 + 3]);
+                *(device packed_float4 *)(y_out + y_off) =
+                    packed_float4(yv.x, yv.y, yv.z, yv.w);
+                sq = yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+            }
+            sq += simd_shuffle_xor(sq, 4);
+            sq += simd_shuffle_xor(sq, 2);
+            sq += simd_shuffle_xor(sq, 1);
+            if ((lane & 7) == 0 && r < clen) {
+                sum_sq[r] += sq;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < clen) {
+        sum_sq[tid] = rsqrt(sum_sq[tid] / float(D) + norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < C * 32; i += 128) {
+        const uint r = i >> 5;
+        const uint c4 = (i & 31) << 2;
+        if (r < clen) {
+            const ulong off = ulong(chunk * C + r) * total_value_dim + head * D + c4;
+            const float4 yv = float4(*(device const packed_float4 *)(y_out + off));
+            const float4 gv = float4(*(device const packed_float4 *)(gate + off));
+            const float4 wv = float4(*(device const packed_float4 *)(norm_weight + c4));
+            const float4 silu_g = gv / (1.0f + exp(-gv));
+            const float4 res = (yv * sum_sq[r]) * wv * silu_g;
+            *(device packed_half4 *)(gated_f16_out + off) =
+                packed_half4(half(res.x), half(res.y), half(res.z), half(res.w));
+        }
+    }
+}
+"#,
+);
+
+static WY_QK_NORM_PIPELINE: PipelineCache = OnceLock::new();
+static WY_PREP_PIPELINE: PipelineCache = OnceLock::new();
+static WY_STATE_PIPELINE: PipelineCache = OnceLock::new();
+static WY_INTRA_PIPELINE: PipelineCache = OnceLock::new();
+static WY_INTRA_GATED_F16_PIPELINE: PipelineCache = OnceLock::new();
+
+type WyPipelines = (
+    ComputePipeline,
+    ComputePipeline,
+    ComputePipeline,
+    ComputePipeline,
+    ComputePipeline,
+);
+
+fn wy_prefill_pipelines(device: &candle_core::MetalDevice) -> Option<WyPipelines> {
+    if !device
+        .metal_device()
+        .as_ref()
+        .supportsFamily(MTLGPUFamily::Apple7)
+    {
+        return None;
+    }
+    let max_tg_mem = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    let qk = named_pipeline_from_source(
+        device,
+        "qwen35_deltanet_wy_qk_norm_32_f32",
+        &WY_QK_NORM_PIPELINE,
+        WY_PREFILL_MSL,
+    )
+    .ok()?;
+    let prep = named_pipeline_from_source(
+        device,
+        "qwen35_deltanet_wy_prep_32_f32",
+        &WY_PREP_PIPELINE,
+        WY_PREFILL_MSL,
+    )
+    .ok()?;
+    let state = named_pipeline_from_source(
+        device,
+        "qwen35_deltanet_wy_state_32_f32",
+        &WY_STATE_PIPELINE,
+        WY_PREFILL_MSL,
+    )
+    .ok()?;
+    let intra = named_pipeline_from_source(
+        device,
+        "qwen35_deltanet_wy_intra_32_f32",
+        &WY_INTRA_PIPELINE,
+        WY_PREFILL_MSL,
+    )
+    .ok()?;
+    let intra_gated_f16 = named_pipeline_from_source(
+        device,
+        "qwen35_deltanet_wy_intra_32_gated_f16",
+        &WY_INTRA_GATED_F16_PIPELINE,
+        WY_PREFILL_MSL,
+    )
+    .ok()?;
+    if [&qk, &prep, &state, &intra, &intra_gated_f16]
+        .iter()
+        .all(|p| {
+            p.max_total_threads_per_threadgroup() >= 128
+                && p.as_ref().staticThreadgroupMemoryLength() <= max_tg_mem
+        })
+    {
+        Some((qk, prep, state, intra, intra_gated_f16))
+    } else {
+        None
+    }
+}
 
 /// The prep and scan pipelines of the split on-chip prefill, when available.
 fn prepped_prefill_pipelines(
@@ -946,10 +1957,13 @@ static DELTANET_PIPELINE: PipelineCache = OnceLock::new();
 static FUSED_DECODE_PIPELINE: PipelineCache = OnceLock::new();
 static FUSED_DECODE_128_PIPELINE: PipelineCache = OnceLock::new();
 static CONV_SCAN_PIPELINE: PipelineCache = OnceLock::new();
+static CONV_SCAN_2D_PIPELINE: PipelineCache = OnceLock::new();
+static CONV_REPLAY_PIPELINE: PipelineCache = OnceLock::new();
 static DELTANET_PREFILL_PIPELINE: PipelineCache = OnceLock::new();
 static DELTANET_ONCHIP_PREFILL_PIPELINE: PipelineCache = OnceLock::new();
 static DELTANET_ONCHIP_PREFILL_FALLBACK: OnceLock<Mutex<HashSet<DeviceId>>> = OnceLock::new();
 static DELTANET_REPLAY_PIPELINE: PipelineCache = OnceLock::new();
+static DELTANET_REPLAY_VEC4_PIPELINE: PipelineCache = OnceLock::new();
 
 fn pipeline(device: &candle_core::MetalDevice) -> Result<ComputePipeline> {
     named_pipeline_from_source(
@@ -1059,6 +2073,8 @@ pub(super) fn precompile(device: &Device) -> anyhow::Result<()> {
             &FUSED_DECODE_128_PIPELINE,
         )?;
         named_pipeline(device, "qwen35_conv_scan_f32", &CONV_SCAN_PIPELINE)?;
+        named_pipeline(device, "qwen35_conv_scan_2d_f32", &CONV_SCAN_2D_PIPELINE)?;
+        named_pipeline(device, "qwen35_conv_replay_f32", &CONV_REPLAY_PIPELINE)?;
         named_pipeline(
             device,
             "qwen35_deltanet_prefill_f32",
@@ -1067,10 +2083,16 @@ pub(super) fn precompile(device: &Device) -> anyhow::Result<()> {
         // The model-shape specialization is best effort.  Its compile failure
         // must never prevent the generic Metal scan from being used.
         let _ = onchip_prefill_pipeline(device)?;
+        let _ = wy_prefill_pipelines(device);
         named_pipeline(
             device,
             "qwen35_deltanet_replay_f32",
             &DELTANET_REPLAY_PIPELINE,
+        )?;
+        named_pipeline(
+            device,
+            "qwen35_deltanet_replay_vec4_f32",
+            &DELTANET_REPLAY_VEC4_PIPELINE,
         )?;
     }
     Ok(())
@@ -1081,6 +2103,7 @@ struct ConvScan<'a> {
     seq_len: usize,
     conv_dim: usize,
     kernel_size: usize,
+    state_output: Mutex<Option<MetalStorage>>,
 }
 
 impl CustomOp2 for ConvScan<'_> {
@@ -1129,14 +2152,22 @@ impl CustomOp2 for ConvScan<'_> {
             candle_core::bail!("invalid Qwen3.5 conv weight shape")
         }
 
-        let output_elements = self.seq_len * self.conv_dim + self.conv_dim * self.kernel_size;
+        let conv_elements = self.seq_len * self.conv_dim;
+        let state_elements = self.conv_dim * self.kernel_size;
         let device = input.device();
         let output = device
             .new_buffer_builder()
-            .with_size_for(output_elements, DType::F32)
+            .with_size_for(conv_elements, DType::F32)
             .with_label("qwen35-conv-scan")
             .build()?;
-        let pipeline = named_pipeline(device, "qwen35_conv_scan_f32", &CONV_SCAN_PIPELINE)?;
+        let state_output =
+            device.new_private_buffer(state_elements, DType::F32, "qwen35-conv-state")?;
+        let use_2d = self.seq_len >= 16;
+        let pipeline = if use_2d {
+            named_pipeline(device, "qwen35_conv_scan_2d_f32", &CONV_SCAN_2D_PIPELINE)?
+        } else {
+            named_pipeline(device, "qwen35_conv_scan_f32", &CONV_SCAN_PIPELINE)?
+        };
         let encoder = device.command_encoder()?;
         encoder.set_label("qwen35-conv-scan");
         encoder.set_compute_pipeline_state(&pipeline);
@@ -1149,26 +2180,60 @@ impl CustomOp2 for ConvScan<'_> {
         encoder_ref.set_bytes(4, &(self.seq_len as u32));
         encoder_ref.set_bytes(5, &(self.conv_dim as u32));
         encoder_ref.set_bytes(6, &(self.kernel_size as u32));
-        encoder_ref.dispatch_threads(
-            objc2_metal::MTLSize {
-                width: self.conv_dim,
-                height: 1,
-                depth: 1,
-            },
-            candle_metal_kernels::utils::get_block_dims(self.conv_dim.min(256), 1, 1),
-        );
+        encoder_ref.set_output_buffer(7, Some(&state_output), 0);
+        if use_2d {
+            encoder_ref.dispatch_threads(
+                objc2_metal::MTLSize {
+                    width: self.conv_dim,
+                    height: self.seq_len,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: self.conv_dim.min(64),
+                    height: self.seq_len.min(2),
+                    depth: 1,
+                },
+            );
+        } else {
+            encoder_ref.dispatch_threads(
+                objc2_metal::MTLSize {
+                    width: self.conv_dim,
+                    height: 1,
+                    depth: 1,
+                },
+                candle_metal_kernels::utils::get_block_dims(self.conv_dim.min(256), 1, 1),
+            );
+        }
 
+        *self
+            .state_output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(MetalStorage::new(
+            state_output,
+            device.clone(),
+            state_elements,
+            DType::F32,
+        ));
         Ok((
-            MetalStorage::new(output, device.clone(), output_elements, DType::F32),
-            Shape::from(output_elements),
+            MetalStorage::new(output, device.clone(), conv_elements, DType::F32),
+            Shape::from((self.seq_len, self.conv_dim)),
         ))
     }
 }
+
+type PrefillSideOutputs = (
+    MetalStorage,
+    Option<(MetalStorage, MetalStorage, MetalStorage)>,
+    bool,
+);
 
 struct DeltaNetPrefill<'a> {
     beta_raw: &'a Tensor,
     a: &'a Tensor,
     dt_bias: &'a Tensor,
+    gate: Option<&'a Tensor>,
+    norm_weight: Option<&'a Tensor>,
+    norm_eps: f32,
     seq_len: usize,
     n_k_heads: usize,
     n_v_heads: usize,
@@ -1176,6 +2241,7 @@ struct DeltaNetPrefill<'a> {
     value_dim: usize,
     record_replay: bool,
     onchip_state: bool,
+    side_outputs: Mutex<Option<PrefillSideOutputs>>,
 }
 
 impl CustomOp3 for DeltaNetPrefill<'_> {
@@ -1242,18 +2308,33 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
         }
 
         let y_elements = self.seq_len * total_value_dim;
-        let replay_elements = if self.record_replay {
-            self.seq_len * self.n_v_heads * (self.key_dim + self.value_dim + 1)
-        } else {
-            0
-        };
-        let output_elements = y_elements + state_elements + replay_elements;
         let device = state.device();
-        let output = device
+        let y_output = device
             .new_buffer_builder()
-            .with_size_for(output_elements, DType::F32)
-            .with_label("qwen35-deltanet-prefill")
+            .with_size_for(y_elements, DType::F32)
+            .with_label("qwen35-deltanet-prefill-y")
             .build()?;
+        // Allocate exact private storage for the persistent recurrent state
+        // and any replay tape directly so neither prefill nor speculative
+        // verification needs post-scan compaction copies.
+        let state_output =
+            device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?;
+        let key_elements = self.seq_len * self.n_v_heads * self.key_dim;
+        let delta_elements = self.seq_len * self.n_v_heads * self.value_dim;
+        let decay_elements = self.seq_len * self.n_v_heads;
+        let replay_buffers = if self.record_replay {
+            Some((
+                device.new_private_buffer(key_elements, DType::F32, "qwen35-deltanet-keys")?,
+                device.new_private_buffer(delta_elements, DType::F32, "qwen35-deltanet-deltas")?,
+                device.new_private_buffer(decay_elements, DType::F32, "qwen35-deltanet-decays")?,
+            ))
+        } else {
+            None
+        };
+        let (keys_buf, deltas_buf, decays_buf) = match replay_buffers.as_ref() {
+            Some((keys, deltas, decays)) => (keys, deltas, decays),
+            None => (&y_output, &y_output, &y_output),
+        };
         let requested_onchip = self.onchip_state && self.key_dim == 128 && self.value_dim == 128;
         let (pipeline, onchip) = if requested_onchip {
             if let Some(pipeline) = onchip_prefill_pipeline(device)? {
@@ -1278,10 +2359,185 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
                 false,
             )
         };
-        // Split on-chip path: gates and normalized q/k first, then the scan.
+        // Chunkwise WY parallel prefill for prompt chunks >= 64 tokens (without
+        // replay recording): uses FP32 simdgroup_float8x8 matrix units with
+        // 32-token chunks (<= 8.5 KiB TG mem, 3 TGs/core) and O(seq_len / 32)
+        // register-resident state steps.
         let prep_offset = |layout: &Layout| layout.start_offset() * DType::F32.size_in_bytes();
         let heads_per_key = self.n_v_heads / self.n_k_heads.max(1);
+        let mut fused_gated_f16_buf = None;
         if onchip
+            && !self.record_replay
+            && self.seq_len >= 64
+            && self.n_k_heads > 0
+            && self.n_v_heads.is_multiple_of(self.n_k_heads)
+            && let Some((
+                qk_pipeline,
+                prep_pipeline,
+                state_pipeline,
+                intra_pipeline,
+                intra_gated_f16_pipeline,
+            )) = wy_prefill_pipelines(device)
+        {
+            const CHUNK: usize = 32;
+            let num_chunks = self.seq_len.div_ceil(CHUNK);
+            let qk_norm = device
+                .new_buffer_builder()
+                .with_size_for(num_chunks * self.n_k_heads * 2 * CHUNK * 128, DType::F32)
+                .with_label("qwen35-deltanet-wy-qk")
+                .build()?;
+            let g_cum = device
+                .new_buffer_builder()
+                .with_size_for(num_chunks * self.n_v_heads * CHUNK, DType::F32)
+                .with_label("qwen35-deltanet-wy-g")
+                .build()?;
+            let wu_w = device
+                .new_buffer_builder()
+                .with_size_for(num_chunks * self.n_v_heads * CHUNK * 128, DType::F32)
+                .with_label("qwen35-deltanet-wy-w")
+                .build()?;
+            let wu_u = device
+                .new_buffer_builder()
+                .with_size_for(num_chunks * self.n_v_heads * CHUNK * 128, DType::F32)
+                .with_label("qwen35-deltanet-wy-u")
+                .build()?;
+
+            let encoder = device.command_encoder()?;
+            encoder.set_label("qwen35-deltanet-wy-prefill");
+            let e: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+
+            e.set_compute_pipeline_state(&qk_pipeline);
+            e.set_input_buffer(0, Some(conv.buffer()), prep_offset(conv_layout));
+            e.set_output_buffer(1, Some(&qk_norm), 0);
+            e.set_bytes(2, &(self.seq_len as u32));
+            e.set_bytes(3, &(self.n_k_heads as u32));
+            e.set_bytes(4, &(self.n_v_heads as u32));
+            e.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: num_chunks * self.n_k_heads,
+                    height: 1,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            e.set_compute_pipeline_state(&prep_pipeline);
+            e.set_input_buffer(0, Some(conv.buffer()), prep_offset(conv_layout));
+            e.set_input_buffer(1, Some(&qk_norm), 0);
+            e.set_input_buffer(2, Some(alpha_raw.buffer()), prep_offset(alpha_layout));
+            e.set_input_buffer(3, Some(beta.buffer()), prep_offset(beta_layout));
+            e.set_input_buffer(4, Some(a.buffer()), prep_offset(a_layout));
+            e.set_input_buffer(5, Some(dt.buffer()), prep_offset(dt_layout));
+            e.set_output_buffer(6, Some(&g_cum), 0);
+            e.set_output_buffer(7, Some(&wu_w), 0);
+            e.set_output_buffer(8, Some(&wu_u), 0);
+            e.set_bytes(9, &(self.seq_len as u32));
+            e.set_bytes(10, &(self.n_k_heads as u32));
+            e.set_bytes(11, &(self.n_v_heads as u32));
+            e.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: num_chunks * self.n_v_heads,
+                    height: 1,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            e.set_compute_pipeline_state(&state_pipeline);
+            e.set_input_buffer(0, Some(state.buffer()), prep_offset(state_layout));
+            e.set_input_buffer(1, Some(&qk_norm), 0);
+            e.set_input_buffer(2, Some(&g_cum), 0);
+            e.set_input_buffer(3, Some(&wu_w), 0);
+            e.set_output_buffer(4, Some(&wu_u), 0);
+            e.set_output_buffer(5, Some(&y_output), 0);
+            e.set_output_buffer(6, Some(&state_output), 0);
+            e.set_bytes(7, &(self.seq_len as u32));
+            e.set_bytes(8, &(self.n_k_heads as u32));
+            e.set_bytes(9, &(self.n_v_heads as u32));
+            e.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: self.n_v_heads * 4,
+                    height: 1,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            if let (Some(gate_tensor), Some(norm_tensor)) = (self.gate, self.norm_weight) {
+                let (gate_guard, gate_layout) = gate_tensor.storage_and_layout();
+                let (norm_guard, norm_layout) = norm_tensor.storage_and_layout();
+                let gate_storage = metal_storage("gate", &gate_guard, gate_layout)?;
+                let norm_storage = metal_storage("norm_weight", &norm_guard, norm_layout)?;
+                if gate_layout.shape().elem_count() != y_elements
+                    || norm_layout.shape().elem_count() != self.value_dim
+                {
+                    candle_core::bail!("invalid Qwen3.5 WY fused gate shape")
+                }
+                let gated_f16 = device
+                    .new_buffer_builder()
+                    .with_size_for(y_elements, DType::F16)
+                    .with_label("qwen35-deltanet-wy-gated-f16")
+                    .build()?;
+                e.set_compute_pipeline_state(&intra_gated_f16_pipeline);
+                e.set_input_buffer(0, Some(&qk_norm), 0);
+                e.set_input_buffer(1, Some(&g_cum), 0);
+                e.set_input_buffer(2, Some(&wu_u), 0);
+                e.set_output_buffer(3, Some(&y_output), 0);
+                e.set_input_buffer(4, Some(gate_storage.buffer()), prep_offset(gate_layout));
+                e.set_input_buffer(5, Some(norm_storage.buffer()), prep_offset(norm_layout));
+                e.set_output_buffer(6, Some(&gated_f16), 0);
+                e.set_bytes(7, &(self.seq_len as u32));
+                e.set_bytes(8, &(self.n_k_heads as u32));
+                e.set_bytes(9, &(self.n_v_heads as u32));
+                e.set_bytes(10, &self.norm_eps);
+                e.dispatch_thread_groups(
+                    objc2_metal::MTLSize {
+                        width: num_chunks * self.n_v_heads,
+                        height: 1,
+                        depth: 1,
+                    },
+                    objc2_metal::MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                fused_gated_f16_buf = Some(gated_f16);
+            } else {
+                e.set_compute_pipeline_state(&intra_pipeline);
+                e.set_input_buffer(0, Some(&qk_norm), 0);
+                e.set_input_buffer(1, Some(&g_cum), 0);
+                e.set_input_buffer(2, Some(&wu_u), 0);
+                e.set_output_buffer(3, Some(&y_output), 0);
+                e.set_bytes(4, &(self.seq_len as u32));
+                e.set_bytes(5, &(self.n_k_heads as u32));
+                e.set_bytes(6, &(self.n_v_heads as u32));
+                e.dispatch_thread_groups(
+                    objc2_metal::MTLSize {
+                        width: num_chunks * self.n_v_heads,
+                        height: 1,
+                        depth: 1,
+                    },
+                    objc2_metal::MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+        } else if onchip
             && self.n_k_heads > 0
             && self.n_v_heads.is_multiple_of(self.n_k_heads)
             && heads_per_key <= 32
@@ -1322,11 +2578,15 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
             e.set_input_buffer(0, Some(state.buffer()), prep_offset(state_layout));
             e.set_input_buffer(1, Some(conv.buffer()), prep_offset(conv_layout));
             e.set_input_buffer(2, Some(&prep), 0);
-            e.set_output_buffer(3, Some(&output), 0);
+            e.set_output_buffer(3, Some(&y_output), 0);
             e.set_bytes(4, &(self.seq_len as u32));
             e.set_bytes(5, &(self.n_k_heads as u32));
             e.set_bytes(6, &(self.n_v_heads as u32));
             e.set_bytes(7, &(self.record_replay as u32));
+            e.set_output_buffer(8, Some(&state_output), 0);
+            e.set_output_buffer(9, Some(keys_buf), 0);
+            e.set_output_buffer(10, Some(deltas_buf), 0);
+            e.set_output_buffer(11, Some(decays_buf), 0);
             e.dispatch_thread_groups(
                 objc2_metal::MTLSize {
                     width: self.n_v_heads * 32,
@@ -1339,57 +2599,80 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
                     depth: 1,
                 },
             );
-            return Ok((
-                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
-                Shape::from(output_elements),
-            ));
-        }
-        let encoder = device.command_encoder()?;
-        encoder.set_label("qwen35-deltanet-prefill");
-        encoder.set_compute_pipeline_state(&pipeline);
-        let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
-        let offset = |layout: &Layout| layout.start_offset() * DType::F32.size_in_bytes();
-        encoder_ref.set_input_buffer(0, Some(state.buffer()), offset(state_layout));
-        encoder_ref.set_input_buffer(1, Some(conv.buffer()), offset(conv_layout));
-        encoder_ref.set_input_buffer(2, Some(alpha_raw.buffer()), offset(alpha_layout));
-        encoder_ref.set_input_buffer(3, Some(beta.buffer()), offset(beta_layout));
-        encoder_ref.set_input_buffer(4, Some(a.buffer()), offset(a_layout));
-        encoder_ref.set_input_buffer(5, Some(dt.buffer()), offset(dt_layout));
-        encoder_ref.set_output_buffer(6, Some(&output), 0);
-        encoder_ref.set_bytes(7, &(self.seq_len as u32));
-        encoder_ref.set_bytes(8, &(self.n_k_heads as u32));
-        encoder_ref.set_bytes(9, &(self.n_v_heads as u32));
-        encoder_ref.set_bytes(10, &(self.key_dim as u32));
-        encoder_ref.set_bytes(11, &(self.value_dim as u32));
-        encoder_ref.set_bytes(12, &(self.record_replay as u32));
-        let max_threads = pipeline.max_total_threads_per_threadgroup().max(1);
-        let max_power_of_two = 1usize << max_threads.ilog2();
-        let threads = self
-            .key_dim
-            .max(self.value_dim)
-            .next_power_of_two()
-            .min(256)
-            .min(max_power_of_two);
-        encoder_ref.dispatch_thread_groups(
-            objc2_metal::MTLSize {
-                width: if onchip {
-                    self.n_v_heads * 32
-                } else {
-                    self.n_v_heads
+        } else {
+            let encoder = device.command_encoder()?;
+            encoder.set_label("qwen35-deltanet-prefill");
+            encoder.set_compute_pipeline_state(&pipeline);
+            let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+            let offset = |layout: &Layout| layout.start_offset() * DType::F32.size_in_bytes();
+            encoder_ref.set_input_buffer(0, Some(state.buffer()), offset(state_layout));
+            encoder_ref.set_input_buffer(1, Some(conv.buffer()), offset(conv_layout));
+            encoder_ref.set_input_buffer(2, Some(alpha_raw.buffer()), offset(alpha_layout));
+            encoder_ref.set_input_buffer(3, Some(beta.buffer()), offset(beta_layout));
+            encoder_ref.set_input_buffer(4, Some(a.buffer()), offset(a_layout));
+            encoder_ref.set_input_buffer(5, Some(dt.buffer()), offset(dt_layout));
+            encoder_ref.set_output_buffer(6, Some(&y_output), 0);
+            encoder_ref.set_bytes(7, &(self.seq_len as u32));
+            encoder_ref.set_bytes(8, &(self.n_k_heads as u32));
+            encoder_ref.set_bytes(9, &(self.n_v_heads as u32));
+            encoder_ref.set_bytes(10, &(self.key_dim as u32));
+            encoder_ref.set_bytes(11, &(self.value_dim as u32));
+            encoder_ref.set_bytes(12, &(self.record_replay as u32));
+            encoder_ref.set_output_buffer(13, Some(&state_output), 0);
+            encoder_ref.set_output_buffer(14, Some(keys_buf), 0);
+            encoder_ref.set_output_buffer(15, Some(deltas_buf), 0);
+            encoder_ref.set_output_buffer(16, Some(decays_buf), 0);
+            let max_threads = pipeline.max_total_threads_per_threadgroup().max(1);
+            let max_power_of_two = 1usize << max_threads.ilog2();
+            let threads = self
+                .key_dim
+                .max(self.value_dim)
+                .next_power_of_two()
+                .min(256)
+                .min(max_power_of_two);
+            encoder_ref.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: if onchip {
+                        self.n_v_heads * 32
+                    } else {
+                        self.n_v_heads
+                    },
+                    height: 1,
+                    depth: 1,
                 },
-                height: 1,
-                depth: 1,
-            },
-            objc2_metal::MTLSize {
-                width: threads,
-                height: 1,
-                depth: 1,
-            },
-        );
+                objc2_metal::MTLSize {
+                    width: threads,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
 
+        let replay_storages = replay_buffers.map(|(keys, deltas, decays)| {
+            (
+                MetalStorage::new(keys, device.clone(), key_elements, DType::F32),
+                MetalStorage::new(deltas, device.clone(), delta_elements, DType::F32),
+                MetalStorage::new(decays, device.clone(), decay_elements, DType::F32),
+            )
+        });
+        let (out_storage, output_gated) = match fused_gated_f16_buf {
+            Some(gated_f16) => (
+                MetalStorage::new(gated_f16, device.clone(), y_elements, DType::F16),
+                true,
+            ),
+            None => (
+                MetalStorage::new(y_output, device.clone(), y_elements, DType::F32),
+                false,
+            ),
+        };
+        *self
+            .side_outputs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((out_storage, replay_storages, output_gated));
         Ok((
-            MetalStorage::new(output, device.clone(), output_elements, DType::F32),
-            Shape::from(output_elements),
+            MetalStorage::new(state_output, device.clone(), state_elements, DType::F32),
+            Shape::from((self.n_v_heads, self.key_dim, self.value_dim)),
         ))
     }
 }
@@ -1411,6 +2694,9 @@ struct FusedDecode<'a> {
     kernel_size: usize,
     /// Use `qwen35_deltanet_decode_fused_128_f32`; requires 128x128 heads.
     specialized: bool,
+    /// Reuse `state`'s exact private buffer in place when uniquely owned by
+    /// the caller, avoiding a fresh multi-MiB private allocation per token.
+    in_place_state: bool,
     /// The step output and next convolution state. The op itself returns the
     /// next recurrent state; these two ride along so every result owns its
     /// own buffer and no persistent state is a view into a larger one.
@@ -1508,8 +2794,14 @@ impl CustomOp3 for FusedDecode<'_> {
         // Both states persist across tokens, so each gets an exact-size
         // private buffer: the pool would round them up to a power of two and
         // a shared buffer would pin the step output for the request lifetime.
-        let state_output =
-            device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?;
+        let state_output = if self.in_place_state
+            && state_layout.start_offset() == 0
+            && state.buffer().length() == state_elements * DType::F32.size_in_bytes()
+        {
+            std::sync::Arc::new(state.buffer().clone())
+        } else {
+            device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?
+        };
         let conv_output =
             device.new_private_buffer(conv_state_elements, DType::F32, "qwen35-deltanet-conv")?;
         let y_output = device
@@ -1653,6 +2945,7 @@ fn fused_decode(
     value_dim: usize,
     kernel_size: usize,
     specialized: bool,
+    in_place_state: bool,
 ) -> anyhow::Result<(Tensor, Tensor, Tensor)> {
     let total_key_dim = n_k_heads * key_dim;
     let total_value_dim = n_v_heads * value_dim;
@@ -1675,6 +2968,7 @@ fn fused_decode(
         value_dim,
         kernel_size,
         specialized,
+        in_place_state,
         side_outputs: Mutex::new(None),
     };
     let recurrent_state = recurrent_state.apply_op3_no_bwd(qkv, conv_state, &op)?;
@@ -1701,6 +2995,7 @@ pub(super) struct DeltaNetReplayTerms {
     pub(super) decays: Tensor,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prefill(
     qkv: &Tensor,
@@ -1721,6 +3016,51 @@ pub(super) fn prefill(
     norm_weight: &Tensor,
     norm_eps: f32,
     fuse_gate: bool,
+) -> anyhow::Result<(Tensor, Tensor, Tensor, Option<DeltaNetReplayTerms>, bool)> {
+    prefill_with_in_place(
+        qkv,
+        conv_state,
+        recurrent_state,
+        conv_weight,
+        alpha_raw,
+        beta_raw,
+        a,
+        dt_bias,
+        n_k_heads,
+        n_v_heads,
+        key_dim,
+        value_dim,
+        kernel_size,
+        record_replay,
+        gate,
+        norm_weight,
+        norm_eps,
+        fuse_gate,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefill_with_in_place(
+    qkv: &Tensor,
+    conv_state: &Tensor,
+    recurrent_state: &Tensor,
+    conv_weight: &Tensor,
+    alpha_raw: &Tensor,
+    beta_raw: &Tensor,
+    a: &Tensor,
+    dt_bias: &Tensor,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+    kernel_size: usize,
+    record_replay: bool,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    norm_eps: f32,
+    fuse_gate: bool,
+    in_place_state: bool,
 ) -> anyhow::Result<(Tensor, Tensor, Tensor, Option<DeltaNetReplayTerms>, bool)> {
     let (seq_len, conv_dim) = qkv.dims2()?;
     anyhow::ensure!(seq_len > 0, "Qwen3.5 Metal scan requires a token");
@@ -1766,102 +3106,75 @@ pub(super) fn prefill(
             value_dim,
             kernel_size,
             fused_decode_128_supported(key_dim, value_dim),
+            in_place_state,
         )?;
         return Ok((output, conv_state, recurrent_state, None, fuse_gate));
     }
-    let conv_packed = qkv.apply_op2_no_bwd(
-        conv_state,
-        &ConvScan {
-            weight: conv_weight,
-            seq_len,
-            conv_dim,
-            kernel_size,
-        },
-    )?;
-    let conv_elements = seq_len * conv_dim;
-    let conv = conv_packed
-        .narrow(0, 0, conv_elements)?
-        .reshape((seq_len, conv_dim))?;
-    let next_conv_state = conv_packed
-        .narrow(0, conv_elements, conv_dim * kernel_size)?
-        .reshape((conv_dim, kernel_size))?;
-
-    let total_value_dim = n_v_heads * value_dim;
-    let recurrent_packed = recurrent_state.apply_op3_no_bwd(
-        &conv,
-        alpha_raw,
-        &DeltaNetPrefill {
-            beta_raw,
-            a,
-            dt_bias,
-            seq_len,
-            n_k_heads,
-            n_v_heads,
-            key_dim,
-            value_dim,
-            record_replay,
-            // Short scans do not amortize the on-chip tile's setup cost.
-            onchip_state: seq_len >= 7,
-        },
-    )?;
-    let recurrent_output_elements = seq_len * total_value_dim;
-    let recurrent_output = recurrent_packed
-        .narrow(0, 0, recurrent_output_elements)?
-        .reshape((seq_len, n_v_heads, value_dim))?;
-    let recurrent_state_elements = n_v_heads * key_dim * value_dim;
-    let next_recurrent_state = recurrent_packed
-        .narrow(0, recurrent_output_elements, recurrent_state_elements)?
-        .reshape((n_v_heads, key_dim, value_dim))?;
-    let replay = if record_replay {
-        let key_elements = seq_len * n_v_heads * key_dim;
-        let delta_elements = seq_len * n_v_heads * value_dim;
-        let decay_elements = seq_len * n_v_heads;
-        let keys = super::copy_persistent_tensor(
-            &recurrent_packed
-                .narrow(
-                    0,
-                    recurrent_output_elements + recurrent_state_elements,
-                    key_elements,
-                )?
-                .reshape((seq_len, n_v_heads, key_dim))?,
-        )?;
-        let deltas = super::copy_persistent_tensor(
-            &recurrent_packed
-                .narrow(
-                    0,
-                    recurrent_output_elements + recurrent_state_elements + key_elements,
-                    delta_elements,
-                )?
-                .reshape((seq_len, n_v_heads, value_dim))?,
-        )?;
-        let decays = super::copy_persistent_tensor(
-            &recurrent_packed
-                .narrow(
-                    0,
-                    recurrent_output_elements
-                        + recurrent_state_elements
-                        + key_elements
-                        + delta_elements,
-                    decay_elements,
-                )?
-                .reshape((seq_len, n_v_heads))?,
-        )?;
-        // Keep only replay terms. A narrow view would retain the scan output
-        // and its full recurrent state after the current state is compacted.
-        Some(DeltaNetReplayTerms {
-            keys,
-            deltas,
-            decays,
-        })
-    } else {
-        None
+    use anyhow::Context as _;
+    let conv_op = ConvScan {
+        weight: conv_weight,
+        seq_len,
+        conv_dim,
+        kernel_size,
+        state_output: Mutex::new(None),
     };
+    let conv = qkv.apply_op2_no_bwd(conv_state, &conv_op)?;
+    let next_conv_storage = conv_op
+        .state_output
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+        .context("Qwen3.5 conv scan produced no state output")?;
+    let next_conv_state = Tensor::from((
+        Storage::Metal(next_conv_storage),
+        Shape::from((conv_dim, kernel_size)),
+    ));
+
+    let fuse_wy_gate =
+        fuse_gate && !record_replay && seq_len >= 64 && key_dim == 128 && value_dim == 128;
+    let prefill_op = DeltaNetPrefill {
+        beta_raw,
+        a,
+        dt_bias,
+        gate: fuse_wy_gate.then_some(gate),
+        norm_weight: fuse_wy_gate.then_some(norm_weight),
+        norm_eps,
+        seq_len,
+        n_k_heads,
+        n_v_heads,
+        key_dim,
+        value_dim,
+        record_replay,
+        // Short scans do not amortize the on-chip tile's setup cost.
+        onchip_state: seq_len >= 7,
+        side_outputs: Mutex::new(None),
+    };
+    let next_recurrent_state = recurrent_state.apply_op3_no_bwd(&conv, alpha_raw, &prefill_op)?;
+    let (y_storage, replay_storages, output_gated) = prefill_op
+        .side_outputs
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+        .context("Qwen3.5 prefill produced no step output")?;
+    let recurrent_output = Tensor::from((
+        Storage::Metal(y_storage),
+        Shape::from((seq_len, n_v_heads, value_dim)),
+    ));
+    let replay = replay_storages.map(|(keys, deltas, decays)| DeltaNetReplayTerms {
+        keys: Tensor::from((
+            Storage::Metal(keys),
+            Shape::from((seq_len, n_v_heads, key_dim)),
+        )),
+        deltas: Tensor::from((
+            Storage::Metal(deltas),
+            Shape::from((seq_len, n_v_heads, value_dim)),
+        )),
+        decays: Tensor::from((Storage::Metal(decays), Shape::from((seq_len, n_v_heads)))),
+    });
     Ok((
         recurrent_output,
         next_conv_state,
         next_recurrent_state,
         replay,
-        false,
+        output_gated,
     ))
 }
 
@@ -1872,6 +3185,7 @@ struct DeltaNetReplay<'a> {
     n_heads: usize,
     key_dim: usize,
     value_dim: usize,
+    reuse_output: Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>,
 }
 
 impl CustomOp3 for DeltaNetReplay<'_> {
@@ -1939,16 +3253,28 @@ impl CustomOp3 for DeltaNetReplay<'_> {
         }
 
         let device = state.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(state_elements, DType::F32)
-            .with_label("qwen35-deltanet-replay")
-            .build()?;
-        let pipeline = named_pipeline(
-            device,
-            "qwen35_deltanet_replay_f32",
-            &DELTANET_REPLAY_PIPELINE,
-        )?;
+        // Reuse the uniquely-owned tentative private buffer when provided so
+        // speculative commit avoids allocating 48 x 3 MiB private buffers per pass.
+        let output = match &self.reuse_output {
+            Some(buf) => std::sync::Arc::clone(buf),
+            None => {
+                device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-replay")?
+            }
+        };
+        let vec4 = self.value_dim.is_multiple_of(4);
+        let pipeline = if vec4 {
+            named_pipeline(
+                device,
+                "qwen35_deltanet_replay_vec4_f32",
+                &DELTANET_REPLAY_VEC4_PIPELINE,
+            )?
+        } else {
+            named_pipeline(
+                device,
+                "qwen35_deltanet_replay_f32",
+                &DELTANET_REPLAY_PIPELINE,
+            )?
+        };
         let encoder = device.command_encoder()?;
         encoder.set_label("qwen35-deltanet-replay");
         encoder.set_compute_pipeline_state(&pipeline);
@@ -1963,13 +3289,18 @@ impl CustomOp3 for DeltaNetReplay<'_> {
         encoder_ref.set_bytes(6, &(self.n_heads as u32));
         encoder_ref.set_bytes(7, &(self.key_dim as u32));
         encoder_ref.set_bytes(8, &(self.value_dim as u32));
+        let dispatch_width = if vec4 {
+            state_elements / 4
+        } else {
+            state_elements
+        };
         encoder_ref.dispatch_threads(
             objc2_metal::MTLSize {
-                width: state_elements,
+                width: dispatch_width,
                 height: 1,
                 depth: 1,
             },
-            candle_metal_kernels::utils::get_block_dims(state_elements.min(256), 1, 1),
+            candle_metal_kernels::utils::get_block_dims(dispatch_width.min(256), 1, 1),
         );
         Ok((
             MetalStorage::new(output, device.clone(), state_elements, DType::F32),
@@ -1978,12 +3309,167 @@ impl CustomOp3 for DeltaNetReplay<'_> {
     }
 }
 
+struct ConvReplay {
+    conv_dim: usize,
+    kernel_size: usize,
+    tape_rows: usize,
+    replay_len: usize,
+    reuse_output: Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>,
+}
+
+impl CustomOp2 for ConvReplay {
+    fn name(&self) -> &'static str {
+        "qwen35-conv-replay"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _initial_state: &CpuStorage,
+        _initial_layout: &Layout,
+        _conv_inputs: &CpuStorage,
+        _inputs_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("qwen35-conv-replay is only dispatched on Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        initial_state: &MetalStorage,
+        initial_layout: &Layout,
+        conv_inputs: &MetalStorage,
+        inputs_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let state_elements = self.conv_dim * self.kernel_size;
+        let input_elements = self.tape_rows * self.conv_dim;
+        for (name, storage, layout, expected) in [
+            (
+                "initial_conv_state",
+                initial_state,
+                initial_layout,
+                state_elements,
+            ),
+            ("conv_inputs", conv_inputs, inputs_layout, input_elements),
+        ] {
+            if storage.dtype() != DType::F32
+                || !layout.is_contiguous()
+                || layout.shape().elem_count() != expected
+            {
+                candle_core::bail!(
+                    "{name} must be contiguous f32 with {expected} elements for Qwen3.5 conv replay"
+                )
+            }
+            if storage.device().id() != initial_state.device().id() {
+                candle_core::bail!("Qwen3.5 conv replay tensors are on different devices")
+            }
+        }
+        let device = initial_state.device();
+        let output = match &self.reuse_output {
+            Some(buf) => std::sync::Arc::clone(buf),
+            None => device.new_private_buffer(state_elements, DType::F32, "qwen35-conv-replay")?,
+        };
+        let pipeline = named_pipeline(device, "qwen35_conv_replay_f32", &CONV_REPLAY_PIPELINE)?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("qwen35-conv-replay");
+        encoder.set_compute_pipeline_state(&pipeline);
+        let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        let offset = |layout: &Layout| layout.start_offset() * DType::F32.size_in_bytes();
+        encoder_ref.set_input_buffer(0, Some(initial_state.buffer()), offset(initial_layout));
+        encoder_ref.set_input_buffer(1, Some(conv_inputs.buffer()), offset(inputs_layout));
+        encoder_ref.set_output_buffer(2, Some(&output), 0);
+        encoder_ref.set_bytes(3, &(self.conv_dim as u32));
+        encoder_ref.set_bytes(4, &(self.kernel_size as u32));
+        encoder_ref.set_bytes(5, &(self.replay_len as u32));
+        encoder_ref.dispatch_threads(
+            objc2_metal::MTLSize {
+                width: self.conv_dim,
+                height: 1,
+                depth: 1,
+            },
+            candle_metal_kernels::utils::get_block_dims(self.conv_dim.min(256), 1, 1),
+        );
+        Ok((
+            MetalStorage::new(output, device.clone(), state_elements, DType::F32),
+            Shape::from((self.conv_dim, self.kernel_size)),
+        ))
+    }
+}
+
+fn reusable_private_f32_buffer(
+    target: &Tensor,
+    initial: &Tensor,
+    expected_elements: usize,
+) -> Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>> {
+    if !target.device().same_device(initial.device()) || target.dtype() != DType::F32 {
+        return None;
+    }
+    let (target_storage, target_layout) = target.storage_and_layout();
+    let (initial_storage, _) = initial.storage_and_layout();
+    let (candle_core::Storage::Metal(target_metal), candle_core::Storage::Metal(initial_metal)) =
+        (&*target_storage, &*initial_storage)
+    else {
+        return None;
+    };
+    let expected_bytes = expected_elements.checked_mul(DType::F32.size_in_bytes())?;
+    if !target_layout.is_contiguous()
+        || target_layout.start_offset() != 0
+        || target_metal.buffer().length() != expected_bytes
+        || std::ptr::eq(
+            std::ptr::from_ref(target_metal.buffer().as_ref()) as *const (),
+            std::ptr::from_ref(initial_metal.buffer().as_ref()) as *const (),
+        )
+    {
+        return None;
+    }
+    Some(std::sync::Arc::new(target_metal.buffer().clone()))
+}
+
+pub(super) fn replay_conv_with_output(
+    initial_conv_state: &Tensor,
+    conv_inputs: &Tensor,
+    replay_len: usize,
+    reuse_target: Option<&Tensor>,
+) -> anyhow::Result<Tensor> {
+    let (conv_dim, kernel_size) = initial_conv_state.dims2()?;
+    let (tape_rows, input_dim) = conv_inputs.dims2()?;
+    anyhow::ensure!(
+        conv_dim == input_dim && (1..=tape_rows).contains(&replay_len),
+        "Qwen3.5 conv replay geometry mismatch"
+    );
+    let reuse_output = reuse_target.and_then(|target| {
+        reusable_private_f32_buffer(target, initial_conv_state, conv_dim * kernel_size)
+    });
+    initial_conv_state
+        .apply_op2_no_bwd(
+            conv_inputs,
+            &ConvReplay {
+                conv_dim,
+                kernel_size,
+                tape_rows,
+                replay_len,
+                reuse_output,
+            },
+        )
+        .map_err(Into::into)
+}
+
+#[cfg(test)]
 pub(super) fn replay(
     state: &Tensor,
     keys: &Tensor,
     deltas: &Tensor,
     decays: &Tensor,
     rows: usize,
+) -> anyhow::Result<Tensor> {
+    replay_with_output(state, keys, deltas, decays, rows, None)
+}
+
+pub(super) fn replay_with_output(
+    state: &Tensor,
+    keys: &Tensor,
+    deltas: &Tensor,
+    decays: &Tensor,
+    rows: usize,
+    reuse_target: Option<&Tensor>,
 ) -> anyhow::Result<Tensor> {
     let (tape_rows, n_heads, key_dim) = keys.dims3()?;
     let (delta_rows, delta_heads, value_dim) = deltas.dims3()?;
@@ -1997,6 +3483,9 @@ pub(super) fn replay(
         (1..=tape_rows).contains(&rows),
         "Qwen3.5 replay row count is out of range"
     );
+    let reuse_output = reuse_target.and_then(|target| {
+        reusable_private_f32_buffer(target, state, n_heads * key_dim * value_dim)
+    });
     state
         .apply_op3_no_bwd(
             keys,
@@ -2008,6 +3497,7 @@ pub(super) fn replay(
                 n_heads,
                 key_dim,
                 value_dim,
+                reuse_output,
             },
         )
         .map_err(Into::into)
@@ -2573,6 +4063,7 @@ mod tests {
                     value_dim,
                     kernel_size,
                     specialized,
+                    false,
                 )?;
                 let mut packed = state.flatten_all()?.to_vec1::<f32>()?;
                 packed.extend(output.flatten_all()?.to_vec1::<f32>()?);
@@ -2708,6 +4199,7 @@ mod tests {
                     conv_state: next_conv,
                     recurrent_state: next_state,
                     speculative_state: None,
+                    state_owner: std::sync::Arc::new(()),
                 });
             crate::architectures::compact_fixed_layer_cache(&mut cache)?;
             let crate::architectures::LayerCache::DeltaNet(cache) = cache else {
@@ -2722,6 +4214,7 @@ mod tests {
                             conv_state: cache.conv_state.clone(),
                             recurrent_state: cache.recurrent_state.clone(),
                             speculative_state: None,
+                            state_owner: std::sync::Arc::new(()),
                         }
                     )
                 )?,

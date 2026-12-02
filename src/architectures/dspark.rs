@@ -70,14 +70,7 @@ fn share(kv: &KvCache) -> KvCache {
             k: k.clone(),
             v: v.clone(),
         },
-        KvCache::PreallocatedF16(cache) => KvCache::PreallocatedF16(PreallocatedKvCache {
-            k: cache.k.clone(),
-            v: cache.v.clone(),
-            start: cache.start,
-            len: cache.len,
-            capacity: cache.capacity,
-            allocation_lanes: cache.allocation_lanes,
-        }),
+        KvCache::PreallocatedF16(cache) => KvCache::PreallocatedF16(cache.share_checkpoint()),
         KvCache::Quantized(_) => unreachable!("DSpark never quantizes its cache"),
     }
 }

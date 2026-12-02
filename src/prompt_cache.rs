@@ -18,6 +18,10 @@ use crate::{
     disk_kv_cache::StoredPrefixTag,
 };
 
+/// Minimum extra reused prompt tokens a disk KV snapshot must provide over a
+/// shorter RAM prompt-cache hit before preferring disk restore over RAM fork.
+pub(crate) const DISK_OVER_RAM_MIN_TOKEN_GAIN: usize = 512;
+
 /// A caller-supplied name for one prefix of a prompt. The engine keeps it
 /// with the state it caches for that prompt and lists it in
 /// [`PipelineStage::prompt_cache_inventory`], so a caller that no longer
@@ -261,7 +265,7 @@ impl PipelineStage {
         self.prompt_cache
             .entries
             .retain(|entry| entry.scope != scope);
-        if let Some(dir) = self.disk_prompt_cache_dir() {
+        if let Some(dir) = self.disk_prompt_cache_purge_dir() {
             crate::disk_kv_cache::purge_scope(&dir, scope);
         }
     }
@@ -278,6 +282,9 @@ impl PipelineStage {
         };
         let desired = self.desired_text_arithmetic(context);
         let matches = [false, true].map(|draft| {
+            if draft && self.speculative.is_none() {
+                return 0;
+            }
             self.prompt_cache
                 .entries
                 .iter()
@@ -286,6 +293,7 @@ impl PipelineStage {
                         && entry.last_used.elapsed() < self.prompt_cache.ttl_for(scope)
                         && entry.scope == scope
                         && entry.draft == draft
+                        && (!draft || self.session_speculative_ready(&entry.state))
                         && tokens.starts_with(&entry.tokens)
                         && TextArithmeticPolicy::compatible(
                             entry.state.text_arithmetic,
@@ -570,9 +578,18 @@ impl PipelineStage {
         self.can_admit_additional_state(state.kv_cache_tokens, state.fixed_cache_allocation_tokens)
     }
 
+    #[cfg(test)]
     fn fork_prompt_state(
         &self,
         state: &PipelineStageSessionState,
+    ) -> Result<PipelineStageSessionState> {
+        self.fork_prompt_state_with_draft(state, true)
+    }
+
+    fn fork_prompt_state_with_draft(
+        &self,
+        state: &PipelineStageSessionState,
+        include_draft: bool,
     ) -> Result<PipelineStageSessionState> {
         // Evicted snapshots and finished sessions can leave retired Metal
         // buffers in Candle's pool. Free them before copying another state;
@@ -591,11 +608,15 @@ impl PipelineStage {
                     .transpose()
             })
             .collect::<Result<_>>()?;
-        fork.speculative_cache = state
-            .speculative_cache
-            .as_ref()
-            .map(|cache| cache.fork())
-            .transpose()?;
+        fork.speculative_cache = if include_draft {
+            state
+                .speculative_cache
+                .as_ref()
+                .map(|cache| cache.fork())
+                .transpose()?
+        } else {
+            None
+        };
         let (capacity, allocated) = architectures::kv_cache_allocation_tokens(&fork.cache)?;
         // Charge only after every copy succeeds; Drop releases exactly this charge.
         fork.kv_token_budget.replace(0, state.kv_cache_tokens);
@@ -619,6 +640,7 @@ impl PipelineStage {
         tokens: &[u32],
         draft: bool,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
+        let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
         if !self.prompt_scope_allowed(scope) {
             return Ok(None);
@@ -627,34 +649,71 @@ impl PipelineStage {
             return Ok(None);
         };
         let desired = self.desired_text_arithmetic(context);
-        let index = self
-            .prompt_cache
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.pending.is_none()
-                    && entry.scope == scope
-                    && entry.image_keys.is_empty()
-                    && entry.draft == draft
-                    && tokens.starts_with(&entry.tokens)
-                    && TextArithmeticPolicy::compatible(
-                        entry.state.text_arithmetic,
-                        desired,
-                        entry.tokens.len(),
-                    )
-                    && (entry.logits.is_some() || tokens.len() > entry.tokens.len())
-                    && self.can_fork_prompt_state_with_embedded(&entry.state, false)
-            })
-            .max_by_key(|(_, entry)| entry.tokens.len())
-            .map(|(index, _)| index);
+        let find_ram_match = |stage: &Self, check_budget: bool| {
+            stage
+                .prompt_cache
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.pending.is_none()
+                        && entry.scope == scope
+                        && entry.image_keys.is_empty()
+                        && entry.draft == draft
+                        && (!draft || stage.session_speculative_ready(&entry.state))
+                        && tokens.starts_with(&entry.tokens)
+                        && TextArithmeticPolicy::compatible(
+                            entry.state.text_arithmetic,
+                            desired,
+                            entry.tokens.len(),
+                        )
+                        && (entry.logits.is_some() || tokens.len() > entry.tokens.len())
+                        && if check_budget {
+                            stage.can_fork_prompt_state_with_embedded(&entry.state, false)
+                        } else {
+                            stage.can_fork_prompt_state_structurally(&entry.state, false)
+                        }
+                })
+                .max_by_key(|(_, entry)| entry.tokens.len())
+                .map(|(index, _)| index)
+        };
+        let best_ram_tokens = find_ram_match(self, true)
+            .map_or(0, |index| self.prompt_cache.entries[index].tokens.len());
+        let min_disk_tokens = if best_ram_tokens == 0 {
+            1
+        } else {
+            best_ram_tokens.saturating_add(DISK_OVER_RAM_MIN_TOKEN_GAIN)
+        };
+        if tokens.len() >= min_disk_tokens
+            && let Some(restored) =
+                self.try_restore_from_disk(scope, tokens, &[], draft, true, min_disk_tokens)?
+        {
+            return Ok(Some(restored));
+        }
+        let mut index = find_ram_match(self, true);
+        if index.is_none()
+            && let Some(structural_idx) = find_ram_match(self, false)
+        {
+            let pin = Arc::new(());
+            self.prompt_cache.entries[structural_idx]
+                .pins
+                .push(Arc::downgrade(&pin));
+            let needed_tokens = self.prompt_cache.entries[structural_idx]
+                .state
+                .kv_cache_tokens;
+            let needed_fixed = self.prompt_cache.entries[structural_idx]
+                .state
+                .fixed_cache_allocation_tokens;
+            let prepared = self.prepare_kv_budget_for_restore(needed_tokens, needed_fixed);
+            drop(pin);
+            if prepared {
+                index = find_ram_match(self, true);
+            }
+        }
         let Some(index) = index else {
             // A miss costs a full prefill. Report how close the best published
             // snapshot in this scope came, so a diverging prompt can be told
             // apart from an evicted or expired one.
-            if let Some(restored) = self.try_restore_from_disk(scope, tokens, &[], draft)? {
-                return Ok(Some(restored));
-            }
             let published = self.prompt_cache.entries.iter().filter(|entry| {
                 entry.pending.is_none() && entry.scope == scope && entry.draft == draft
             });
@@ -683,7 +742,7 @@ impl PipelineStage {
             return Ok(None);
         };
         let entry = &self.prompt_cache.entries[index];
-        let state = self.fork_prompt_state(&entry.state)?;
+        let state = self.fork_prompt_state_with_draft(&entry.state, draft)?;
         let logits = entry.logits.clone();
         let reused = entry.tokens.len();
         let mut entry = self
@@ -712,6 +771,7 @@ impl PipelineStage {
         tokens: &[u32],
         draft: bool,
     ) -> Result<Option<(PipelineStageSessionState, usize)>> {
+        let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
         if !self.prompt_scope_allowed(scope) || tokens.is_empty() {
             return Ok(None);
@@ -722,8 +782,9 @@ impl PipelineStage {
         if self.desired_text_arithmetic(context).is_some() {
             return Ok(None);
         }
-        let index =
-            self.prompt_cache
+        let find_ram_match = |stage: &Self| {
+            stage
+                .prompt_cache
                 .entries
                 .iter()
                 .enumerate()
@@ -733,7 +794,7 @@ impl PipelineStage {
                         && entry.image_keys.is_empty()
                         && entry.state.text_arithmetic.is_none()
                         && tokens.starts_with(&entry.tokens)
-                        && self.can_fork_prompt_state_with_embedded(&entry.state, false)
+                        && stage.can_fork_prompt_state_with_embedded(&entry.state, false)
                         && (!draft
                             || (entry.draft
                                 && entry.state.speculative_cache.as_ref().is_some_and(|cache| {
@@ -741,20 +802,26 @@ impl PipelineStage {
                                 })))
                 })
                 .max_by_key(|(_, entry)| (entry.tokens.len(), !entry.draft))
-                .map(|(index, _)| index);
-        let Some(index) = index else {
-            if let Some((state, _logits, reused)) =
-                self.try_restore_from_disk(scope, tokens, &[], draft)?
-            {
-                return Ok(Some((state, reused)));
-            }
+                .map(|(index, _)| index)
+        };
+        let best_ram_tokens =
+            find_ram_match(self).map_or(0, |index| self.prompt_cache.entries[index].tokens.len());
+        let min_disk_tokens = if best_ram_tokens == 0 {
+            1
+        } else {
+            best_ram_tokens.saturating_add(DISK_OVER_RAM_MIN_TOKEN_GAIN)
+        };
+        if tokens.len() >= min_disk_tokens
+            && let Some((state, _logits, reused)) =
+                self.try_restore_from_disk(scope, tokens, &[], draft, false, min_disk_tokens)?
+        {
+            return Ok(Some((state, reused)));
+        }
+        let Some(index) = find_ram_match(self) else {
             return Ok(None);
         };
         let entry = &self.prompt_cache.entries[index];
-        let mut state = self.fork_prompt_state(&entry.state)?;
-        if !draft {
-            state.speculative_cache = None;
-        }
+        let state = self.fork_prompt_state_with_draft(&entry.state, draft)?;
         let reused = entry.tokens.len();
         let mut entry = self
             .prompt_cache
@@ -780,6 +847,7 @@ impl PipelineStage {
         image_keys: &[ImageSpanKey],
         draft: bool,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
+        let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
         if !self.prompt_scope_allowed(scope) || tokens.is_empty() {
             return Ok(None);
@@ -790,36 +858,50 @@ impl PipelineStage {
         if self.desired_text_arithmetic(context).is_some() {
             return Ok(None);
         }
-        let index = self
-            .prompt_cache
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.pending.is_none()
-                    && entry.scope == scope
-                    && entry.state.text_arithmetic.is_none()
-                    && tokens.starts_with(&entry.tokens)
-                    && prefix_image_keys_match(image_keys, &entry.image_keys, entry.tokens.len())
-                    && (entry.logits.is_some() || tokens.len() > entry.tokens.len())
-                    && self.can_fork_prompt_state_with_embedded(
-                        &entry.state,
-                        !entry.image_keys.is_empty(),
-                    )
-                    && (!draft
-                        || (entry.draft
-                            && entry
-                                .state
-                                .speculative_cache
-                                .as_ref()
-                                .is_some_and(|cache| cache.next_position() == entry.tokens.len())))
-            })
-            .max_by_key(|(_, entry)| (entry.tokens.len(), !entry.draft))
-            .map(|(index, _)| index);
-        let Some(index) = index else {
-            if let Some(restored) = self.try_restore_from_disk(scope, tokens, image_keys, draft)? {
-                return Ok(Some(restored));
-            }
+        let find_ram_match = |stage: &Self| {
+            stage
+                .prompt_cache
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.pending.is_none()
+                        && entry.scope == scope
+                        && entry.state.text_arithmetic.is_none()
+                        && tokens.starts_with(&entry.tokens)
+                        && prefix_image_keys_match(
+                            image_keys,
+                            &entry.image_keys,
+                            entry.tokens.len(),
+                        )
+                        && (entry.logits.is_some() || tokens.len() > entry.tokens.len())
+                        && stage.can_fork_prompt_state_with_embedded(
+                            &entry.state,
+                            !entry.image_keys.is_empty(),
+                        )
+                        && (!draft
+                            || (entry.draft
+                                && entry.state.speculative_cache.as_ref().is_some_and(|cache| {
+                                    cache.next_position() == entry.tokens.len()
+                                })))
+                })
+                .max_by_key(|(_, entry)| (entry.tokens.len(), !entry.draft))
+                .map(|(index, _)| index)
+        };
+        let best_ram_tokens =
+            find_ram_match(self).map_or(0, |index| self.prompt_cache.entries[index].tokens.len());
+        let min_disk_tokens = if best_ram_tokens == 0 {
+            1
+        } else {
+            best_ram_tokens.saturating_add(DISK_OVER_RAM_MIN_TOKEN_GAIN)
+        };
+        if tokens.len() >= min_disk_tokens
+            && let Some(restored) =
+                self.try_restore_from_disk(scope, tokens, image_keys, draft, true, min_disk_tokens)?
+        {
+            return Ok(Some(restored));
+        }
+        let Some(index) = find_ram_match(self) else {
             if tokens.len() >= 1024 {
                 let (snapshots, shared_tokens, snapshot_tokens, image_match) = self
                     .prompt_cache
@@ -861,10 +943,7 @@ impl PipelineStage {
             return Ok(None);
         };
         let entry = &self.prompt_cache.entries[index];
-        let mut state = self.fork_prompt_state(&entry.state)?;
-        if !draft {
-            state.speculative_cache = None;
-        }
+        let state = self.fork_prompt_state_with_draft(&entry.state, draft)?;
         let logits = entry.logits.clone();
         let reused = entry.tokens.len();
         let reused_images = entry.image_keys.len();
@@ -919,7 +998,16 @@ impl PipelineStage {
         shared_prefix: bool,
         prefix_tags: &[StoredPrefixTag],
     ) -> Result<Option<Arc<()>>> {
+        let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
+        // Multimodal lookup (`reuse_multimodal_prompt`) requires no prompt-length
+        // text arithmetic policy; avoid capturing unusable multimodal snapshots.
+        if !image_keys.is_empty()
+            && TextRequestContext::new(tokens.len())
+                .is_ok_and(|context| self.desired_text_arithmetic(context).is_some())
+        {
+            return Ok(None);
+        }
         // The disk copy is taken from the live state, so it does not depend
         // on this snapshot also fitting in memory.
         self.persist_state_to_disk(
@@ -945,12 +1033,7 @@ impl PipelineStage {
             Some("session state cannot be forked")
         } else if state.next_position != tokens.len() {
             Some("cache position does not match prompt length")
-        } else if draft
-            && state
-                .speculative_cache
-                .as_ref()
-                .is_some_and(|cache| cache.next_position() != state.next_position)
-        {
+        } else if draft && !self.session_speculative_ready(state) {
             Some("draft cache position does not match target")
         } else {
             None
@@ -974,6 +1057,14 @@ impl PipelineStage {
             );
             return Ok(None);
         }
+        let draft_bytes = if draft {
+            state
+                .speculative_cache
+                .as_ref()
+                .map_or(0, |cache| cache.live_bytes())
+        } else {
+            0
+        };
         let mut bytes = tokens
             .len()
             .saturating_mul(size_of::<u32>())
@@ -983,17 +1074,9 @@ impl PipelineStage {
                     .elem_count()
                     .saturating_mul(logits.dtype().size_in_bytes()),
             )
-            .saturating_add(
-                state
-                    .speculative_cache
-                    .as_ref()
-                    .map_or(0, |cache| cache.live_bytes()),
-            );
+            .saturating_add(draft_bytes);
         let mut attention_bytes = 0usize;
-        let mut fixed_state_bytes = state
-            .speculative_cache
-            .as_ref()
-            .map_or(0, |cache| cache.live_bytes());
+        let mut fixed_state_bytes = draft_bytes;
         for layer in state.cache.iter().flatten() {
             // Unsupported cache formats remain a cold prefill, not a request error.
             let Ok(layer_bytes) = architectures::live_layer_cache_bytes(layer) else {
@@ -1056,7 +1139,7 @@ impl PipelineStage {
             return Ok(None);
         };
         self.evict_planned_entries(victims);
-        let snapshot = self.fork_prompt_state(state)?;
+        let snapshot = self.fork_prompt_state_with_draft(state, draft)?;
         let logits = architectures::copy_persistent_tensor(logits)?;
         // Control cannot interleave with this exclusive stage borrow. Keep the
         // fence at the actual insert as well as at capture admission.
@@ -1125,13 +1208,32 @@ impl PipelineStage {
         key
     }
 
-    /// The folder this stage's prompt state is saved to, when saving to disk
-    /// is on and supported by the stage's KV format.
-    pub fn disk_prompt_cache_dir(&self) -> Option<std::path::PathBuf> {
+    fn disk_prompt_cache_purge_dir(&self) -> Option<std::path::PathBuf> {
         if !self.supports_disk_kv_cache() {
             return None;
         }
+        #[cfg(test)]
+        if let Some(dir) = &self.disk_cache_dir_override {
+            return Some(dir.clone());
+        }
         crate::disk_kv_cache::cache_dir(&self.disk_cache_model_key())
+    }
+
+    /// The folder this stage's prompt state is saved to, when prompt caching
+    /// is enabled, saving to disk is on, and the stage's KV format supports it.
+    pub fn disk_prompt_cache_dir(&self) -> Option<std::path::PathBuf> {
+        if self.prompt_cache.max_entries == 0 || self.prompt_cache.max_bytes == 0 {
+            return None;
+        }
+        self.disk_prompt_cache_purge_dir()
+    }
+
+    fn disk_prompt_cache_max_bytes(&self) -> u64 {
+        #[cfg(test)]
+        if self.disk_cache_dir_override.is_some() {
+            return 1024 * 1024 * 1024;
+        }
+        crate::disk_kv_cache::max_disk_bytes()
     }
 
     fn listed_prompt_entries(&self) -> impl Iterator<Item = &PromptEntry> {
@@ -1195,7 +1297,9 @@ impl PipelineStage {
             (entry.draft && entry.state.speculative_cache.is_some()).hash(&mut hasher);
             entry.prefix_tags.hash(&mut hasher);
         }
-        if self.supports_disk_kv_cache() {
+        let cache_enabled = self.prompt_cache.max_entries > 0 && self.prompt_cache.max_bytes > 0;
+        cache_enabled.hash(&mut hasher);
+        if cache_enabled && self.supports_disk_kv_cache() {
             crate::disk_kv_cache::store_revision().hash(&mut hasher);
         }
         hasher.finish()
@@ -1247,6 +1351,7 @@ impl PipelineStage {
         logits: Option<&Tensor>,
         kind: crate::disk_kv_cache::CheckpointKind,
     ) {
+        let draft = draft && self.speculative.is_some();
         if tokens.len() < crate::disk_kv_cache::min_tokens() {
             return;
         }
@@ -1263,13 +1368,11 @@ impl PipelineStage {
             // Rows computed under a prompt-length-dependent arithmetic rule
             // are not a prefix of any other prompt's rows.
             || state.text_arithmetic.is_some()
+            || TextRequestContext::new(tokens.len())
+                .is_ok_and(|context| self.desired_text_arithmetic(context).is_some())
             || state.next_position != tokens.len()
             || state.next_position != state.kv_cache_tokens
-            || (draft
-                && state
-                    .speculative_cache
-                    .as_ref()
-                    .is_some_and(|cache| cache.next_position() != state.next_position))
+            || (draft && !self.session_speculative_ready(state))
         {
             return;
         }
@@ -1280,14 +1383,14 @@ impl PipelineStage {
             .map_or_else(Vec::new, |draft| draft.rolling_evicted_kv_mask());
         if let Err(error) = crate::disk_kv_cache::save_snapshot(
             &dir,
-            crate::disk_kv_cache::max_disk_bytes(),
+            self.disk_prompt_cache_max_bytes(),
             crate::disk_kv_cache::SnapshotSource {
                 scope,
                 draft,
                 tokens,
                 image_keys,
                 cache: &state.cache,
-                speculative: state.speculative_cache.as_ref(),
+                speculative: draft.then_some(state.speculative_cache.as_ref()).flatten(),
                 sliding_layers: &sliding_layers,
                 sliding_draft_layers: &sliding_draft_layers,
                 prefix_tags,
@@ -1308,6 +1411,10 @@ impl PipelineStage {
 
     /// Next disk checkpoint boundary for a split stage during prefill.
     pub fn split_next_disk_checkpoint(&self, start: usize, prompt_len: usize) -> Option<usize> {
+        let context = TextRequestContext::new(prompt_len).ok()?;
+        if self.desired_text_arithmetic(context).is_some() {
+            return None;
+        }
         let boundary = self.next_disk_checkpoint(start)?;
         (boundary < prompt_len).then_some(boundary)
     }
@@ -1346,7 +1453,8 @@ impl PipelineStage {
         if tokens.len() >= crate::disk_kv_cache::min_tokens()
             && let Some(dir) = self.disk_prompt_cache_dir()
         {
-            for pos in crate::disk_kv_cache::available_resume_positions(
+            let stage_fixed = self.fixed_cache_budget_tokens();
+            for (pos, _disk_fixed) in crate::disk_kv_cache::available_resume_candidates(
                 &dir,
                 scope,
                 tokens,
@@ -1354,7 +1462,9 @@ impl PipelineStage {
                 false,
                 is_tail,
             ) {
-                positions.insert(pos);
+                if self.can_admit_disk_restore_after_idle_eviction(pos, stage_fixed) {
+                    positions.insert(pos);
+                }
             }
         }
         positions.into_iter().collect()
@@ -1408,7 +1518,8 @@ impl PipelineStage {
         if tokens.len() >= crate::disk_kv_cache::min_tokens()
             && let Some(dir) = self.disk_prompt_cache_dir()
         {
-            for pos in crate::disk_kv_cache::available_resume_positions(
+            let stage_fixed = self.fixed_cache_budget_tokens();
+            for (pos, _disk_fixed) in crate::disk_kv_cache::available_resume_candidates(
                 &dir,
                 scope,
                 tokens,
@@ -1416,7 +1527,9 @@ impl PipelineStage {
                 false,
                 is_tail,
             ) {
-                positions.insert(pos);
+                if self.can_admit_disk_restore_after_idle_eviction(pos, stage_fixed) {
+                    positions.insert(pos);
+                }
             }
         }
         (positions.into_iter().collect(), lease)
@@ -1485,7 +1598,7 @@ impl PipelineStage {
         }
         if let Some(index) = ram_idx {
             let entry = &self.prompt_cache.entries[index];
-            let state = self.fork_prompt_state(&entry.state)?;
+            let state = self.fork_prompt_state_with_draft(&entry.state, false)?;
             let logits = entry.logits.clone();
             let mut entry = self
                 .prompt_cache
@@ -1508,6 +1621,7 @@ impl PipelineStage {
             return Ok(None);
         };
         let device = self.device.clone();
+        let charged_fixed = self.fixed_cache_budget_tokens();
         let restored = match crate::disk_kv_cache::load_snapshot_at_admitted(
             &dir,
             scope,
@@ -1517,7 +1631,7 @@ impl PipelineStage {
             target_position,
             is_tail,
             &device,
-            |reused, fixed_slots| self.prepare_kv_budget_for_restore(reused, fixed_slots),
+            |reused, _disk_fixed| self.prepare_kv_budget_for_restore(reused, charged_fixed),
         ) {
             Ok(Some(restored)) => restored,
             Ok(None) => return Ok(None),
@@ -1532,14 +1646,14 @@ impl PipelineStage {
         self.kv_token_budget.replace(0, reused);
         self.kv_token_budget.replace_allocated(0, allocated);
         self.kv_token_budget
-            .replace_fixed_allocated(0, restored.fixed_cache_allocation_tokens);
+            .replace_fixed_allocated(0, charged_fixed);
         state.cache = restored.cache;
         state.speculative_cache = restored.speculative_cache;
         state.next_position = reused;
         state.kv_cache_tokens = reused;
         state.kv_cache_lane_capacity_tokens = capacity;
         state.kv_cache_allocation_tokens = allocated;
-        state.fixed_cache_allocation_tokens = restored.fixed_cache_allocation_tokens;
+        state.fixed_cache_allocation_tokens = charged_fixed;
         state.has_embedded_prompt = restored.has_embedded_prompt;
         Ok(Some((state, restored.logits)))
     }
@@ -1558,6 +1672,14 @@ impl PipelineStage {
         is_turn_end: bool,
     ) -> Result<Option<Arc<()>>> {
         self.prune_prompt_cache();
+        // Split cache lookup rejects prompt-length-dependent arithmetic rules;
+        // skip capture so unusable snapshots never occupy RAM/disk or inventory.
+        let Ok(context) = TextRequestContext::new(full_prompt_tokens) else {
+            return Ok(None);
+        };
+        if state.text_arithmetic.is_some() || self.desired_text_arithmetic(context).is_some() {
+            return Ok(None);
+        }
         let stored_tags: Vec<StoredPrefixTag> = prefix_tags
             .iter()
             .map(|tag| StoredPrefixTag {
@@ -1634,7 +1756,7 @@ impl PipelineStage {
             return Ok(None);
         };
         self.evict_planned_entries(victims);
-        let snapshot = self.fork_prompt_state(state)?;
+        let snapshot = self.fork_prompt_state_with_draft(state, false)?;
         let copied_logits = logits
             .map(architectures::copy_persistent_tensor)
             .transpose()?;
@@ -1663,6 +1785,42 @@ impl PipelineStage {
         Ok(Some(ticket))
     }
 
+    /// Non-destructive check of whether restoring `restored_tokens` + `fixed_slots`
+    /// fits within the stage's KV budget now or after evicting unpinned idle RAM
+    /// prompt snapshots.
+    fn can_admit_disk_restore_after_idle_eviction(
+        &self,
+        restored_tokens: usize,
+        fixed_slots: usize,
+    ) -> bool {
+        let Ok(needed_attn) =
+            self.predicted_allocation_for_cache(restored_tokens.max(1), true, 0, 0)
+        else {
+            return false;
+        };
+        let needed_fixed = fixed_slots.max(self.fixed_cache_budget_tokens());
+        if self.can_admit_additional_state(needed_attn, needed_fixed) {
+            return true;
+        }
+        let (mut evict_attn, mut evict_retained, mut evict_fixed) = (0usize, 0usize, 0usize);
+        for entry in &self.prompt_cache.entries {
+            if !entry.is_pinned() {
+                evict_attn = evict_attn.saturating_add(entry.state.kv_cache_allocation_tokens);
+                evict_retained = evict_retained.saturating_add(entry.state.kv_cache_tokens);
+                evict_fixed = evict_fixed
+                    .saturating_add(entry.state.fixed_cache_allocation_tokens)
+                    .saturating_add(entry.extra_allocation_slots);
+            }
+        }
+        self.can_admit_additional_state_after_eviction(
+            needed_attn,
+            needed_fixed,
+            evict_attn,
+            evict_retained,
+            evict_fixed,
+        )
+    }
+
     /// Check whether restoring `restored_tokens` + `fixed_slots` from disk
     /// fits within the stage's KV budget, evicting idle RAM prompt snapshots
     /// (and flushing Metal buffers) if needed before any disk I/O starts.
@@ -1671,6 +1829,9 @@ impl PipelineStage {
         restored_tokens: usize,
         fixed_slots: usize,
     ) -> bool {
+        if !self.can_admit_disk_restore_after_idle_eviction(restored_tokens, fixed_slots) {
+            return false;
+        }
         let Ok(needed_attn) =
             self.predicted_allocation_for_cache(restored_tokens.max(1), true, 0, 0)
         else {
@@ -1687,15 +1848,20 @@ impl PipelineStage {
         self.can_admit_additional_state(needed_attn, needed_fixed)
     }
 
-    /// Restore the longest stored prefix of `tokens`. Returns the state, the
-    /// logits when the whole prompt was stored, and how many tokens it covers.
+    /// Restore the longest stored prefix of `tokens` covering at least
+    /// `min_reused_tokens`. Returns the state, the logits when the whole prompt
+    /// was stored, and how many tokens it covers.
+    #[allow(clippy::too_many_arguments)]
     fn try_restore_from_disk(
         &mut self,
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
         draft: bool,
+        require_logits_at_end: bool,
+        min_reused_tokens: usize,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
+        let draft = draft && self.speculative.is_some();
         if !self.prompt_scope_allowed(scope) || tokens.len() < crate::disk_kv_cache::min_tokens() {
             return Ok(None);
         }
@@ -1708,14 +1874,19 @@ impl PipelineStage {
             return Ok(None);
         };
         let device = self.device.clone();
+        let charged_fixed = self.fixed_cache_budget_tokens();
         let restored = match crate::disk_kv_cache::load_best_snapshot_admitted(
             &dir,
             scope,
             tokens,
             image_keys,
             draft,
+            require_logits_at_end,
             &device,
-            |reused, fixed_slots| self.prepare_kv_budget_for_restore(reused, fixed_slots),
+            |reused, _disk_fixed| {
+                reused >= min_reused_tokens
+                    && self.prepare_kv_budget_for_restore(reused, charged_fixed)
+            },
         ) {
             Ok(Some(restored)) => restored,
             Ok(None) => return Ok(None),
@@ -1731,14 +1902,14 @@ impl PipelineStage {
         self.kv_token_budget.replace(0, reused);
         self.kv_token_budget.replace_allocated(0, allocated);
         self.kv_token_budget
-            .replace_fixed_allocated(0, restored.fixed_cache_allocation_tokens);
+            .replace_fixed_allocated(0, charged_fixed);
         state.cache = restored.cache;
         state.speculative_cache = restored.speculative_cache;
         state.next_position = reused;
         state.kv_cache_tokens = reused;
         state.kv_cache_lane_capacity_tokens = capacity;
         state.kv_cache_allocation_tokens = allocated;
-        state.fixed_cache_allocation_tokens = restored.fixed_cache_allocation_tokens;
+        state.fixed_cache_allocation_tokens = charged_fixed;
         state.has_embedded_prompt = restored.has_embedded_prompt;
         Ok(Some((state, restored.logits, reused)))
     }
@@ -1753,8 +1924,10 @@ impl PipelineStage {
         draft: bool,
         state: &mut PipelineStageSessionState,
     ) -> bool {
+        let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
         if !self.reserved_prompt_scope_registered(scope)
+            || draft
             || self.prompt_cache.max_entries == 0
             || self.prompt_cache.max_bytes == 0
             || state.resume_invalidated
@@ -1897,7 +2070,7 @@ mod tests {
         let tokens = vec![1u32; crate::disk_kv_cache::min_tokens() + 64];
         assert!(
             stage
-                .try_restore_from_disk("owner", &tokens, &[], false)?
+                .try_restore_from_disk("owner", &tokens, &[], false, true, 1)?
                 .is_none()
         );
         assert!(
@@ -2157,7 +2330,7 @@ mod tests {
         let shared_ttl = stage.prompt_cache.ttl;
         idle(&mut stage, shared_ttl + Duration::from_secs(1));
         assert_eq!(stage.prompt_cache_match_tokens("pool", &[0, 1, 1]), (0, 0));
-        assert_eq!(stage.prompt_cache_match_tokens(owned, &[0, 1, 1]), (0, 2));
+        assert_eq!(stage.prompt_cache_match_tokens(owned, &[0, 1, 1]), (2, 0));
         assert!(stage.reuse_prompt("pool", &[0, 1, 1], true)?.is_none());
         assert!(stage.reuse_prompt(owned, &[0, 1, 1], true)?.is_some());
         let reserved_ttl = stage.prompt_cache.reserved_ttl;
@@ -2211,7 +2384,7 @@ mod tests {
         assert!(stage.can_fork_prompt_state(&stage.prompt_cache.entries[0].state));
         assert!(!stage.can_fork_prompt_state(&stage.prompt_cache.entries[1].state));
         let prompt = [0, 1, 0, 1, 0];
-        assert_eq!(stage.prompt_cache_match_tokens("alice", &prompt), (0, 2));
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &prompt), (2, 0));
         let (mut warm, _, reused) = stage
             .reuse_prompt("alice", &prompt, true)?
             .expect("a smaller matching snapshot fits the existing budget");
@@ -2263,10 +2436,9 @@ mod tests {
         assert_eq!(warm.reused_prompt_tokens(), 2);
         assert_eq!(warm.generated(), cold.generated());
         for (scope, tokens, draft) in [
-            (bob, vec![0, 1], true),
-            (alice, vec![1, 1], true),
-            (alice, vec![0], true),
-            (alice, vec![0, 1], false),
+            (bob, vec![0, 1], false),
+            (alice, vec![1, 1], false),
+            (alice, vec![0], false),
         ] {
             assert!(stage.reuse_prompt(scope, &tokens, draft)?.is_none());
         }
@@ -2413,10 +2585,9 @@ mod tests {
         assert!(stage.reuse_prompt("alice", &[0, 1], true)?.is_none());
         finish(&mut stage, &mut first)?;
         for (scope, tokens, draft) in [
-            ("bob", vec![0, 1], true),
-            ("alice", vec![1, 1], true),
-            ("alice", vec![0], true),
-            ("alice", vec![0, 1], false),
+            ("bob", vec![0, 1], false),
+            ("alice", vec![1, 1], false),
+            ("alice", vec![0], false),
         ] {
             assert!(stage.reuse_prompt(scope, &tokens, draft)?.is_none());
         }
@@ -2443,7 +2614,7 @@ mod tests {
         let before_bytes = stage.prompt_cache_bytes();
         let before_allocation = stage.total_kv_cache_allocation_tokens();
         let before_use = stage.prompt_cache.entries.back().unwrap().last_used;
-        assert_eq!(stage.prompt_cache_match_tokens("alice", &[0, 1, 1]), (0, 2));
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &[0, 1, 1]), (2, 0));
         for (scope, tokens) in [
             ("bob", vec![0, 1]),
             ("alice", vec![1, 1]),
@@ -2524,7 +2695,7 @@ mod tests {
         // Row 136 used M1 under the old request. Only the shorter snapshot
         // remains valid when the new request moves that row into the M4 span.
         let longer = vec![0; 140];
-        assert_eq!(stage.prompt_cache_match_tokens("alice", &longer), (0, 113));
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &longer), (113, 0));
         let mut partial = generation(&stage, "alice", &longer);
         assert!(partial.step_with_prefill_budget(&mut stage, 1)?.is_none());
         assert_eq!(partial.reused_prompt_tokens(), 113);
@@ -2922,7 +3093,7 @@ mod tests {
 
         let mut changed = vec![0; 81];
         changed[64] = 1;
-        assert_eq!(stage.prompt_cache_match_tokens("alice", &changed), (0, 64));
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &changed), (64, 0));
         let mut next = generation(&stage, "alice", &changed);
         next.set_shared_prompt_prefix(64);
         assert!(next.step_with_prefill_budget(&mut stage, 8)?.is_none());
@@ -3016,12 +3187,11 @@ mod tests {
             stage.prompt_cache_match_tokens(scope, &prompt[..96]),
             (0, 0)
         );
-        assert!(stage.reuse_prompt(scope, &prompt[..96], true)?.is_none());
-        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (0, 96));
+        assert!(stage.reuse_prompt(scope, &prompt[..96], false)?.is_none());
+        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (96, 0));
         for (owner, tokens, draft) in [
-            (scope, vec![1; 137], true),
-            ("reserved:other", prompt.clone(), true),
-            (scope, prompt.clone(), false),
+            (scope, vec![1; 137], false),
+            ("reserved:other", prompt.clone(), false),
         ] {
             assert!(stage.reuse_prompt(owner, &tokens, draft)?.is_none());
         }
@@ -3096,7 +3266,7 @@ mod tests {
             assert!(first.step_with_prefill_budget(&mut stage, 32)?.is_none());
         }
         assert!(first.retain_cancelled_input_prefix(&mut stage, scope));
-        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (0, 96));
+        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (96, 0));
 
         let mut second = generation(&stage, scope, &prompt);
         assert!(second.step_with_prefill_budget(&mut stage, 17)?.is_none());
@@ -3104,7 +3274,7 @@ mod tests {
         assert_eq!(second.next_position(&stage), 113);
         assert!(second.generated().is_empty());
         assert!(second.retain_cancelled_input_prefix(&mut stage, scope));
-        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (0, 113));
+        assert_eq!(stage.prompt_cache_match_tokens(scope, &prompt), (113, 0));
         let entry = stage.prompt_cache.entries.back().unwrap();
         assert_eq!(entry.tokens, prompt[..113]);
         assert!(entry.logits.is_none());
@@ -3280,7 +3450,7 @@ mod tests {
         assert_eq!(stage.prompt_cache.entries.len(), 1);
         assert_eq!(
             stage.prompt_cache_match_tokens("owner", &[0, 1, 0, 1, 0]),
-            (0, 4)
+            (4, 0)
         );
 
         let mut warm = generation(&stage, "owner", &[0, 1, 0, 1, 0]);
@@ -3641,6 +3811,618 @@ mod tests {
             stage.clear_session_state(state);
         }
         stage.clear_prompt_cache();
+        Ok(())
+    }
+
+    #[test]
+    fn non_draft_stage_shares_prompt_cache_across_sampled_and_greedy_turns() -> Result<()> {
+        let mut stage = test_stage();
+        let prompt = vec![0u32, 1, 0, 1, 0, 1];
+        let sampled_params = SamplingParams {
+            temperature: 0.7,
+            seed: None,
+            max_tokens: 3,
+            ..SamplingParams::default()
+        };
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            seed: Some(42),
+            max_tokens: 3,
+            ..SamplingParams::default()
+        };
+
+        // Sampled turn on a non-draft stage with caller requesting draft decoding
+        // must normalize draft=false, not report a fallback, and store in plain bucket.
+        let mut sampled =
+            GenerationSession::new(&stage, prompt.clone(), sampled_params.clone(), vec![]);
+        sampled.set_speculative_decoding_enabled(&stage, true);
+        sampled.enable_prompt_cache("shared-user".into());
+        assert!(!sampled.speculative_stats().fell_back);
+        finish(&mut stage, &mut sampled)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert!(!stage.prompt_cache.entries[0].draft);
+        assert_eq!(
+            stage.prompt_cache_match_tokens("shared-user", &prompt),
+            (prompt.len(), 0)
+        );
+
+        // Greedy turn must hit the sampled turn's cached prompt directly.
+        let mut greedy =
+            GenerationSession::new(&stage, prompt.clone(), greedy_params.clone(), vec![]);
+        greedy.set_speculative_decoding_enabled(&stage, true);
+        greedy.enable_prompt_cache("shared-user".into());
+        assert!(!greedy.speculative_stats().fell_back);
+        greedy.step(&mut stage)?;
+        assert_eq!(greedy.reused_prompt_tokens(), prompt.len());
+        greedy.discard_cache(&mut stage);
+
+        // Conversely, warming with a greedy turn must be hit by a sampled turn.
+        stage.clear_prompt_cache();
+        let mut greedy_warm = GenerationSession::new(&stage, prompt.clone(), greedy_params, vec![]);
+        greedy_warm.set_speculative_decoding_enabled(&stage, true);
+        greedy_warm.enable_prompt_cache("shared-user".into());
+        finish(&mut stage, &mut greedy_warm)?;
+
+        let mut sampled_warm =
+            GenerationSession::new(&stage, prompt.clone(), sampled_params, vec![]);
+        sampled_warm.set_speculative_decoding_enabled(&stage, true);
+        sampled_warm.enable_prompt_cache("shared-user".into());
+        sampled_warm.step(&mut stage)?;
+        assert_eq!(sampled_warm.reused_prompt_tokens(), prompt.len());
+        sampled_warm.discard_cache(&mut stage);
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn drafted_stage_separates_modes_and_strips_draft_on_plain_fallback_capture() -> Result<()> {
+        // Target context 32, draft context 16: prompts > 16 fall back mid-prefill.
+        let (mut stage, _) = crate::session_state_tests::speculative_boundary_stage(32, Some(16))?;
+        stage.set_prompt_cache_limits(1 << 20, 8, Duration::from_secs(60));
+        let sampled = SamplingParams {
+            temperature: 0.7,
+            seed: None,
+            max_tokens: 3,
+            ..SamplingParams::default()
+        };
+
+        // Short prompt fits draft context: captured under draft mode only.
+        let short = vec![0u32, 1, 0, 1];
+        let mut draft_session =
+            GenerationSession::new(&stage, short.clone(), sampled.clone(), vec![]);
+        draft_session.set_speculative_decoding_enabled(&stage, true);
+        draft_session.enable_prompt_cache("alice".into());
+        finish(&mut stage, &mut draft_session)?;
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &short), (0, 4));
+        assert!(stage.reuse_prompt("alice", &short, false)?.is_none());
+        assert!(stage.reuse_prompt("alice", &short, true)?.is_some());
+
+        // Long prompt exceeds draft context (20 > 16): falls back to target-only
+        // during prefill and must capture cleanly as a plain entry with no stale
+        // speculative_cache attached.
+        let long = vec![1u32; 20];
+        let mut fallback = GenerationSession::new(&stage, long.clone(), sampled.clone(), vec![]);
+        fallback.set_speculative_decoding_enabled(&stage, true);
+        fallback.enable_prompt_cache("alice".into());
+        finish(&mut stage, &mut fallback)?;
+        assert!(fallback.speculative_stats().fell_back);
+        assert_eq!(stage.prompt_cache_match_tokens("alice", &long), (20, 0));
+        let plain_entry = stage
+            .prompt_cache
+            .entries
+            .iter()
+            .find(|entry| entry.tokens == long)
+            .expect("fallback prompt captured as plain entry");
+        assert!(!plain_entry.draft);
+        assert!(
+            plain_entry.state.speculative_cache.is_none(),
+            "plain prompt snapshot must not retain stale draft cache"
+        );
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_prompt_prefers_longer_disk_snapshot_above_threshold_and_preserves_ram_on_reject()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.context_length = 16_384;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(32_768)?;
+        stage.set_prompt_cache_limits(1 << 24, 16, Duration::from_secs(60));
+
+        let full_prompt: Vec<u32> = (0..4_200).map(|i| (i % 2) as u32).collect();
+        let disk_len = 4_096usize;
+        let short_ram_len = 512usize;
+        let near_ram_len = 3_840usize; // 4096 - 3840 = 256 < DISK_OVER_RAM_MIN_TOKEN_GAIN (512)
+
+        // Persist a 4096-token disk snapshot (with logits so exact end works too).
+        let mut disk_state = stage.new_session_state();
+        let out = stage.forward_with_session(
+            &mut disk_state,
+            StageInput::Tokens(full_prompt[..disk_len].to_vec()),
+            disk_len,
+            0,
+        )?;
+        let StageOutput::Logits(logits) = out else {
+            panic!("expected logits");
+        };
+        let ticket = stage
+            .capture_prompt(
+                "alice",
+                &full_prompt[..disk_len],
+                false,
+                &disk_state,
+                &logits,
+                false,
+            )?
+            .expect("disk snapshot ticket");
+        stage.publish_prompt(&ticket);
+        stage.clear_session_state(&mut disk_state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+
+        // Clear RAM and keep only a short 512-token shared prefix in RAM.
+        stage.clear_prompt_cache();
+        let mut short_state = stage.new_session_state();
+        let StageOutput::Logits(short_logits) = stage.forward_with_session(
+            &mut short_state,
+            StageInput::Tokens(full_prompt[..short_ram_len].to_vec()),
+            short_ram_len,
+            0,
+        )?
+        else {
+            panic!("expected logits");
+        };
+        let short_ticket = stage
+            .capture_prompt(
+                "alice",
+                &full_prompt[..short_ram_len],
+                false,
+                &short_state,
+                &short_logits,
+                true,
+            )?
+            .expect("short RAM ticket");
+        stage.publish_prompt(&short_ticket);
+        stage.clear_session_state(&mut short_state);
+
+        // 1. Disk snapshot (4096) beats short RAM hit (512) by 3584 >= 512 tokens.
+        let (mut restored, _, reused) = stage
+            .reuse_prompt("alice", &full_prompt, false)?
+            .expect("disk snapshot should be preferred over short RAM hit");
+        assert_eq!(reused, disk_len);
+        stage.clear_session_state(&mut restored);
+
+        // 2. When RAM already matches 3840 tokens (disk gain 256 < 512), keep RAM.
+        let mut near_state = stage.new_session_state();
+        let StageOutput::Logits(near_logits) = stage.forward_with_session(
+            &mut near_state,
+            StageInput::Tokens(full_prompt[..near_ram_len].to_vec()),
+            near_ram_len,
+            0,
+        )?
+        else {
+            panic!("expected logits");
+        };
+        let near_ticket = stage
+            .capture_prompt(
+                "alice",
+                &full_prompt[..near_ram_len],
+                false,
+                &near_state,
+                &near_logits,
+                false,
+            )?
+            .expect("near RAM ticket");
+        stage.publish_prompt(&near_ticket);
+        stage.clear_session_state(&mut near_state);
+
+        let (mut ram_hit, _, reused) = stage
+            .reuse_prompt("alice", &full_prompt, false)?
+            .expect("near RAM hit should be reused");
+        assert_eq!(reused, near_ram_len);
+        stage.clear_session_state(&mut ram_hit);
+
+        // 3. When budget cannot admit the 4096-token disk restore (resident cap 3000),
+        // disk must NOT evict the 512-token RAM entry and reuse_prompt must still return RAM.
+        stage.clear_prompt_cache();
+        stage.set_max_total_kv_tokens(6_000)?;
+        let mut kept_state = stage.new_session_state();
+        let StageOutput::Logits(kept_logits) = stage.forward_with_session(
+            &mut kept_state,
+            StageInput::Tokens(full_prompt[..short_ram_len].to_vec()),
+            short_ram_len,
+            0,
+        )?
+        else {
+            panic!("expected logits");
+        };
+        let kept_ticket = stage
+            .capture_prompt(
+                "alice",
+                &full_prompt[..short_ram_len],
+                false,
+                &kept_state,
+                &kept_logits,
+                true,
+            )?
+            .expect("kept RAM ticket");
+        stage.publish_prompt(&kept_ticket);
+        stage.clear_session_state(&mut kept_state);
+
+        let (mut fallback_ram, _, reused) = stage
+            .reuse_prompt("alice", &full_prompt, false)?
+            .expect("unadmittable disk snapshot must preserve and return RAM hit");
+        assert_eq!(reused, short_ram_len);
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        stage.clear_session_state(&mut fallback_ram);
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn split_cache_positions_filters_unadmittable_disk_candidates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.layer_range = crate::LayerRange::new(0, 1, 2);
+        stage.context_length = 16_384;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(16_384)?;
+        stage.set_prompt_cache_limits(1 << 24, 16, Duration::from_secs(60));
+
+        let tokens: Vec<u32> = (0..8_192).map(|i| (i % 2) as u32).collect();
+        let mut state = stage.new_session_state();
+        stage.forward_with_session(
+            &mut state,
+            StageInput::Tokens(tokens[..4_096].to_vec()),
+            4_096,
+            0,
+        )?;
+        if let Some(t1) = stage.capture_split_prompt(
+            "alice",
+            &tokens[..4_096],
+            tokens.len(),
+            &state,
+            None,
+            &[],
+            true,
+        )? {
+            stage.publish_split_prompt(&t1);
+        }
+        stage.forward_with_session(
+            &mut state,
+            StageInput::Tokens(tokens[4_096..8_192].to_vec()),
+            4_096,
+            4_096,
+        )?;
+        if let Some(t2) = stage.capture_split_prompt(
+            "alice",
+            &tokens[..8_192],
+            tokens.len(),
+            &state,
+            None,
+            &[],
+            true,
+        )? {
+            stage.publish_split_prompt(&t2);
+        }
+        stage.clear_session_state(&mut state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        stage.clear_prompt_cache();
+
+        // Tighten local KV headroom to 12,000 tokens (resident cap 6,000 with 1/2 copy
+        // reserve): 4096 fits, 8192 does not.
+        stage.set_max_total_kv_tokens(12_000)?;
+        let proposed = stage.split_cache_positions("alice", &tokens);
+        assert!(
+            proposed.contains(&4_096),
+            "admittable 4096 disk position should be proposed: {proposed:?}"
+        );
+        assert!(
+            !proposed.contains(&8_192),
+            "unadmittable 8192 disk position must be filtered out: {proposed:?}"
+        );
+
+        let (pinned, _) = stage.pin_split_cache_positions("alice", &tokens);
+        assert!(pinned.contains(&4_096), "pinned: {pinned:?}");
+        assert!(
+            !pinned.contains(&8_192),
+            "unadmittable 8192 disk position must be filtered from pin_split_cache_positions: {pinned:?}"
+        );
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_stage_skips_split_and_multimodal_prompt_cache_capture() -> Result<()> {
+        use candle_core::{DType, Device};
+        let dir = tempfile::tempdir()?;
+        let mut stage = crate::session_state_tests::arithmetic_test_stage();
+        stage.layer_range = crate::LayerRange::new(0, 1, 2);
+        stage.context_length = 16_384;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(16_384)?;
+        stage.set_prompt_cache_limits(1 << 24, 16, Duration::from_secs(60));
+
+        // 1. split_next_disk_checkpoint returns None when request arithmetic is active.
+        assert_eq!(stage.split_next_disk_checkpoint(0, 4_096), None);
+
+        // 2. capture_split_prompt skips both RAM and disk capture.
+        let tokens = vec![0u32; 4_096];
+        let mut state = stage.new_session_state();
+        let context = TextRequestContext::new(tokens.len())?;
+        stage.prefill_text_with_session(
+            &mut state,
+            StageInput::Tokens(tokens.clone()),
+            tokens.len(),
+            0,
+            context,
+        )?;
+        assert!(
+            stage
+                .capture_split_prompt("alice", &tokens, tokens.len(), &state, None, &[], true)?
+                .is_none()
+        );
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        assert!(
+            stage.prompt_cache.entries.is_empty(),
+            "split capture on arithmetic stage must skip RAM"
+        );
+        assert!(
+            std::fs::read_dir(dir.path())?.next().is_none(),
+            "split capture on arithmetic stage must skip disk"
+        );
+
+        // 3. capture_prompt_with_images (non-empty image_keys) also skips RAM and disk.
+        let logits = Tensor::zeros(2, DType::F32, &Device::Cpu)?;
+        let image_keys = [ImageSpanKey {
+            start: 0,
+            len: 4,
+            digest: [7u8; 32],
+        }];
+        assert!(
+            stage
+                .capture_prompt_with_images(
+                    "alice",
+                    &tokens,
+                    &image_keys,
+                    false,
+                    &state,
+                    &logits,
+                    false,
+                    &[],
+                )?
+                .is_none()
+        );
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        assert!(
+            stage.prompt_cache.entries.is_empty(),
+            "multimodal capture on arithmetic stage must skip RAM"
+        );
+        assert!(
+            std::fs::read_dir(dir.path())?.next().is_none(),
+            "multimodal capture on arithmetic stage must skip disk"
+        );
+
+        stage.clear_session_state(&mut state);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_kv_budget_for_restore_preserves_ram_snapshots_when_restore_cannot_fit() -> Result<()>
+    {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let mut shared = generation(&stage, "owner", &[0, 1, 0, 1]);
+        shared.set_speculative_decoding_enabled(&stage, false);
+        finish(&mut stage, &mut shared)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        stage.prompt_cache.entries[0].shared_prefix = true;
+
+        let mut regular = generation(&stage, "owner", &[1, 0, 1, 0]);
+        regular.set_speculative_decoding_enabled(&stage, false);
+        finish(&mut stage, &mut regular)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 2);
+
+        // Request a restore larger than the stage's entire KV budget even if
+        // RAM cache were completely empty. It must return false WITHOUT
+        // evicting any existing RAM snapshots (including shared_prefix).
+        stage.set_max_total_kv_tokens(2_048)?;
+        let huge_restore = 8_192;
+        assert!(!stage.prepare_kv_budget_for_restore(huge_restore, 0));
+        assert_eq!(
+            stage.prompt_cache.entries.len(),
+            2,
+            "unadmittable disk restore must not evict existing RAM prompt snapshots"
+        );
+        assert!(stage.prompt_cache.entries[0].shared_prefix);
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_prompt_prefix_restores_disk_checkpoint_without_logits_at_slice_end() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.context_length = 8_192;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(16_384)?;
+        stage.set_prompt_cache_limits(1 << 24, 8, Duration::from_secs(300));
+
+        // Persist a Grid checkpoint (no logits!) at 4096 tokens, simulating a
+        // pre-image prefix slice matching an exact disk block / grid boundary.
+        let prefix_len = 4_096usize;
+        let tokens: Vec<u32> = (0..prefix_len).map(|i| (i % 2) as u32).collect();
+        let mut state = stage.new_session_state();
+        stage.forward_with_session(
+            &mut state,
+            StageInput::Tokens(tokens.clone()),
+            prefix_len,
+            0,
+        )?;
+        stage.persist_state_to_disk(
+            "alice",
+            &tokens,
+            &[],
+            false,
+            &state,
+            &[],
+            None,
+            crate::disk_kv_cache::CheckpointKind::Grid,
+        );
+        stage.clear_session_state(&mut state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        stage.clear_prompt_cache();
+
+        // Exact-end `reuse_prompt` requires logits, so it cannot use the
+        // logit-less 4096 Grid checkpoint and falls back to the 3072 block...
+        let (mut exact_fallback, _, exact_reused) = stage
+            .reuse_prompt("alice", &tokens, false)?
+            .expect("reuse_prompt falls back to shorter block boundary");
+        assert!(
+            exact_reused < prefix_len,
+            "exact-end reuse_prompt must not restore logit-less endpoint {prefix_len}: got {exact_reused}"
+        );
+        stage.clear_session_state(&mut exact_fallback);
+        // ...whereas `reuse_prompt_prefix` (for pre-image prefix slices) discards
+        // logits and MUST restore the full logit-less disk checkpoint at `prefix_len`.
+        let (mut restored, reused) = stage
+            .reuse_prompt_prefix("alice", &tokens, false)?
+            .expect("reuse_prompt_prefix must restore disk checkpoint without logits");
+        assert_eq!(reused, prefix_len);
+        assert_eq!(restored.next_position, prefix_len);
+        stage.clear_session_state(&mut restored);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_prompt_cache_limits_disables_disk_restore_and_checkpoints_while_allowing_purge()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.context_length = 8_192;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(16_384)?;
+        stage.set_prompt_cache_limits(1 << 24, 8, Duration::from_secs(300));
+
+        let tokens: Vec<u32> = (0..4_096).map(|i| (i % 2) as u32).collect();
+        let mut state = stage.new_session_state();
+        let StageOutput::Logits(logits) = stage.forward_with_session(
+            &mut state,
+            StageInput::Tokens(tokens.clone()),
+            tokens.len(),
+            0,
+        )?
+        else {
+            anyhow::bail!("expected logits");
+        };
+        let tag = StoredPrefixTag {
+            tag: 0x4242,
+            tokens: tokens.len(),
+        };
+        stage.persist_state_to_disk(
+            "alice",
+            &tokens,
+            &[],
+            false,
+            &state,
+            &[tag],
+            Some(&logits),
+            crate::disk_kv_cache::CheckpointKind::Turn,
+        );
+        stage.clear_session_state(&mut state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        stage.clear_prompt_cache();
+
+        assert!(stage.disk_prompt_cache_dir().is_some());
+        assert!(!stage.prompt_cache_inventory(16).is_empty());
+
+        // Explicitly disable prompt caching with (0, 0).
+        let rev_before = stage.prompt_cache_revision();
+        stage.set_prompt_cache_limits(0, 0, Duration::from_secs(300));
+        assert_ne!(stage.prompt_cache_revision(), rev_before);
+        assert!(stage.disk_prompt_cache_dir().is_none());
+        assert!(stage.next_disk_checkpoint(0).is_none());
+        assert!(stage.prompt_cache_inventory(16).is_empty());
+        assert!(stage.reuse_prompt("alice", &tokens, false)?.is_none());
+        assert!(
+            stage
+                .reuse_prompt_prefix("alice", &tokens, false)?
+                .is_none()
+        );
+        // Purge path still knows the disk directory so revocation works.
+        assert_eq!(
+            stage.disk_prompt_cache_purge_dir(),
+            Some(dir.path().to_path_buf())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_restore_charges_stage_fixed_budget_consistently_across_admit_and_session() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.context_length = 8_192;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.kv_budget_bytes_per_token = 1_024;
+        // Configure non-zero fixed cache budget (e.g., hybrid recurrent state: 16 slots).
+        stage.fixed_cache_bytes = 16 * 1_024;
+        assert_eq!(stage.fixed_cache_budget_tokens(), 16);
+        stage.set_max_total_kv_tokens(16_384)?;
+        stage.set_prompt_cache_limits(1 << 24, 8, Duration::from_secs(300));
+
+        let tokens: Vec<u32> = (0..4_096).map(|i| (i % 2) as u32).collect();
+        let mut state = stage.new_session_state();
+        let StageOutput::Logits(logits) = stage.forward_with_session(
+            &mut state,
+            StageInput::Tokens(tokens.clone()),
+            tokens.len(),
+            0,
+        )?
+        else {
+            anyhow::bail!("expected logits");
+        };
+        // Save with state's fixed allocation = 0 on disk to verify restore
+        // charges stage.fixed_cache_budget_tokens() consistently anyway.
+        let saved_fixed = state.fixed_cache_allocation_tokens;
+        state.fixed_cache_allocation_tokens = 0;
+        stage.persist_state_to_disk(
+            "alice",
+            &tokens,
+            &[],
+            false,
+            &state,
+            &[],
+            Some(&logits),
+            crate::disk_kv_cache::CheckpointKind::Turn,
+        );
+        state.fixed_cache_allocation_tokens = saved_fixed;
+        stage.clear_session_state(&mut state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        stage.clear_prompt_cache();
+
+        let (mut restored, _, reused) = stage
+            .reuse_prompt("alice", &tokens, false)?
+            .expect("solo disk restore succeeds");
+        assert_eq!(reused, tokens.len());
+        assert_eq!(restored.fixed_cache_allocation_tokens, 16);
+        assert_eq!(stage.kv_token_budget.fixed_allocated(), 16);
+        stage.clear_session_state(&mut restored);
+        assert_eq!(stage.kv_token_budget.fixed_allocated(), 0);
+
+        let (mut split_restored, _) = stage
+            .restore_split_session("alice", &tokens, tokens.len())?
+            .expect("split disk restore succeeds");
+        assert_eq!(split_restored.fixed_cache_allocation_tokens, 16);
+        assert_eq!(stage.kv_token_budget.fixed_allocated(), 16);
+        stage.clear_session_state(&mut split_restored);
+        assert_eq!(stage.kv_token_budget.fixed_allocated(), 0);
         Ok(())
     }
 }

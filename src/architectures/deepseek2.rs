@@ -891,8 +891,14 @@ impl DeepSeek2Stage {
     /// for shared cache policy and is not used by this architecture currently.
     pub fn from_stage_tensors(
         stage: StageTensors,
-        _quant_config: Option<Arc<TurboQuantConfig>>,
+        quant_config: Option<Arc<TurboQuantConfig>>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            quant_config.is_none(),
+            "{} latent caches do not support TurboQuant; use the default F16 cache",
+            stage.metadata.architecture
+        );
+        let _quant_config = quant_config;
         let md = &stage.metadata;
         let device = &stage.device;
         let range = &stage.range;
@@ -1092,6 +1098,7 @@ impl DeepSeek2Stage {
             md.shared_expert_count,
         );
 
+        let num_layers = blocks.len();
         Ok(Self {
             embedding,
             blocks,
@@ -1100,7 +1107,7 @@ impl DeepSeek2Stage {
             is_head: range.is_head(),
             is_tail: range.is_tail(),
             hidden_dim: md.hidden_dim,
-            num_layers: md.num_layers,
+            num_layers,
             vocab_size: md.vocab_size,
             device: device.clone(),
         })
@@ -1762,5 +1769,44 @@ mod tests {
         assert!(0 < first_k_dense, "layer 0 should be dense");
         assert!(1 >= first_k_dense, "layer 1 should be MoE");
         assert!(60 >= first_k_dense, "layer 60 should be MoE");
+    }
+
+    #[test]
+    fn deepseek2_and_glm_dsa_reject_quantized_kv_config() -> Result<()> {
+        use crate::gguf_loader::{LayerRange, parse_gguf_metadata};
+        use candle_core::quantized::gguf_file::Value;
+
+        let quant = Arc::new(TurboQuantConfig::try_new(8, 64, 42)?);
+        for arch in ["deepseek2", "glm-dsa"] {
+            let mut values = HashMap::from([(
+                "general.architecture".to_string(),
+                Value::String(arch.to_string()),
+            )]);
+            for (key, value) in [
+                ("block_count", 2),
+                ("embedding_length", 8),
+                ("attention.head_count", 2),
+                ("attention.key_length", 4),
+                ("attention.kv_lora_rank", 2),
+                ("rope.dimension_count", 2),
+            ] {
+                values.insert(format!("{arch}.{key}"), Value::U32(value));
+            }
+            let metadata = parse_gguf_metadata(&values)?;
+            let stage = StageTensors {
+                range: LayerRange::new(1, 2, 2),
+                metadata,
+                tensors: HashMap::new(),
+                raw_tensors: HashMap::new(),
+                raw_source: None,
+                device: Device::Cpu,
+            };
+            let err = DeepSeek2Stage::from_stage_tensors(stage, Some(Arc::clone(&quant)))
+                .err()
+                .expect("MLA latent cache must reject TurboQuant")
+                .to_string();
+            assert!(err.contains("TurboQuant"), "{arch}: {err}");
+        }
+        Ok(())
     }
 }

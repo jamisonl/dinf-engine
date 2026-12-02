@@ -973,6 +973,7 @@ impl Llama4Stage {
             "Llama 4 RoPE cache initialized"
         );
 
+        let num_layers = blocks.len();
         Ok(Self {
             embedding,
             blocks,
@@ -981,7 +982,7 @@ impl Llama4Stage {
             is_head: range.is_head(),
             is_tail: range.is_tail(),
             hidden_dim: md.hidden_dim,
-            num_layers: md.num_layers,
+            num_layers,
             vocab_size: md.vocab_size,
             device: device.clone(),
         })

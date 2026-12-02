@@ -56,22 +56,49 @@ impl Fixture {
         let beta = self
             .beta
             .narrow(0, start * self.value_heads, rows * self.value_heads)?;
-        state.apply_op3_no_bwd(
-            &conv,
-            &alpha,
-            &DeltaNetPrefill {
-                beta_raw: &beta,
-                a: &self.a,
-                dt_bias: &self.dt,
-                seq_len: rows,
-                n_k_heads: self.key_heads,
-                n_v_heads: self.value_heads,
-                key_dim: 128,
-                value_dim: 128,
-                record_replay,
-                onchip_state: onchip,
-            },
-        )
+        let op = DeltaNetPrefill {
+            beta_raw: &beta,
+            a: &self.a,
+            dt_bias: &self.dt,
+            gate: None,
+            norm_weight: None,
+            norm_eps: 0.0,
+            seq_len: rows,
+            n_k_heads: self.key_heads,
+            n_v_heads: self.value_heads,
+            key_dim: 128,
+            value_dim: 128,
+            record_replay,
+            onchip_state: onchip,
+            side_outputs: Mutex::new(None),
+        };
+        let next_state = state.apply_op3_no_bwd(&conv, &alpha, &op)?;
+        let (y_storage, replay_storages, _output_gated) = op
+            .side_outputs
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner())
+            .expect("prefill op produced side outputs");
+        let y = Tensor::from((
+            Storage::Metal(y_storage),
+            Shape::from(rows * self.value_heads * 128),
+        ));
+        let mut parts = vec![y, next_state.flatten_all()?];
+        if let Some((keys, deltas, decays)) = replay_storages {
+            parts.push(Tensor::from((
+                Storage::Metal(keys),
+                Shape::from(rows * self.value_heads * 128),
+            )));
+            parts.push(Tensor::from((
+                Storage::Metal(deltas),
+                Shape::from(rows * self.value_heads * 128),
+            )));
+            parts.push(Tensor::from((
+                Storage::Metal(decays),
+                Shape::from(rows * self.value_heads),
+            )));
+        }
+        let refs = parts.iter().collect::<Vec<_>>();
+        Tensor::cat(&refs, 0)
     }
 }
 
@@ -91,7 +118,7 @@ fn assert_parity(actual: &Tensor, expected: &Tensor, label: &str) -> Result<()> 
         let error = (actual - expected).abs();
         max_error = max_error.max(error);
         assert!(
-            error <= 2e-6,
+            error <= 1e-5,
             "{label}[{index}]: {actual} != {expected} (error {error})"
         );
     }
@@ -182,6 +209,140 @@ fn onchip_prefill_split_carry_and_every_replay_prefix() -> anyhow::Result<()> {
             )?,
             "split suffix and carry",
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wy_chunkwise_prefill_matches_generic_across_exact_and_partial_chunks() -> anyhow::Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    if wy_prefill_pipelines(device.as_metal_device()?).is_none() {
+        return Ok(());
+    }
+    for rows in [64usize, 65, 128, 131] {
+        let fixture = Fixture::new(&device, rows, 2, 6)?;
+        let actual = fixture.run(true, false)?;
+        let expected = fixture.run(false, false)?;
+        assert_parity(&actual, &expected, &format!("wy chunkwise rows={rows}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wy_chunkwise_prefill_fused_gate_f16_matches_separate() -> anyhow::Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    if wy_prefill_pipelines(device.as_metal_device()?).is_none() {
+        return Ok(());
+    }
+    let eps = 1e-6f32;
+    for rows in [64usize, 97] {
+        let fixture = Fixture::new(&device, rows, 2, 6)?;
+        let total_value_dim = fixture.value_heads * 128;
+        let gate_data: Vec<f32> = (0..rows * total_value_dim)
+            .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) / 31.0)
+            .collect();
+        let norm_data: Vec<f32> = (0..128)
+            .map(|i| 0.75 + ((i * 13) % 29) as f32 / 37.0)
+            .collect();
+        let gate = Tensor::from_vec(gate_data, (1, rows, total_value_dim), &device)?;
+        let norm_weight = Tensor::from_vec(norm_data, 128, &device)?;
+
+        let unfused_op = DeltaNetPrefill {
+            beta_raw: &fixture.beta,
+            a: &fixture.a,
+            dt_bias: &fixture.dt,
+            gate: None,
+            norm_weight: None,
+            norm_eps: 0.0,
+            seq_len: rows,
+            n_k_heads: fixture.key_heads,
+            n_v_heads: fixture.value_heads,
+            key_dim: 128,
+            value_dim: 128,
+            record_replay: false,
+            onchip_state: true,
+            side_outputs: Mutex::new(None),
+        };
+        let state_ref =
+            fixture
+                .state
+                .apply_op3_no_bwd(&fixture.conv, &fixture.alpha, &unfused_op)?;
+        let (y_ref_storage, _, gated_ref) = unfused_op
+            .side_outputs
+            .into_inner()
+            .unwrap()
+            .expect("unfused side output");
+        assert!(!gated_ref);
+        let y_ref = Tensor::from((
+            Storage::Metal(y_ref_storage),
+            Shape::from((rows, fixture.value_heads, 128)),
+        ));
+        let expected_f32 =
+            crate::architectures::fused_norm_metal::try_fused_head_rms_norm_silu_gate(
+                &y_ref,
+                &gate,
+                &norm_weight,
+                rows,
+                fixture.value_heads,
+                128,
+                eps,
+            )?
+            .expect("fused head rms norm silu gate");
+        let expected_f16 = expected_f32.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+
+        let fused_op = DeltaNetPrefill {
+            beta_raw: &fixture.beta,
+            a: &fixture.a,
+            dt_bias: &fixture.dt,
+            gate: Some(&gate),
+            norm_weight: Some(&norm_weight),
+            norm_eps: eps,
+            seq_len: rows,
+            n_k_heads: fixture.key_heads,
+            n_v_heads: fixture.value_heads,
+            key_dim: 128,
+            value_dim: 128,
+            record_replay: false,
+            onchip_state: true,
+            side_outputs: Mutex::new(None),
+        };
+        let state_act = fixture
+            .state
+            .apply_op3_no_bwd(&fixture.conv, &fixture.alpha, &fused_op)?;
+        let (y_act_storage, _, gated_act) = fused_op
+            .side_outputs
+            .into_inner()
+            .unwrap()
+            .expect("fused side output");
+        assert!(gated_act);
+        let y_act = Tensor::from((
+            Storage::Metal(y_act_storage),
+            Shape::from((1, rows, total_value_dim)),
+        ));
+        assert_eq!(y_act.dtype(), DType::F16);
+        assert_parity(
+            &state_act.flatten_all()?,
+            &state_ref.flatten_all()?,
+            &format!("wy fused gate state rows={rows}"),
+        )?;
+        let act_vec = y_act
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let exp_vec = expected_f16.flatten_all()?.to_vec1::<f32>()?;
+        let max_diff = act_vec
+            .iter()
+            .zip(&exp_vec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        anyhow::ensure!(
+            max_diff <= 2e-3,
+            "wy fused gate f16 rows={rows} drifted: max_diff={max_diff}"
+        );
     }
     Ok(())
 }

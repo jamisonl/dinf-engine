@@ -609,6 +609,11 @@ pub struct PreallocatedKvCache {
     /// Number of lanes in the backing allocation. A one-lane view published
     /// from a decode batch still keeps the whole packed allocation alive.
     pub(crate) allocation_lanes: usize,
+    /// Shared copy-on-write ownership token for shallow checkpoints. Stores
+    /// the exclusive upper bound (`start + len`) of slots read or written by
+    /// any live handle sharing this backing; writes below that bound when
+    /// `Arc::strong_count > 1` detach into private storage first.
+    pub(crate) state_owner: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PreallocatedKvCache {
@@ -619,6 +624,52 @@ impl PreallocatedKvCache {
     /// stops within one step of a shared allocation limit instead of up to a
     /// third below it.
     const MAX_GROWTH_STEP: usize = 4096;
+
+    pub(crate) fn new_owner() -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// Create a shallow copy-on-write checkpoint sharing this cache's backing
+    /// tensors. Appends strictly past the checkpointed tail reuse unused slots
+    /// in place; any write overlapping protected slots (e.g. after
+    /// `discard_newest`, or appending to both handles) copies into fresh
+    /// private storage first.
+    pub(crate) fn share_checkpoint(&self) -> Self {
+        let protected_end = self.start.saturating_add(self.len);
+        self.state_owner
+            .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            start: self.start,
+            len: self.len,
+            capacity: self.capacity,
+            allocation_lanes: self.allocation_lanes,
+            state_owner: Arc::clone(&self.state_owner),
+        }
+    }
+
+    pub(crate) fn would_detach_for_write(&self, write_start: usize) -> bool {
+        Arc::strong_count(&self.state_owner) > 1
+            && write_start < self.state_owner.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn must_detach_for_write(&self, write_start: usize) -> bool {
+        if Arc::strong_count(&self.state_owner) <= 1 {
+            self.state_owner
+                .store(0, std::sync::atomic::Ordering::Release);
+            false
+        } else {
+            write_start < self.state_owner.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    fn record_in_place_write(&self, write_end: usize) {
+        if Arc::strong_count(&self.state_owner) > 1 {
+            self.state_owner
+                .fetch_max(write_end, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 
     /// Allocate exact-size F16 KV backing storage. On Metal this uses a
     /// non-pooled private buffer rather than Candle's power-of-two pool so
@@ -712,6 +763,7 @@ impl PreallocatedKvCache {
                 len: k_len,
                 capacity,
                 allocation_lanes: k_batch,
+                state_owner: Self::new_owner(),
             });
         }
         let next_k =
@@ -735,6 +787,7 @@ impl PreallocatedKvCache {
             len: k_len,
             capacity,
             allocation_lanes: k_batch,
+            state_owner: Self::new_owner(),
         })
     }
 
@@ -756,7 +809,33 @@ impl PreallocatedKvCache {
             len: 0,
             capacity,
             allocation_lanes: 1,
+            state_owner: Self::new_owner(),
         })
+    }
+
+    /// Initialize preallocated F16 storage directly from incoming `k` and `v`
+    /// tensors (F32 or F16) via [`Self::append`], avoiding intermediate F16
+    /// copies and per-layer Metal synchronization during prompt prefill.
+    pub(crate) fn from_initial_kv(k: &Tensor, v: &Tensor) -> Result<Self> {
+        let (k_batch, k_heads, k_len, k_head_dim) = k.dims4()?;
+        let (v_batch, v_heads, v_len, v_head_dim) = v.dims4()?;
+        anyhow::ensure!(
+            (k_batch, k_len) == (v_batch, v_len),
+            "KV key/value batch or sequence dimensions differ"
+        );
+        anyhow::ensure!(k_len > 0, "cannot initialize an empty KV sequence");
+        let capacity = Self::next_capacity(0, k_len)?;
+        let mut cache = Self {
+            k: Self::allocate_f16_storage((k_batch, k_heads, capacity, k_head_dim), k.device())?,
+            v: Self::allocate_f16_storage((v_batch, v_heads, capacity, v_head_dim), v.device())?,
+            start: 0,
+            len: 0,
+            capacity,
+            allocation_lanes: k_batch,
+            state_owner: Self::new_owner(),
+        };
+        cache.append(k, v)?;
+        Ok(cache)
     }
 
     pub(crate) fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<()> {
@@ -781,15 +860,19 @@ impl PreallocatedKvCache {
         anyhow::ensure!(k_incoming > 0, "cannot append an empty KV sequence");
 
         let append_start = self.start.saturating_add(self.len);
-        if append_start.saturating_add(k_incoming) <= self.capacity {
+        if !self.must_detach_for_write(append_start)
+            && append_start.saturating_add(k_incoming) <= self.capacity
+        {
             #[cfg(target_os = "macos")]
             if kv_append_metal::try_cast_append_pair(&self.k, &self.v, k, v, append_start)? {
                 self.len += k_incoming;
+                self.record_in_place_write(append_start.saturating_add(k_incoming));
                 return Ok(());
             }
             #[cfg(feature = "cuda")]
             if kv_append_cuda::try_cast_append_pair(&self.k, &self.v, k, v, append_start)? {
                 self.len += k_incoming;
+                self.record_in_place_write(append_start.saturating_add(k_incoming));
                 return Ok(());
             }
 
@@ -800,11 +883,12 @@ impl PreallocatedKvCache {
             Self::scatter_append(&self.k, &k, append_start)?;
             Self::scatter_append(&self.v, &v, append_start)?;
             self.len += k_incoming;
+            self.record_in_place_write(append_start.saturating_add(k_incoming));
             return Ok(());
         }
 
-        // Grow or compact into fresh storage. The old cache remains logically
-        // unchanged until both buffers have been populated successfully.
+        // Grow, compact, or COW-detach into fresh storage. The old cache
+        // remains logically unchanged until both buffers are populated.
         let k = k.to_dtype(DType::F16)?.contiguous()?;
         let v = v.to_dtype(DType::F16)?.contiguous()?;
         let required = self.len.saturating_add(k_incoming);
@@ -831,6 +915,7 @@ impl PreallocatedKvCache {
         self.len = required;
         self.capacity = capacity;
         self.allocation_lanes = k_batch;
+        self.state_owner = Self::new_owner();
         // Synchronize after this rare growth/compaction so the replaced Metal
         // private buffers release before the next attention layer grows,
         // bounding peak copy-on-grow overlap to a single layer.
@@ -893,10 +978,11 @@ impl PreallocatedKvCache {
             .max()
             .unwrap_or(0);
 
-        if required <= self.capacity {
+        if !self.must_detach_for_write(self.len) && required <= self.capacity {
             #[cfg(target_os = "macos")]
             if kv_append_metal::try_cast_append_ragged_pair(&self.k, &self.v, k, v, positions)? {
                 self.len = required;
+                self.record_in_place_write(required);
                 return Ok(());
             }
 
@@ -906,12 +992,17 @@ impl PreallocatedKvCache {
             self.k.scatter_set(&k_indices, &k, 2)?;
             self.v.scatter_set(&v_indices, &v, 2)?;
             self.len = required;
+            self.record_in_place_write(required);
             return Ok(());
         }
 
         let k = k.to_dtype(DType::F16)?.contiguous()?;
         let v = v.to_dtype(DType::F16)?.contiguous()?;
-        let capacity = Self::next_capacity(self.capacity, required)?;
+        let capacity = if required <= self.capacity {
+            self.capacity
+        } else {
+            Self::next_capacity(self.capacity, required)?
+        };
         let next_k =
             Self::allocate_f16_storage((k_batch, k_heads, capacity, k_head_dim), self.k.device())?;
         let next_v =
@@ -927,6 +1018,7 @@ impl PreallocatedKvCache {
         self.len = required;
         self.capacity = capacity;
         self.allocation_lanes = k_batch;
+        self.state_owner = Self::new_owner();
         #[cfg(target_os = "macos")]
         if self.k.device().is_metal() {
             self.k.device().synchronize()?;
@@ -940,7 +1032,9 @@ impl PreallocatedKvCache {
     #[cfg(feature = "cuda")]
     pub(crate) fn append_slot(&self, incoming: usize) -> Option<(Tensor, Tensor, usize)> {
         let start = self.start.checked_add(self.len)?;
-        (incoming > 0 && start.checked_add(incoming)? <= self.capacity)
+        (!self.would_detach_for_write(start)
+            && incoming > 0
+            && start.checked_add(incoming)? <= self.capacity)
             .then(|| (self.k.clone(), self.v.clone(), start))
     }
 
@@ -949,6 +1043,7 @@ impl PreallocatedKvCache {
     pub(crate) fn commit_append(&mut self, incoming: usize) {
         debug_assert!(self.start + self.len + incoming <= self.capacity);
         self.len += incoming;
+        self.record_in_place_write(self.start.saturating_add(self.len));
     }
 
     /// Make room for `incoming` rows after the active span, growing or
@@ -959,7 +1054,10 @@ impl PreallocatedKvCache {
     #[cfg_attr(not(any(target_os = "macos", feature = "cuda")), allow(dead_code))]
     pub(crate) fn reserve(&mut self, incoming: usize) -> Result<(Tensor, Tensor, usize)> {
         anyhow::ensure!(incoming > 0, "cannot reserve an empty KV sequence");
-        if self.start.saturating_add(self.len).saturating_add(incoming) > self.capacity {
+        let append_start = self.start.saturating_add(self.len);
+        if self.must_detach_for_write(append_start)
+            || append_start.saturating_add(incoming) > self.capacity
+        {
             let (batch, k_heads, _, k_head_dim) = self.k.dims4()?;
             let (_, v_heads, _, v_head_dim) = self.v.dims4()?;
             let required = self.len.saturating_add(incoming);
@@ -982,9 +1080,17 @@ impl PreallocatedKvCache {
             self.start = 0;
             self.capacity = capacity;
             self.allocation_lanes = batch;
+            self.state_owner = Self::new_owner();
             #[cfg(target_os = "macos")]
-            if self.k.device().is_metal() {
-                self.k.device().synchronize()?;
+            if let Device::Metal(metal) = self.k.device() {
+                let headroom = metal
+                    .device()
+                    .recommended_max_working_set_size()
+                    .saturating_sub(metal.device().current_allocated_size());
+                let layer_bytes = self.k.elem_count().saturating_mul(4);
+                if headroom < layer_bytes.saturating_mul(128).max(2 * 1024 * 1024 * 1024) {
+                    self.k.device().synchronize()?;
+                }
             }
         }
         Ok((self.k.clone(), self.v.clone(), self.start + self.len))
@@ -999,6 +1105,7 @@ impl PreallocatedKvCache {
             "KV commit exceeds the reserved capacity"
         );
         self.len += incoming;
+        self.record_in_place_write(self.start.saturating_add(self.len));
         Ok(())
     }
 
@@ -1129,7 +1236,14 @@ impl KvCache {
                 *v = v.narrow(2, count, seq - count)?;
             }
             KvCache::PreallocatedF16(cache) => cache.evict_oldest(count)?,
-            KvCache::Quantized(qkv) => qkv.evict_oldest(count),
+            KvCache::Quantized(qkv) => {
+                let seq = qkv.seq_len();
+                anyhow::ensure!(
+                    count < seq,
+                    "cannot evict {count} tokens from cache with {seq} tokens"
+                );
+                qkv.evict_oldest(count);
+            }
         }
         Ok(())
     }
@@ -1175,7 +1289,8 @@ pub(crate) fn attention_append_moves_storage(cache: &[Option<LayerCache>], rows:
         LayerCache::Attention(KvCache::Quantized(packed)) => packed.append_moves_metal(rows),
         LayerCache::Attention(KvCache::PreallocatedF16(dense)) => {
             dense.k.device().is_metal()
-                && dense.start.saturating_add(dense.len).saturating_add(rows) > dense.capacity
+                && (dense.start.saturating_add(dense.len).saturating_add(rows) > dense.capacity
+                    || dense.would_detach_for_write(dense.start.saturating_add(dense.len)))
         }
         _ => false,
     })
@@ -1236,6 +1351,10 @@ pub struct DeltaNetCache {
     pub recurrent_state: Tensor,
     /// Data used to keep an accepted target verification prefix.
     pub(crate) speculative_state: Option<DeltaNetSpeculativeState>,
+    /// Ownership token shared across shallow checkpoints (`checkpoint_layer_cache`).
+    /// When `Arc::strong_count == 1`, decode can update `recurrent_state` in place
+    /// without allocating a fresh multi-MiB private buffer on every token.
+    pub(crate) state_owner: Arc<()>,
 }
 
 pub(crate) enum DeltaNetSpeculativeState {
@@ -1306,14 +1425,7 @@ pub(crate) fn checkpoint_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
             v: v.clone(),
         })),
         LayerCache::Attention(KvCache::PreallocatedF16(cache)) => Ok(LayerCache::Attention(
-            KvCache::PreallocatedF16(PreallocatedKvCache {
-                k: cache.k.clone(),
-                v: cache.v.clone(),
-                start: cache.start,
-                len: cache.len,
-                capacity: cache.capacity,
-                allocation_lanes: cache.allocation_lanes,
-            }),
+            KvCache::PreallocatedF16(cache.share_checkpoint()),
         )),
         LayerCache::Attention(KvCache::Quantized(cache)) => Ok(LayerCache::Attention(
             KvCache::Quantized(cache.checkpoint()?),
@@ -1322,6 +1434,7 @@ pub(crate) fn checkpoint_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
             conv_state: cache.conv_state.clone(),
             recurrent_state: cache.recurrent_state.clone(),
             speculative_state: None,
+            state_owner: Arc::clone(&cache.state_owner),
         })),
         LayerCache::Mamba2(cache) => Ok(LayerCache::Mamba2(Mamba2Cache {
             conv_state: cache.conv_state.clone(),
@@ -1354,6 +1467,7 @@ pub(crate) fn fork_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
                 len: cache.len,
                 capacity: cache.len,
                 allocation_lanes,
+                state_owner: PreallocatedKvCache::new_owner(),
             }))
         }
         LayerCache::Attention(KvCache::Quantized(cache)) => {
@@ -1363,6 +1477,7 @@ pub(crate) fn fork_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
             conv_state: copy_persistent_tensor(&cache.conv_state)?,
             recurrent_state: copy_persistent_tensor(&cache.recurrent_state)?,
             speculative_state: None,
+            state_owner: Arc::new(()),
         }),
         LayerCache::Mamba2(cache) => LayerCache::Mamba2(Mamba2Cache {
             conv_state: copy_persistent_tensor(&cache.conv_state)?,
@@ -1507,6 +1622,7 @@ pub(crate) fn commit_speculative_layer_cache(
                         .recurrent_state
                         .narrow(0, committed_row, 1)?
                         .squeeze(0)?;
+                    cache.state_owner = Arc::new(());
                     Ok(())
                 }
                 #[cfg(target_os = "macos")]
@@ -1523,22 +1639,22 @@ pub(crate) fn commit_speculative_layer_cache(
                         return Ok(());
                     }
                     let replay_len = committed_row + 1;
-                    let kernel_size = replay.initial_conv_state.dim(1)?;
-                    let history = Tensor::cat(
-                        &[
-                            &replay.initial_conv_state,
-                            &replay.conv_inputs.transpose(0, 1)?,
-                        ],
-                        1,
+                    let can_reuse = Arc::strong_count(&cache.state_owner) == 1;
+                    cache.conv_state = qwen35_deltanet_metal::replay_conv_with_output(
+                        &replay.initial_conv_state,
+                        &replay.conv_inputs,
+                        replay_len,
+                        can_reuse.then_some(&cache.conv_state),
                     )?;
-                    cache.conv_state = history.narrow(1, replay_len, kernel_size)?.contiguous()?;
-                    cache.recurrent_state = qwen35_deltanet_metal::replay(
+                    cache.recurrent_state = qwen35_deltanet_metal::replay_with_output(
                         &replay.initial_recurrent_state,
                         &replay.keys,
                         &replay.deltas,
                         &replay.decays,
                         replay_len,
+                        can_reuse.then_some(&cache.recurrent_state),
                     )?;
+                    cache.state_owner = Arc::new(());
                     Ok(())
                 }
             }
@@ -1893,10 +2009,7 @@ pub fn kv_cache_update_native(
                 *kv_cache = Some(KvCache::Quantized(qkv));
                 Ok(result)
             } else {
-                let dense = PreallocatedKvCache::from_f16(
-                    k.to_dtype(candle_core::DType::F16)?,
-                    v.to_dtype(candle_core::DType::F16)?,
-                )?;
+                let dense = PreallocatedKvCache::from_initial_kv(&k, &v)?;
                 let (active_k, active_v) = dense.active_f16()?;
                 *kv_cache = Some(KvCache::PreallocatedF16(dense));
                 Ok((active_k, active_v))
@@ -2071,20 +2184,14 @@ pub(crate) fn pack_decode_layer_cache(
         len: first.len,
         capacity: first.capacity,
         allocation_lanes: caches.len(),
+        state_owner: PreallocatedKvCache::new_owner(),
     })))
 }
 
 pub(crate) fn clone_decode_layer_cache(cache: &LayerCache) -> Result<Option<KvCache>> {
     match cache {
         LayerCache::Attention(KvCache::PreallocatedF16(dense)) => {
-            Ok(Some(KvCache::PreallocatedF16(PreallocatedKvCache {
-                k: dense.k.clone(),
-                v: dense.v.clone(),
-                start: dense.start,
-                len: dense.len,
-                capacity: dense.capacity,
-                allocation_lanes: dense.allocation_lanes,
-            })))
+            Ok(Some(KvCache::PreallocatedF16(dense.share_checkpoint())))
         }
         LayerCache::Attention(KvCache::F16 { k, v }) => Ok(Some(KvCache::F16 {
             k: k.clone(),
@@ -2134,6 +2241,7 @@ pub(crate) fn publish_decode_layer_cache_views(
                         len: dense.len,
                         capacity: dense.capacity,
                         allocation_lanes: dense.allocation_lanes,
+                        state_owner: PreallocatedKvCache::new_owner(),
                     },
                 )));
             }
@@ -2229,6 +2337,7 @@ pub(crate) fn pack_ragged_decode_layer_cache(
         len: max_position,
         capacity,
         allocation_lanes: caches.len(),
+        state_owner: PreallocatedKvCache::new_owner(),
     })))
 }
 
@@ -2262,6 +2371,7 @@ pub(crate) fn publish_ragged_decode_layer_cache_views(
                 len: *valid_len,
                 capacity: dense.capacity,
                 allocation_lanes: dense.allocation_lanes,
+                state_owner: PreallocatedKvCache::new_owner(),
             },
         )));
     }
@@ -2734,29 +2844,33 @@ fn try_metal_f16_sdpa_native_inner(
         v.pad_with_zeros(3, 0, geometry.qk_dim - geometry.v_dim)?
             .contiguous()?
     };
+    // A left window that reaches the first key of the (possibly trimmed) cache
+    // for every query is the same causal mask, so collapse it before dispatching
+    // to Metal Flash Attention or building an explicit mask.
+    let effective_window = window.filter(|&window| window < geometry.kv_seq);
+
     // Metal 4 tensor kernels compute causal and window masks themselves.
     #[cfg(target_os = "macos")]
     if geometry.q_seq > 1
         && geometry.v_dim == geometry.qk_dim
         && (causal || window.is_some())
-        && let Some(output) =
-            flash_attention_metal::try_flash_attention(&q, &k, &v, window.unwrap_or(0), scale)?
+        && let Some(output) = flash_attention_metal::try_flash_attention(
+            &q,
+            &k,
+            &v,
+            effective_window.unwrap_or(0),
+            scale,
+        )?
     {
         return Ok(Some(output));
     }
 
     // The vendored kernel's causal path is bottom-right aligned (query offset
     // kv_seq - q_seq), as cached chunked prefill needs, and skips key blocks
-    // past the diagonal. A left window that reaches the first key of the
-    // (possibly trimmed) cache for every query is the same causal mask, so
-    // only narrower windows need an explicit mask.
-    let window_is_causal = window.is_some_and(|window| window >= geometry.kv_seq);
-    let mask_values = match window {
-        Some(window) if !window_is_causal => {
-            sliding_window_mask_values(geometry.q_seq, geometry.kv_seq, window)
-        }
-        _ => None,
-    };
+    // past the diagonal. Only windows narrower than the cache need an explicit
+    // mask.
+    let mask_values = effective_window
+        .and_then(|window| sliding_window_mask_values(geometry.q_seq, geometry.kv_seq, window));
     let mask = if let Some(values) = mask_values {
         Some(
             Tensor::from_vec(values, (1, 1, geometry.q_seq, geometry.kv_seq), q.device())?
@@ -4521,6 +4635,7 @@ mod tests {
             len: 4,
             capacity: 4,
             allocation_lanes: 2,
+            state_owner: PreallocatedKvCache::new_owner(),
         };
         let incoming = Tensor::from_vec(vec![10f32, 20f32], (2, 1, 1, 1), &Device::Cpu)?;
         cache.append_ragged(&incoming, &incoming, &[2, 4])?;
@@ -4717,6 +4832,7 @@ mod tests {
             conv_state: conv_state.clone(),
             recurrent_state: recurrent_state.clone(),
             speculative_state: None,
+            state_owner: Arc::new(()),
         };
 
         let mut entries: Vec<Option<LayerCache>> = vec![
@@ -4801,6 +4917,7 @@ mod tests {
                         conv_state: conv,
                         recurrent_state: recurrent,
                         speculative_state: None,
+                        state_owner: Arc::new(()),
                     })
                 } else {
                     LayerCache::Mamba2(Mamba2Cache {
@@ -4871,6 +4988,7 @@ mod tests {
             conv_state: conv,
             recurrent_state: recurrent,
             speculative_state: None,
+            state_owner: Arc::new(()),
         });
         compact_fixed_layer_cache(&mut cache)?;
         let LayerCache::DeltaNet(cache) = &cache else {
@@ -4948,6 +5066,7 @@ mod tests {
         let mut cache = LayerCache::DeltaNet(DeltaNetCache {
             conv_state: Tensor::zeros((2, 2), DType::F32, &device)?,
             recurrent_state: Tensor::zeros((1, 2, 2), DType::F32, &device)?,
+            state_owner: Arc::new(()),
             speculative_state: Some(DeltaNetSpeculativeState::Snapshots(DeltaNetSnapshots {
                 conv_state: Tensor::new(
                     &[
@@ -4997,5 +5116,171 @@ mod tests {
         assert_eq!(cache.len, 2);
         assert_eq!(cache.active_f16()?.0.dim(2)?, 2);
         Ok(())
+    }
+
+    #[test]
+    fn cuda_kv_append_uses_exclusive_inplace_op_and_checked_geometry() {
+        let source = include_str!("kv_append_cuda.rs");
+        assert!(source.contains("impl InplaceOp2 for CastAppend"));
+        assert!(source.contains("k_cache.inplace_op2(k, &k_op)"));
+        assert!(source.contains("v_cache.inplace_op2(v, &v_op)"));
+        assert!(source.contains("dst_slice.slice_mut("));
+        assert!(source.contains("cuda_storage_id("));
+        assert!(source.contains("checked_mul("));
+        assert!(source.contains("checked_add("));
+        assert!(
+            !source.contains("ck_slice.slice("),
+            "CUDA KV append must never mutate cache storage through an immutable slice guard"
+        );
+    }
+
+    #[test]
+    fn quantized_kv_evict_oldest_rejects_empty_and_over_eviction() -> Result<()> {
+        let config = Arc::new(TurboQuantConfig::try_new(8, 16, 42)?);
+        let mut qkv = QuantizedKvCache::new(config, 2);
+        let k = Tensor::ones((1, 2, 4, 16), DType::F32, &Device::Cpu)?;
+        let v = Tensor::ones((1, 2, 4, 16), DType::F32, &Device::Cpu)?;
+        qkv.update(&k, &v)?;
+        let mut kv = KvCache::Quantized(qkv);
+        let seq_len = |kv: &KvCache| match kv {
+            KvCache::Quantized(q) => q.seq_len(),
+            _ => unreachable!(),
+        };
+        assert_eq!(seq_len(&kv), 4);
+
+        // Emptying (count == seq) and over-evicting (count > seq) must fail
+        // closed without mutating the retained length.
+        assert!(kv.evict_oldest(4).is_err());
+        assert_eq!(seq_len(&kv), 4);
+        assert!(kv.evict_oldest(5).is_err());
+        assert_eq!(seq_len(&kv), 4);
+
+        // Strict partial eviction succeeds.
+        kv.evict_oldest(2)?;
+        assert_eq!(seq_len(&kv), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preallocated_kv_checkpoint_cow_protects_retained_checkpoint_across_discard_and_append()
+    -> Result<()> {
+        let device = Device::Cpu;
+        let row = |val: f32| -> Result<Tensor> {
+            Tensor::full(val, (1, 1, 1, 4), &device)?
+                .to_dtype(DType::F16)
+                .map_err(Into::into)
+        };
+        let vals = |cache: &PreallocatedKvCache| -> Result<Vec<f32>> {
+            let (k, _) = cache.active_f16()?;
+            let flat = k.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            Ok(flat.chunks_exact(4).map(|c| c[0]).collect())
+        };
+
+        let init = Tensor::cat(&[row(1.0)?, row(2.0)?, row(3.0)?, row(4.0)?], 2)?;
+        let mut cache = PreallocatedKvCache::from_f16(init.clone(), init)?;
+        let orig_id = cache.k.id();
+
+        // 1. Normal speculative path: append past checkpointed tail reuses backing in place.
+        let mut cp1 = cache.share_checkpoint();
+        cache.append(&row(5.0)?, &row(5.0)?)?;
+        assert_eq!(
+            cache.k.id(),
+            orig_id,
+            "normal append past checkpointed tail must stay zero-copy in place"
+        );
+        assert_eq!(vals(&cache)?, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(vals(&cp1)?, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Appending on the retained checkpoint at the slot already written by
+        // `cache` (pos 4 < protected_end 5) must COW-detach cp1 into private storage.
+        cp1.append(&row(77.0)?, &row(77.0)?)?;
+        assert_ne!(cp1.k.id(), cache.k.id());
+        assert_eq!(vals(&cache)?, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(vals(&cp1)?, vec![1.0, 2.0, 3.0, 4.0, 77.0]);
+        drop(cp1);
+
+        // 2. Hazardous discard_newest + append while holding a checkpoint must
+        // COW-detach instead of overwriting the checkpoint's live tokens.
+        let cp2 = cache.share_checkpoint();
+        let cp2_id = cp2.k.id();
+        cache.len -= 2; // discard newest 2 tokens (len 5 -> 3)
+        cache.append(&row(99.0)?, &row(99.0)?)?;
+        assert_ne!(
+            cache.k.id(),
+            cp2_id,
+            "append after discard_newest while checkpoint is alive must COW-detach"
+        );
+        assert_eq!(vals(&cp2)?, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(vals(&cache)?, vec![1.0, 2.0, 3.0, 99.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_kv_checkpoint_isolated_across_discard_and_append() -> Result<()> {
+        let device = Device::Cpu;
+        let config = Arc::new(TurboQuantConfig::try_new(8, 16, 42)?);
+        let mut qkv = QuantizedKvCache::new(config, 1);
+        let make_tok = |val: f32| Tensor::full(val, (1, 1, 1, 16), &device);
+        let initial = Tensor::cat(&[make_tok(1.0)?, make_tok(2.0)?, make_tok(3.0)?], 2)?;
+        qkv.update(&initial, &initial)?;
+
+        let mut cp = qkv.checkpoint()?;
+        let probe = make_tok(4.0)?;
+        let (cp_k_before, _) = cp.checkpoint()?.update(&probe, &probe)?;
+        let before_vals = cp_k_before
+            .narrow(2, 0, 3)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        qkv.discard_newest(1)?;
+        let replacement = make_tok(-9.0)?;
+        qkv.update(&replacement, &replacement)?;
+
+        let (cp_k_after, _) = cp.update(&probe, &probe)?;
+        let after_vals = cp_k_after
+            .narrow(2, 0, 3)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(before_vals, after_vals);
+        assert_eq!(cp.seq_len(), 4);
+        assert_eq!(qkv.seq_len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn split_stage_architectures_and_kernel_guards_match_contracts() {
+        // M5: split-pipeline architectures must store stage-local `blocks.len()`
+        // rather than full-model `md.num_layers`.
+        for (name, source) in [
+            ("llama4.rs", include_str!("llama4.rs")),
+            ("minimax_m2.rs", include_str!("minimax_m2.rs")),
+            ("deepseek2.rs", include_str!("deepseek2.rs")),
+            ("deepseek4.rs", include_str!("deepseek4.rs")),
+        ] {
+            assert!(
+                !source.contains("num_layers: md.num_layers")
+                    && !source.contains("num_layers: metadata.num_layers"),
+                "{name} must store stage-local blocks.len(), not full-model num_layers"
+            );
+            assert!(
+                source.contains("let num_layers = blocks.len();"),
+                "{name} should initialize num_layers from blocks.len()"
+            );
+        }
+
+        // M13: CUDA decode SDPA guards zero dims and contiguous row stride.
+        let cuda_decode = include_str!("decode_sdpa_cuda.rs");
+        assert!(cuda_decode.contains("|| batch == 0"));
+        assert!(cuda_decode.contains("|| q_heads == 0"));
+        assert!(cuda_decode.contains("|| k.stride().get(3).copied() != Some(1)"));
+        assert!(cuda_decode.contains("|| v.stride().get(3).copied() != Some(1)"));
+
+        // M13: Metal gated QKV layout never relies on `source_buffer == q_input`
+        // pointer equality (which miscomputes `source_head_dim` on aliased buffers).
+        let qkv_metal = include_str!("qkv_layout_metal.rs");
+        assert!(
+            !qkv_metal.contains("source_buffer == q_input"),
+            "qkv_layout_metal.rs must track source_head_dim explicitly instead of pointer equality"
+        );
     }
 }

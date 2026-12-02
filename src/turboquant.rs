@@ -288,6 +288,23 @@ struct MetalKvState {
     // Eviction changes only the logical view. Compact into fresh storage only
     // when the append reaches the end, preserving rollback on allocation errors.
     start: usize,
+    // Shared copy-on-write ownership token for shallow checkpoints. Stores the
+    // exclusive upper bound (`start + seq_len`) of slots read or written by any
+    // live handle sharing `backing`; appends below that bound when
+    // `Arc::strong_count > 1` detach into fresh private storage first.
+    state_owner: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalKvState {
+    fn new_owner() -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn would_detach_for_write(&self, write_start: usize) -> bool {
+        Arc::strong_count(&self.state_owner) > 1
+            && write_start < self.state_owner.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// Capacity policy shared by packed Metal allocation and stage admission.
@@ -639,6 +656,7 @@ impl QuantizedKvCache {
             backing,
             signs: self.metal_signs(device)?,
             start: 0,
+            state_owner: MetalKvState::new_owner(),
         })
     }
 
@@ -735,28 +753,52 @@ impl QuantizedKvCache {
         let current_capacity = previous.map_or(0, |state| state.k.dims()[2]);
         let capacity = metal_cache_capacity(current_capacity, next_len)?;
         let reusable = previous.filter(|state| {
-            state
-                .start
-                .checked_add(next_len)
-                .is_some_and(|end| end <= current_capacity)
+            let Some(append_start) = state.start.checked_add(self.seq_len) else {
+                return false;
+            };
+            let Some(append_end) = state.start.checked_add(next_len) else {
+                return false;
+            };
+            if append_end > current_capacity {
+                return false;
+            }
+            if Arc::strong_count(&state.state_owner) <= 1 {
+                state
+                    .state_owner
+                    .store(0, std::sync::atomic::Ordering::Release);
+                true
+            } else {
+                append_start >= state.state_owner.load(std::sync::atomic::Ordering::Acquire)
+            }
         });
         let replaced_previous = self.metal.is_some() && reusable.is_none();
-        let (backing, packed_k, packed_v, start) = if let Some(state) = reusable {
-            (
-                state.backing.clone(),
-                state.k.clone(),
-                state.v.clone(),
-                state.start,
-            )
-        } else {
-            let backing = self.allocate_metal_backing(capacity, k.device())?;
-            let packed_k = backing.narrow(0, 0, 1)?;
-            let packed_v = backing.narrow(0, 1, 1)?;
-            if let Some(state) = previous {
-                self.copy_metal_backing_prefix(&backing, state, self.seq_len)?;
-            }
-            (backing, packed_k, packed_v, 0)
-        };
+        let (backing, packed_k, packed_v, start, state_owner, shared_with_checkpoint) =
+            if let Some(state) = reusable {
+                let shared = Arc::strong_count(&state.state_owner) > 1;
+                (
+                    state.backing.clone(),
+                    state.k.clone(),
+                    state.v.clone(),
+                    state.start,
+                    Arc::clone(&state.state_owner),
+                    shared,
+                )
+            } else {
+                let backing = self.allocate_metal_backing(capacity, k.device())?;
+                let packed_k = backing.narrow(0, 0, 1)?;
+                let packed_v = backing.narrow(0, 1, 1)?;
+                if let Some(state) = previous {
+                    self.copy_metal_backing_prefix(&backing, state, self.seq_len)?;
+                }
+                (
+                    backing,
+                    packed_k,
+                    packed_v,
+                    0,
+                    MetalKvState::new_owner(),
+                    false,
+                )
+            };
         // Writes touch only unused positions. Failed validation or output
         // allocation leaves the retained prefix and all logical state intact.
         let append_start = start
@@ -771,6 +813,12 @@ impl QuantizedKvCache {
             max_norm_dtype,
             append_start,
         )?;
+        if shared_with_checkpoint {
+            state_owner.fetch_max(
+                start.saturating_add(next_len),
+                std::sync::atomic::Ordering::AcqRel,
+            );
+        }
         Ok((
             MetalKvState {
                 backing,
@@ -778,6 +826,7 @@ impl QuantizedKvCache {
                 v: packed_v,
                 signs,
                 start,
+                state_owner,
             },
             next_len,
             replaced_previous,
@@ -895,10 +944,12 @@ impl QuantizedKvCache {
             .checked_add(rows)
             .context("TurboQuant sequence length overflow")?;
         let current_capacity = state.k.dims()[2];
-        if state
-            .start
-            .checked_add(next_len)
-            .is_some_and(|end| end <= current_capacity)
+        let append_start = state.start.saturating_add(self.seq_len);
+        if !state.would_detach_for_write(append_start)
+            && state
+                .start
+                .checked_add(next_len)
+                .is_some_and(|end| end <= current_capacity)
         {
             return Ok(false);
         }
@@ -912,6 +963,7 @@ impl QuantizedKvCache {
             backing,
             signs: state.signs.clone(),
             start: 0,
+            state_owner: MetalKvState::new_owner(),
         };
         self.commit_metal_state(next_state, self.seq_len, true, &device)?;
         Ok(true)
@@ -1198,11 +1250,9 @@ impl QuantizedKvCache {
     #[cfg(target_os = "macos")]
     pub(crate) fn append_moves_metal(&self, rows: usize) -> bool {
         self.metal.as_ref().is_some_and(|state| {
-            state
-                .start
-                .saturating_add(self.seq_len)
-                .saturating_add(rows)
-                > state.k.dims()[2]
+            let append_start = state.start.saturating_add(self.seq_len);
+            append_start.saturating_add(rows) > state.k.dims()[2]
+                || state.would_detach_for_write(append_start)
         })
     }
 
@@ -1293,12 +1343,19 @@ impl QuantizedKvCache {
             num_heads: self.num_heads,
             config: Arc::clone(&self.config),
             #[cfg(target_os = "macos")]
-            metal: self.metal.as_ref().map(|state| MetalKvState {
-                backing: state.backing.clone(),
-                k: state.k.clone(),
-                v: state.v.clone(),
-                signs: state.signs.clone(),
-                start: state.start,
+            metal: self.metal.as_ref().map(|state| {
+                let protected_end = state.start.saturating_add(self.seq_len);
+                state
+                    .state_owner
+                    .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
+                MetalKvState {
+                    backing: state.backing.clone(),
+                    k: state.k.clone(),
+                    v: state.v.clone(),
+                    signs: state.signs.clone(),
+                    start: state.start,
+                    state_owner: Arc::clone(&state.state_owner),
+                }
             }),
         })
     }
@@ -1334,6 +1391,7 @@ impl QuantizedKvCache {
                     v,
                     signs: state.signs.clone(),
                     start: 0,
+                    state_owner: MetalKvState::new_owner(),
                 }),
             });
         }

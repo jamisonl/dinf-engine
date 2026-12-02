@@ -487,19 +487,21 @@ impl RawExperts {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn forward_situ_with_plan(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_situ_with_rms(
         &self,
         input: &Tensor,
         ids: &Tensor,
         plan: Option<&super::raw_experts_metal::RawRoutePlan>,
         beta: f32,
         linear_beta: f32,
+        rms: Option<(&Tensor, f32)>,
     ) -> Result<Option<Tensor>> {
         if self.bytes.device().is_metal()
             && self.runs_on(input.device())
             && super::raw_experts_metal::situ_serves(input.dim(0)?)
         {
-            return Ok(Some(super::raw_experts_metal::forward_situ_with_plan(
+            return Ok(Some(super::raw_experts_metal::forward_situ_with_rms(
                 self.format,
                 &self.bytes,
                 self.scales.as_ref(),
@@ -509,6 +511,7 @@ impl RawExperts {
                 [self.experts, self.out_dim, self.in_dim],
                 beta,
                 linear_beta,
+                rms,
             )?));
         }
         Ok(None)

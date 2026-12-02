@@ -208,7 +208,7 @@ pub struct Commands {
     compute_count: AtomicUsize,
     command_queue: CommandQueue,
     /// Explicit override from `CANDLE_METAL_COMPUTE_PER_BUFFER`, if set.
-    /// Otherwise uses progressive ramp-up (8 -> 24 -> 64 -> 128) after each wait so
+    /// Otherwise uses progressive ramp-up (8 -> 24 -> 64 -> 256) after each wait so
     /// the GPU starts quickly while keeping steady-state command buffer count low.
     compute_per_buffer_override: Option<usize>,
     device: Device,
@@ -258,7 +258,7 @@ impl Commands {
             0 => 8,
             1 => 24,
             2 => 64,
-            _ => 128,
+            _ => 256,
         }
     }
 

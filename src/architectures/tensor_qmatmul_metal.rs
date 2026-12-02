@@ -126,17 +126,12 @@ void dequantize_q8_0_pair(
     short,
     thread half4x4 &low,
     thread half4x4 &high) {
-    // Q8_0 blocks are 2-byte aligned: load byte pairs as ushorts.
+    // Q8_0 blocks are 2-byte aligned: load 4 signed bytes via packed_char4.
     const half d = xb->d;
-    device const ushort *qs = (device const ushort *)xb->qs;
-    FOR_UNROLL (short pair = 0; pair < 8; ++pair) {
-        const ushort lo = qs[pair];
-        const ushort hi = qs[8 + pair];
-        FOR_UNROLL (short byte = 0; byte < 2; ++byte) {
-            const short i = 2 * pair + byte;
-            low[i / 4][i % 4] = half(as_type<char>(uchar(lo >> (8 * byte)))) * d;
-            high[i / 4][i % 4] = half(as_type<char>(uchar(hi >> (8 * byte)))) * d;
-        }
+    device const int8_t *qs = xb->qs;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        low[j] = half4(char4(*(device const packed_char4 *)(qs + 4 * j))) * d;
+        high[j] = half4(char4(*(device const packed_char4 *)(qs + 16 + 4 * j))) * d;
     }
 }
 
@@ -559,6 +554,194 @@ kernel void dinf_scalar_q6k_swiglu_r2_sg2(
     }
 }
 
+static inline float dinf_q4k_block_dot(
+    device const block_q4_K *blk,
+    ushort iq,
+    ushort ir,
+    thread const float (&yl)[16],
+    thread const float (&yh)[16],
+    float4 sumy) {
+    device const uint16_t *sc = (device const uint16_t *)blk->scales + iq;
+    uint16_t sc16[4];
+    sc16[0] = sc[0] & 0x3f3fu;
+    sc16[1] = sc[2] & 0x3f3fu;
+    sc16[2] = ((sc[4] >> 0) & 0x0f0fu) | ((sc[0] & 0xc0c0u) >> 2);
+    sc16[3] = ((sc[4] >> 4) & 0x0f0fu) | ((sc[2] & 0xc0c0u) >> 2);
+    thread const uchar *sc8 = (thread const uchar *)sc16;
+
+    device const uint16_t *q1p = (device const uint16_t *)blk->qs + 16 * iq + 4 * ir;
+    const ushort4 q1 = ushort4(*(device const packed_ushort4 *)q1p);
+    const ushort4 q2 = ushort4(*(device const packed_ushort4 *)(q1p + 32));
+
+    float4 acc1 = 0.0f;
+    float4 acc2 = 0.0f;
+    FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+        const ushort idx = i * 2;
+        const ushort w1 = q1[i];
+        acc1[0] += yl[idx + 0] * float(w1 & 0x000Fu);
+        acc1[1] += yl[idx + 1] * float(w1 & 0x0F00u);
+        acc1[2] += yl[idx + 8] * float(w1 & 0x00F0u);
+        acc1[3] += yl[idx + 9] * float(w1 & 0xF000u);
+        const ushort w2 = q2[i];
+        acc2[0] += yh[idx + 0] * float(w2 & 0x000Fu);
+        acc2[1] += yh[idx + 1] * float(w2 & 0x0F00u);
+        acc2[2] += yh[idx + 8] * float(w2 & 0x00F0u);
+        acc2[3] += yh[idx + 9] * float(w2 & 0xF000u);
+    }
+    return float(blk->d) * (
+        (acc1[0] + (1.0f / 256.0f) * acc1[1]) * float(sc8[0])
+        + (acc1[2] + (1.0f / 256.0f) * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f)
+        + (acc2[0] + (1.0f / 256.0f) * acc2[1]) * float(sc8[4])
+        + (acc2[2] + (1.0f / 256.0f) * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f)
+    ) - float(blk->dmin) * (
+        sumy[0] * float(sc8[2])
+        + sumy[1] * float(sc8[3])
+        + sumy[2] * float(sc8[6])
+        + sumy[3] * float(sc8[7])
+    );
+}
+
+// Four SIMD groups per threadgroup, two rows per SIMD group (eight rows/TG)
+// for single-token Q4_K decode. Matches Candle's Q4_K reduction order while
+// increasing warp occupancy and using vectorized 64-bit quant/float4 loads.
+kernel void dinf_scalar_q4k_r2_sg4(
+    device const block_q4_K *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &out_dim [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+    constexpr ushort output_rows = 2;
+    const uint blocks_per_row = k_dim / QK_K;
+    const uint first_row = (group.x * 4u + simd_group) * output_rows;
+    const uint token = group.y;
+    const ushort ix = lane >> 3;
+    const ushort it = lane & 7;
+    const ushort iq = it >> 2;
+    const ushort ir = it & 3;
+    device const float *y4 = input + ulong(token) * ulong(k_dim) + ix * QK_K + 64 * iq + 8 * ir;
+    float sums[output_rows] = {0.0f};
+    float yl[16];
+    float yh[16];
+
+    for (uint ib = ix; ib < blocks_per_row; ib += 4) {
+        const float4 y0 = float4(*(device const packed_float4 *)(y4 + 0));
+        const float4 y1 = float4(*(device const packed_float4 *)(y4 + 4));
+        const float4 y2 = float4(*(device const packed_float4 *)(y4 + 32));
+        const float4 y3 = float4(*(device const packed_float4 *)(y4 + 36));
+        const float4 y4h = float4(*(device const packed_float4 *)(y4 + 128));
+        const float4 y5h = float4(*(device const packed_float4 *)(y4 + 132));
+        const float4 y6h = float4(*(device const packed_float4 *)(y4 + 160));
+        const float4 y7h = float4(*(device const packed_float4 *)(y4 + 164));
+        yl[0] = y0.x; yl[1] = y0.y; yl[2] = y0.z; yl[3] = y0.w;
+        yl[4] = y1.x; yl[5] = y1.y; yl[6] = y1.z; yl[7] = y1.w;
+        yl[8] = y2.x; yl[9] = y2.y; yl[10] = y2.z; yl[11] = y2.w;
+        yl[12] = y3.x; yl[13] = y3.y; yl[14] = y3.z; yl[15] = y3.w;
+        yh[0] = y4h.x; yh[1] = y4h.y; yh[2] = y4h.z; yh[3] = y4h.w;
+        yh[4] = y5h.x; yh[5] = y5h.y; yh[6] = y5h.z; yh[7] = y5h.w;
+        yh[8] = y6h.x; yh[9] = y6h.y; yh[10] = y6h.z; yh[11] = y6h.w;
+        yh[12] = y7h.x; yh[13] = y7h.y; yh[14] = y7h.z; yh[15] = y7h.w;
+        float4 sumy = 0.0f;
+        FOR_UNROLL (ushort i = 0; i < 8; ++i) {
+            sumy[0] += yl[i];
+            sumy[1] += yl[i + 8];
+            sumy[2] += yh[i];
+            sumy[3] += yh[i + 8];
+        }
+
+        FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
+            if (first_row + row < out_dim) {
+                device const block_q4_K *blk =
+                    weights + ulong(first_row + row) * ulong(blocks_per_row) + ulong(ib);
+                sums[row] += dinf_q4k_block_dot(blk, iq, ir, yl, yh, sumy);
+            }
+        }
+        y4 += 4 * QK_K;
+    }
+
+    FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
+        const float total = simd_sum(sums[row]);
+        if (lane == 0 && first_row + row < out_dim) {
+            output[ulong(token) * ulong(out_dim) + first_row + row] = total;
+        }
+    }
+}
+
+// Fused single-token Q4_K gate+up+SwiGLU decode: four SIMD groups x two
+// intermediate rows (eight outputs/TG) reusing each input vector across both
+// gate and up rows, eliminating the separate SwiGLU dispatch and buffer.
+kernel void dinf_scalar_q4k_swiglu_r2_sg4(
+    device const block_q4_K *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &intermediate_dim [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+    constexpr ushort output_rows = 2;
+    const uint blocks_per_row = k_dim / QK_K;
+    const uint first_row = (group.x * 4u + simd_group) * output_rows;
+    const ushort ix = lane >> 3;
+    const ushort it = lane & 7;
+    const ushort iq = it >> 2;
+    const ushort ir = it & 3;
+    device const float *y4 = input + ix * QK_K + 64 * iq + 8 * ir;
+    float gate_sums[output_rows] = {0.0f};
+    float up_sums[output_rows] = {0.0f};
+    float yl[16];
+    float yh[16];
+
+    for (uint ib = ix; ib < blocks_per_row; ib += 4) {
+        const float4 y0 = float4(*(device const packed_float4 *)(y4 + 0));
+        const float4 y1 = float4(*(device const packed_float4 *)(y4 + 4));
+        const float4 y2 = float4(*(device const packed_float4 *)(y4 + 32));
+        const float4 y3 = float4(*(device const packed_float4 *)(y4 + 36));
+        const float4 y4h = float4(*(device const packed_float4 *)(y4 + 128));
+        const float4 y5h = float4(*(device const packed_float4 *)(y4 + 132));
+        const float4 y6h = float4(*(device const packed_float4 *)(y4 + 160));
+        const float4 y7h = float4(*(device const packed_float4 *)(y4 + 164));
+        yl[0] = y0.x; yl[1] = y0.y; yl[2] = y0.z; yl[3] = y0.w;
+        yl[4] = y1.x; yl[5] = y1.y; yl[6] = y1.z; yl[7] = y1.w;
+        yl[8] = y2.x; yl[9] = y2.y; yl[10] = y2.z; yl[11] = y2.w;
+        yl[12] = y3.x; yl[13] = y3.y; yl[14] = y3.z; yl[15] = y3.w;
+        yh[0] = y4h.x; yh[1] = y4h.y; yh[2] = y4h.z; yh[3] = y4h.w;
+        yh[4] = y5h.x; yh[5] = y5h.y; yh[6] = y5h.z; yh[7] = y5h.w;
+        yh[8] = y6h.x; yh[9] = y6h.y; yh[10] = y6h.z; yh[11] = y6h.w;
+        yh[12] = y7h.x; yh[13] = y7h.y; yh[14] = y7h.z; yh[15] = y7h.w;
+        float4 sumy = 0.0f;
+        FOR_UNROLL (ushort i = 0; i < 8; ++i) {
+            sumy[0] += yl[i];
+            sumy[1] += yl[i + 8];
+            sumy[2] += yh[i];
+            sumy[3] += yh[i + 8];
+        }
+
+        FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
+            const uint output_row = first_row + row;
+            if (output_row < intermediate_dim) {
+                device const block_q4_K *gate_blk =
+                    weights + ulong(output_row) * ulong(blocks_per_row) + ulong(ib);
+                device const block_q4_K *up_blk =
+                    weights + ulong(output_row + intermediate_dim) * ulong(blocks_per_row) + ulong(ib);
+                gate_sums[row] += dinf_q4k_block_dot(gate_blk, iq, ir, yl, yh, sumy);
+                up_sums[row] += dinf_q4k_block_dot(up_blk, iq, ir, yl, yh, sumy);
+            }
+        }
+        y4 += 4 * QK_K;
+    }
+
+    FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
+        const float gate = simd_sum(gate_sums[row]);
+        const float up = simd_sum(up_sums[row]);
+        if (lane == 0 && first_row + row < intermediate_dim) {
+            output[first_row + row] = (gate / (1.0f + exp(-gate))) * up;
+        }
+    }
+}
+
 // BF16 rows read as 32-value blocks: each weight widened to f32 exactly,
 // then rounded to half (exact for magnitudes from 2^-14 up).
 typedef struct {
@@ -795,6 +978,707 @@ kernel void dinf_tensor_qmatmul_half_input(
         array<int, 2>({1, int(out_dim)}));
     destination.store(output_tensor.slice(row_start, token_start));
 }
+
+// Helper for Q4_K 64-K prefill tiles: unpack one 64-value pair from a
+// preloaded block header into 16 half4 slots (8 low-nibble + 8 high-nibble).
+static inline void q4k_unpack_pair_to_shared(
+    device const block_q4_K *block,
+    short pair,
+    int sub,
+    float d,
+    float d16,
+    float dmin,
+    uint sc_lo,
+    uint sc_mid,
+    uint sc_hi,
+    threadgroup half4 *tile_row) {
+    const uint4 packed = ((device const uint4 *)(block->qs + pair * 32))[sub];
+    uint sc0, m0, sc1, m1;
+    if (pair == 0) {
+        sc0 = sc_lo & 63u;
+        m0 = sc_mid & 63u;
+        sc1 = (sc_lo >> 8) & 63u;
+        m1 = (sc_mid >> 8) & 63u;
+    } else if (pair == 1) {
+        sc0 = (sc_lo >> 16) & 63u;
+        m0 = (sc_mid >> 16) & 63u;
+        sc1 = (sc_lo >> 24) & 63u;
+        m1 = (sc_mid >> 24) & 63u;
+    } else if (pair == 2) {
+        sc0 = (sc_hi & 0x0Fu) | ((sc_lo >> 2) & 0x30u);
+        m0 = ((sc_hi >> 4) & 0x0Fu) | ((sc_mid >> 2) & 0x30u);
+        sc1 = ((sc_hi >> 8) & 0x0Fu) | ((sc_lo >> 10) & 0x30u);
+        m1 = ((sc_hi >> 12) & 0x0Fu) | ((sc_mid >> 10) & 0x30u);
+    } else {
+        sc0 = ((sc_hi >> 16) & 0x0Fu) | ((sc_lo >> 18) & 0x30u);
+        m0 = ((sc_hi >> 20) & 0x0Fu) | ((sc_mid >> 18) & 0x30u);
+        sc1 = ((sc_hi >> 24) & 0x0Fu) | ((sc_lo >> 26) & 0x30u);
+        m1 = ((sc_hi >> 28) & 0x0Fu) | ((sc_mid >> 26) & 0x30u);
+    }
+    const float dl_low = d * float(sc0);
+    const float ml_low = dmin * float(m0);
+    const float dl_high = d16 * float(sc1);
+    const float ml_high = dmin * float(m1);
+    FOR_UNROLL (short word = 0; word < 4; ++word) {
+        const uchar4 bytes = as_type<uchar4>(packed[word]);
+        tile_row[sub * 4 + word] =
+            half4(dl_low * float4(bytes & uchar4(0x0F)) - ml_low);
+        tile_row[8 + sub * 4 + word] =
+            half4(dl_high * float4(bytes & uchar4(0xF0)) - ml_high);
+    }
+}
+
+// Q4_K prefill tile with half-staged activations and 64-value K steps.
+// Two threads per output row each load one 16-byte uint4 slice of qs once
+// and unpack both its low and high nibbles, halving qs loads and barriers.
+// Unrolling the 4 pairs of each QK_K=256 block loads the 16-byte header once
+// per 256 K values and unpacks bit-exact nibbles via uchar4.
+template<short tile_tokens>
+kernel void dinf_tensor_qmatmul_q4k_k64_half(
+    device const uchar *weights [[buffer(0)]],
+    device half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &out_dim [[buffer(4)]],
+    constant uint &tokens [[buffer(5)]],
+    constant uint &weight_row_bytes [[buffer(6)]],
+    constant uint &relu_squared_epilogue [[buffer(7)]],
+    threadgroup half *shared [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]]) {
+    constexpr int tile_rows = 64;
+    constexpr int tile_k = 64;
+
+    const int row_start = int(group.y) * tile_rows;
+    const int token_start = int(group.x) * tile_tokens;
+    device half *batch_input = input + ulong(group.z) * ulong(tokens) * ulong(k_dim);
+    device float *batch_output = output + ulong(group.z) * ulong(tokens) * ulong(out_dim);
+    auto weight_tile0 = tensor(shared, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto weight_tile1 = tensor(shared + tile_rows * tile_k, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto input_tensor = tensor(
+        batch_input,
+        dextents<int32_t, 2>(int(k_dim), int(tokens)),
+        array<int, 2>({1, int(k_dim)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            tile_tokens,
+            tile_rows,
+            tile_k,
+            false,
+            true,
+            false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> matmul;
+    auto destination = matmul.template get_destination_cooperative_tensor<
+        decltype(input_tensor),
+        decltype(weight_tile0),
+        float>();
+
+    const int row = int(thread_index >> 1);
+    const int sub = int(thread_index & 1);
+    const bool valid_row = row_start + row < int(out_dim);
+    device const block_q4_K *row_ptr = (device const block_q4_K *)(
+        weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
+    threadgroup half4 *tile_row0 = (threadgroup half4 *)(shared + row * tile_k);
+    threadgroup half4 *tile_row1 = (threadgroup half4 *)(shared + (tile_rows + row) * tile_k);
+
+    if (!valid_row) {
+        FOR_UNROLL (short word = 0; word < 4; ++word) {
+            tile_row0[sub * 4 + word] = half4(0.h);
+            tile_row0[8 + sub * 4 + word] = half4(0.h);
+            tile_row1[sub * 4 + word] = half4(0.h);
+            tile_row1[8 + sub * 4 + word] = half4(0.h);
+        }
+    }
+
+    const int num_blocks = int(k_dim) / QK_K;
+    if (num_blocks > 0) {
+        float d = 0.0f;
+        float d16 = 0.0f;
+        float dmin = 0.0f;
+        uint sc_lo = 0;
+        uint sc_mid = 0;
+        uint sc_hi = 0;
+        if (valid_row) {
+            const uint4 hdr = *(device const uint4 *)row_ptr;
+            const half2 dm = as_type<half2>(hdr.x);
+            d = dm.x;
+            d16 = dm.x / 16.h;
+            dmin = float(dm.y);
+            sc_lo = hdr.y;
+            sc_mid = hdr.z;
+            sc_hi = hdr.w;
+            q4k_unpack_pair_to_shared(
+                row_ptr, 0, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int blk = 0; blk < num_blocks; ++blk) {
+            device const block_q4_K *block = row_ptr + blk;
+            auto slice0 = input_tensor.slice(blk * QK_K + 0 * tile_k, token_start);
+            matmul.run(slice0, weight_tile0, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 1, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice1 = input_tensor.slice(blk * QK_K + 1 * tile_k, token_start);
+            matmul.run(slice1, weight_tile1, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 2, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice2 = input_tensor.slice(blk * QK_K + 2 * tile_k, token_start);
+            matmul.run(slice2, weight_tile0, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 3, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice3 = input_tensor.slice(blk * QK_K + 3 * tile_k, token_start);
+            matmul.run(slice3, weight_tile1, destination);
+            if (blk + 1 < num_blocks) {
+                device const block_q4_K *next_block = row_ptr + (blk + 1);
+                if (valid_row) {
+                    const uint4 hdr = *(device const uint4 *)next_block;
+                    const half2 dm = as_type<half2>(hdr.x);
+                    d = dm.x;
+                    d16 = dm.x / 16.h;
+                    dmin = float(dm.y);
+                    sc_lo = hdr.y;
+                    sc_mid = hdr.z;
+                    sc_hi = hdr.w;
+                    q4k_unpack_pair_to_shared(
+                        next_block, 0, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (relu_squared_epilogue != 0) {
+        FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+            if (destination.is_valid_element(i)) {
+                const float value = max(destination[i], 0.0f);
+                destination[i] = value * value;
+            }
+        }
+    }
+
+    auto output_tensor = tensor(
+        batch_output,
+        dextents<int32_t, 2>(int(out_dim), int(tokens)),
+        array<int, 2>({1, int(out_dim)}));
+    destination.store(output_tensor.slice(row_start, token_start));
+}
+
+// Fused Q4_K [gate; up] + SwiGLU -> F16 prefill tile.
+// Loads 32 gate rows and 32 up rows into a single 64x64 weight tile (8 KiB)
+// so each K-step executes one full-width matmul2d(tile_tokens, 64, 64), then
+// stages 32-token strips through the same 8 KiB shared scratch to emit
+// coalesced half4(silu(gate) * up) directly for downstream down_proj.
+template<short tile_tokens>
+kernel void dinf_tensor_qmatmul_q4k_swiglu_half(
+    device const uchar *weights [[buffer(0)]],
+    device half *input [[buffer(1)]],
+    device half *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &intermediate_dim [[buffer(4)]],
+    constant uint &tokens [[buffer(5)]],
+    constant uint &weight_row_bytes [[buffer(6)]],
+    threadgroup half *shared [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]]) {
+    constexpr int tile_n = 32;
+    constexpr int tile_rows = 64;
+    constexpr int tile_k = 64;
+
+    const int row_start = int(group.y) * tile_n;
+    const int token_start = int(group.x) * tile_tokens;
+    device half *batch_input = input + ulong(group.z) * ulong(tokens) * ulong(k_dim);
+    device half *batch_output = output + ulong(group.z) * ulong(tokens) * ulong(intermediate_dim);
+    auto weight_tile0 = tensor(shared, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto weight_tile1 = tensor(shared + tile_rows * tile_k, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto input_tensor = tensor(
+        batch_input,
+        dextents<int32_t, 2>(int(k_dim), int(tokens)),
+        array<int, 2>({1, int(k_dim)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            tile_tokens,
+            tile_rows,
+            tile_k,
+            false,
+            true,
+            false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> matmul;
+    auto destination = matmul.template get_destination_cooperative_tensor<
+        decltype(input_tensor),
+        decltype(weight_tile0),
+        float>();
+    FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+        destination[i] = 0.0f;
+    }
+
+    const int is_up = int(thread_index >> 6);
+    const int local_row = int((thread_index & 63) >> 1);
+    const int sub = int(thread_index & 1);
+    const bool valid_row = row_start + local_row < int(intermediate_dim);
+    const int weight_row = (is_up ? int(intermediate_dim) : 0) + row_start + local_row;
+    device const block_q4_K *row_ptr = (device const block_q4_K *)(
+        weights + ulong(weight_row_bytes) * ulong(valid_row ? weight_row : 0));
+    const int shared_row = is_up * tile_n + local_row;
+    threadgroup half4 *tile_row0 = (threadgroup half4 *)(shared + shared_row * tile_k);
+    threadgroup half4 *tile_row1 =
+        (threadgroup half4 *)(shared + (tile_rows + shared_row) * tile_k);
+
+    if (!valid_row) {
+        FOR_UNROLL (short word = 0; word < 4; ++word) {
+            tile_row0[sub * 4 + word] = half4(0.h);
+            tile_row0[8 + sub * 4 + word] = half4(0.h);
+            tile_row1[sub * 4 + word] = half4(0.h);
+            tile_row1[8 + sub * 4 + word] = half4(0.h);
+        }
+    }
+
+    const int num_blocks = int(k_dim) / QK_K;
+    if (num_blocks > 0) {
+        float d = 0.0f;
+        float d16 = 0.0f;
+        float dmin = 0.0f;
+        uint sc_lo = 0;
+        uint sc_mid = 0;
+        uint sc_hi = 0;
+        if (valid_row) {
+            const uint4 hdr = *(device const uint4 *)row_ptr;
+            const half2 dm = as_type<half2>(hdr.x);
+            d = dm.x;
+            d16 = dm.x / 16.h;
+            dmin = float(dm.y);
+            sc_lo = hdr.y;
+            sc_mid = hdr.z;
+            sc_hi = hdr.w;
+            q4k_unpack_pair_to_shared(
+                row_ptr, 0, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int blk = 0; blk < num_blocks; ++blk) {
+            device const block_q4_K *block = row_ptr + blk;
+            auto slice0 = input_tensor.slice(blk * QK_K + 0 * tile_k, token_start);
+            matmul.run(slice0, weight_tile0, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 1, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice1 = input_tensor.slice(blk * QK_K + 1 * tile_k, token_start);
+            matmul.run(slice1, weight_tile1, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 2, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice2 = input_tensor.slice(blk * QK_K + 2 * tile_k, token_start);
+            matmul.run(slice2, weight_tile0, destination);
+            if (valid_row) {
+                q4k_unpack_pair_to_shared(
+                    block, 3, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto slice3 = input_tensor.slice(blk * QK_K + 3 * tile_k, token_start);
+            matmul.run(slice3, weight_tile1, destination);
+            if (blk + 1 < num_blocks) {
+                device const block_q4_K *next_block = row_ptr + (blk + 1);
+                if (valid_row) {
+                    const uint4 hdr = *(device const uint4 *)next_block;
+                    const half2 dm = as_type<half2>(hdr.x);
+                    d = dm.x;
+                    d16 = dm.x / 16.h;
+                    dmin = float(dm.y);
+                    sc_lo = hdr.y;
+                    sc_mid = hdr.z;
+                    sc_hi = hdr.w;
+                    q4k_unpack_pair_to_shared(
+                        next_block, 0, sub, d, d16, dmin, sc_lo, sc_mid, sc_hi, tile_row0);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int strip_tokens = (tile_tokens < 64) ? tile_tokens : 64;
+    threadgroup float *f_shared = (threadgroup float *)shared;
+    for (int ts = 0; ts < int(tile_tokens); ts += strip_tokens) {
+        if (token_start + ts >= int(tokens)) {
+            break;
+        }
+        FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+            if (!destination.is_valid_element(i)) {
+                continue;
+            }
+            const auto at = destination.get_multidimensional_index(i);
+            const int lt = int(at[1]) - ts;
+            if (lt >= 0 && lt < strip_tokens) {
+                f_shared[lt * tile_rows + int(at[0])] = destination[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx4 = thread_index; idx4 < uint(strip_tokens) * 8; idx4 += 128) {
+            const uint lt = idx4 >> 3;
+            const uint lc4 = (idx4 & 7) << 2;
+            const int t = token_start + ts + int(lt);
+            const int r = row_start + int(lc4);
+            if (t < int(tokens)) {
+                if (r + 3 < int(intermediate_dim)) {
+                    threadgroup const float *rp = f_shared + lt * tile_rows + lc4;
+                    const float4 g = float4(rp[0], rp[1], rp[2], rp[3]);
+                    const float4 u = float4(rp[tile_n + 0], rp[tile_n + 1], rp[tile_n + 2], rp[tile_n + 3]);
+                    const float4 act = (g / (1.0f + exp(-g))) * u;
+                    *(device packed_half4 *)(
+                        batch_output + ulong(t) * ulong(intermediate_dim) + ulong(r)) =
+                        packed_half4(half(act.x), half(act.y), half(act.z), half(act.w));
+                } else {
+                    for (uint j = 0; j < 4; ++j) {
+                        if (r + int(j) < int(intermediate_dim)) {
+                            const float g = f_shared[lt * tile_rows + lc4 + j];
+                            const float u = f_shared[lt * tile_rows + tile_n + lc4 + j];
+                            batch_output[ulong(t) * ulong(intermediate_dim) + ulong(r + int(j))] =
+                                half((g / (1.0f + exp(-g))) * u);
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+
+// Paired 64-K prefill tile with half-staged activations for Q8_0 and Q6_K.
+// Two threads per output row each decode 32 values with vectorized pair loads.
+template<
+    typename block_q,
+    short nl,
+    short tile_tokens,
+    void (*dequantize_pair)(
+        device const block_q *,
+        short,
+        thread half4x4 &,
+        thread half4x4 &)>
+kernel void dinf_tensor_qmatmul_pair_k64_half(
+    device const uchar *weights [[buffer(0)]],
+    device half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &out_dim [[buffer(4)]],
+    constant uint &tokens [[buffer(5)]],
+    constant uint &weight_row_bytes [[buffer(6)]],
+    constant uint &relu_squared_epilogue [[buffer(7)]],
+    threadgroup half *shared [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]]) {
+    constexpr int tile_rows = 64;
+    constexpr int tile_k = 64;
+
+    const int row_start = int(group.y) * tile_rows;
+    const int token_start = int(group.x) * tile_tokens;
+    device half *batch_input = input + ulong(group.z) * ulong(tokens) * ulong(k_dim);
+    device float *batch_output = output + ulong(group.z) * ulong(tokens) * ulong(out_dim);
+    auto weight_tile0 = tensor(shared, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto weight_tile1 = tensor(shared + tile_rows * tile_k, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto input_tensor = tensor(
+        batch_input,
+        dextents<int32_t, 2>(int(k_dim), int(tokens)),
+        array<int, 2>({1, int(k_dim)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            tile_tokens,
+            tile_rows,
+            tile_k,
+            false,
+            true,
+            false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> matmul;
+    auto destination = matmul.template get_destination_cooperative_tensor<
+        decltype(input_tensor),
+        decltype(weight_tile0),
+        float>();
+
+    const int row = int(thread_index >> 1);
+    const int sub = int(thread_index & 1);
+    const bool valid_row = row_start + row < int(out_dim);
+    device const block_q *row_ptr = (device const block_q *)(
+        weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
+    threadgroup half4 *tile_row0 = (threadgroup half4 *)(shared + row * tile_k + sub * 32);
+    threadgroup half4 *tile_row1 =
+        (threadgroup half4 *)(shared + (tile_rows + row) * tile_k + sub * 32);
+
+    if (!valid_row) {
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            tile_row0[i] = half4(0.h);
+            tile_row1[i] = half4(0.h);
+        }
+    }
+
+    if (int(k_dim) > 0) {
+        if (valid_row) {
+            const int k_pos = sub * 32;
+            const int block_index = k_pos / (16 * int(nl));
+            const short il = short((k_pos / 16) % int(nl));
+            half4x4 low;
+            half4x4 high;
+            dequantize_pair(row_ptr + block_index, il, low, high);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                tile_row0[i] = low[i];
+                tile_row0[4 + i] = high[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int loop_k = 0; loop_k < int(k_dim); loop_k += 2 * tile_k) {
+            auto slice0 = input_tensor.slice(loop_k, token_start);
+            matmul.run(slice0, weight_tile0, destination);
+            const int k1 = loop_k + tile_k;
+            if (k1 < int(k_dim)) {
+                if (valid_row) {
+                    const int k_pos = k1 + sub * 32;
+                    const int block_index = k_pos / (16 * int(nl));
+                    const short il = short((k_pos / 16) % int(nl));
+                    half4x4 low;
+                    half4x4 high;
+                    dequantize_pair(row_ptr + block_index, il, low, high);
+                    FOR_UNROLL (short i = 0; i < 4; ++i) {
+                        tile_row1[i] = low[i];
+                        tile_row1[4 + i] = high[i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto slice1 = input_tensor.slice(k1, token_start);
+                matmul.run(slice1, weight_tile1, destination);
+                const int k2 = k1 + tile_k;
+                if (k2 < int(k_dim)) {
+                    if (valid_row) {
+                        const int k_pos = k2 + sub * 32;
+                        const int block_index = k_pos / (16 * int(nl));
+                        const short il = short((k_pos / 16) % int(nl));
+                        half4x4 low;
+                        half4x4 high;
+                        dequantize_pair(row_ptr + block_index, il, low, high);
+                        FOR_UNROLL (short i = 0; i < 4; ++i) {
+                            tile_row0[i] = low[i];
+                            tile_row0[4 + i] = high[i];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+    }
+
+    if (relu_squared_epilogue != 0) {
+        FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+            if (destination.is_valid_element(i)) {
+                const float value = max(destination[i], 0.0f);
+                destination[i] = value * value;
+            }
+        }
+    }
+
+    auto output_tensor = tensor(
+        batch_output,
+        dextents<int32_t, 2>(int(out_dim), int(tokens)),
+        array<int, 2>({1, int(out_dim)}));
+    destination.store(output_tensor.slice(row_start, token_start));
+}
+
+// Grouped-output variant of dinf_tensor_qmatmul_pair_k64_half. Writes each
+// logical output group directly into its own contiguous [tokens, group_width]
+// plane within the output buffer, using hardware cooperative_tensor stores for
+// tiles wholly inside one group and per-element routing only on boundary tiles.
+template<
+    typename block_q,
+    short nl,
+    short tile_tokens,
+    void (*dequantize_pair)(
+        device const block_q *,
+        short,
+        thread half4x4 &,
+        thread half4x4 &)>
+kernel void dinf_tensor_qmatmul_pair_k64_half_grouped(
+    device const uchar *weights [[buffer(0)]],
+    device half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &k_dim [[buffer(3)]],
+    constant uint &out_dim [[buffer(4)]],
+    constant uint &tokens [[buffer(5)]],
+    constant uint &weight_row_bytes [[buffer(6)]],
+    constant uint &relu_squared_epilogue [[buffer(7)]],
+    constant uint *group_starts [[buffer(8)]],
+    constant uint &group_count [[buffer(9)]],
+    threadgroup half *shared [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]]) {
+    constexpr int tile_rows = 64;
+    constexpr int tile_k = 64;
+
+    const int row_start = int(group.y) * tile_rows;
+    const int token_start = int(group.x) * tile_tokens;
+    device half *batch_input = input + ulong(group.z) * ulong(tokens) * ulong(k_dim);
+    device float *batch_output = output + ulong(group.z) * ulong(tokens) * ulong(out_dim);
+    auto weight_tile0 = tensor(shared, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto weight_tile1 = tensor(shared + tile_rows * tile_k, dextents<int32_t, 2>(tile_k, tile_rows));
+    auto input_tensor = tensor(
+        batch_input,
+        dextents<int32_t, 2>(int(k_dim), int(tokens)),
+        array<int, 2>({1, int(k_dim)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            tile_tokens,
+            tile_rows,
+            tile_k,
+            false,
+            true,
+            false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> matmul;
+    auto destination = matmul.template get_destination_cooperative_tensor<
+        decltype(input_tensor),
+        decltype(weight_tile0),
+        float>();
+
+    const int row = int(thread_index >> 1);
+    const int sub = int(thread_index & 1);
+    const bool valid_row = row_start + row < int(out_dim);
+    device const block_q *row_ptr = (device const block_q *)(
+        weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
+    threadgroup half4 *tile_row0 = (threadgroup half4 *)(shared + row * tile_k + sub * 32);
+    threadgroup half4 *tile_row1 =
+        (threadgroup half4 *)(shared + (tile_rows + row) * tile_k + sub * 32);
+
+    if (!valid_row) {
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            tile_row0[i] = half4(0.h);
+            tile_row1[i] = half4(0.h);
+        }
+    }
+
+    if (int(k_dim) > 0) {
+        if (valid_row) {
+            const int k_pos = sub * 32;
+            const int block_index = k_pos / (16 * int(nl));
+            const short il = short((k_pos / 16) % int(nl));
+            half4x4 low;
+            half4x4 high;
+            dequantize_pair(row_ptr + block_index, il, low, high);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                tile_row0[i] = low[i];
+                tile_row0[4 + i] = high[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int loop_k = 0; loop_k < int(k_dim); loop_k += 2 * tile_k) {
+            auto slice0 = input_tensor.slice(loop_k, token_start);
+            matmul.run(slice0, weight_tile0, destination);
+            const int k1 = loop_k + tile_k;
+            if (k1 < int(k_dim)) {
+                if (valid_row) {
+                    const int k_pos = k1 + sub * 32;
+                    const int block_index = k_pos / (16 * int(nl));
+                    const short il = short((k_pos / 16) % int(nl));
+                    half4x4 low;
+                    half4x4 high;
+                    dequantize_pair(row_ptr + block_index, il, low, high);
+                    FOR_UNROLL (short i = 0; i < 4; ++i) {
+                        tile_row1[i] = low[i];
+                        tile_row1[4 + i] = high[i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto slice1 = input_tensor.slice(k1, token_start);
+                matmul.run(slice1, weight_tile1, destination);
+                const int k2 = k1 + tile_k;
+                if (k2 < int(k_dim)) {
+                    if (valid_row) {
+                        const int k_pos = k2 + sub * 32;
+                        const int block_index = k_pos / (16 * int(nl));
+                        const short il = short((k_pos / 16) % int(nl));
+                        half4x4 low;
+                        half4x4 high;
+                        dequantize_pair(row_ptr + block_index, il, low, high);
+                        FOR_UNROLL (short i = 0; i < 4; ++i) {
+                            tile_row0[i] = low[i];
+                            tile_row0[4 + i] = high[i];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+    }
+
+    if (relu_squared_epilogue != 0) {
+        FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+            if (destination.is_valid_element(i)) {
+                const float value = max(destination[i], 0.0f);
+                destination[i] = value * value;
+            }
+        }
+    }
+
+    const uint tile_end = min(uint(row_start + tile_rows), out_dim);
+    uint single_group = group_count;
+    FOR_UNROLL (uint g = 0; g < 4; ++g) {
+        if (g < group_count
+            && uint(row_start) >= group_starts[g]
+            && tile_end <= group_starts[g + 1]) {
+            single_group = g;
+        }
+    }
+    if (single_group < group_count) {
+        const uint g_start = group_starts[single_group];
+        const uint g_width = group_starts[single_group + 1] - g_start;
+        device float *group_out = batch_output + ulong(g_start) * ulong(tokens);
+        auto group_tensor = tensor(
+            group_out,
+            dextents<int32_t, 2>(int(g_width), int(tokens)),
+            array<int, 2>({1, int(g_width)}));
+        destination.store(group_tensor.slice(row_start - int(g_start), token_start));
+    } else {
+        FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
+            if (!destination.is_valid_element(i)) {
+                continue;
+            }
+            const auto at = destination.get_multidimensional_index(i);
+            const uint out_row = uint(row_start) + uint(at[0]);
+            const uint out_tok = uint(token_start) + uint(at[1]);
+            if (out_row < out_dim && out_tok < tokens) {
+                uint g = 0;
+                FOR_UNROLL (short index = 1; index < 4; ++index) {
+                    g += uint(uint(index) < group_count && out_row >= group_starts[index]);
+                }
+                const uint g_start = group_starts[g];
+                const uint g_width = group_starts[g + 1] - g_start;
+                const ulong idx = ulong(g_start) * ulong(tokens)
+                    + ulong(out_tok) * ulong(g_width)
+                    + ulong(out_row - g_start);
+                batch_output[idx] = destination[i];
+            }
+        }
+    }
+}
+
 
 // Exact-width speculative verification kernels. The split-K and
 // multi-simdgroup layouts follow MTPLX/oMLX's skinny quantized-matmul work,
@@ -1072,6 +1956,7 @@ kernel void dinf_tensor_qmatmul_ksplit(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     auto partial_tensor = tensor(
         partials[simdgroup_index],
         dextents<int32_t, 2>(tile_rows, tile_tokens),
@@ -1131,7 +2016,10 @@ kernel void dinf_tensor_qmatmul_ksplit_k32(
     constexpr int tile_k = 32;
     constexpr int simdgroups = split_parts;
     threadgroup half weight_tiles[simdgroups][tile_k * tile_rows];
-    threadgroup float partials[simdgroups][tile_tokens * tile_rows];
+    static_assert(simdgroups * tile_tokens * tile_rows * sizeof(float)
+        <= sizeof(weight_tiles), "partials must fit in the weight tiles");
+    threadgroup float (*partials)[tile_tokens * tile_rows] =
+        (threadgroup float (*)[tile_tokens * tile_rows])&weight_tiles[0][0];
 
     const int row_start = int(group.x) * tile_rows;
     const int token_start = int(group.y) * tile_tokens;
@@ -1189,6 +2077,7 @@ kernel void dinf_tensor_qmatmul_ksplit_k32(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     auto partial_tensor = tensor(
         partials[simdgroup_index],
         dextents<int32_t, 2>(tile_rows, tile_tokens),
@@ -1276,13 +2165,19 @@ kernel void dinf_tensor_qmatmul_q4k_ksplit_k64(
         decltype(weight_tile),
         float>();
 
+    const int row = int(lane);
+    const bool valid_row = row_start + row < int(out_dim);
+    device const block_q4_K *row_ptr = (device const block_q4_K *)(
+        weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
+    threadgroup half4 *tile_row =
+        (threadgroup half4 *)(weight_tiles[simdgroup_index] + row * tile_k);
+    if (!valid_row) {
+        FOR_UNROLL (short i = 0; i < tile_k / 4; ++i) {
+            tile_row[i] = half4(0.h);
+        }
+    }
+
     for (int loop_k = k_begin; loop_k < k_end; loop_k += tile_k) {
-        const int row = int(lane);
-        const bool valid_row = row_start + row < int(out_dim);
-        device const block_q4_K *row_ptr = (device const block_q4_K *)(
-            weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
-        threadgroup half4 *tile_row =
-            (threadgroup half4 *)(weight_tiles[simdgroup_index] + row * tile_k);
         if (valid_row) {
             device const block_q4_K *block = row_ptr + loop_k / QK_K;
             const short pair = short((loop_k % QK_K) / 64);
@@ -1296,19 +2191,14 @@ kernel void dinf_tensor_qmatmul_q4k_ksplit_k64(
             const float ml_low = float(block->dmin) * sc_low[1];
             const float dl_high = d16 * sc_high[0];
             const float ml_high = float(block->dmin) * sc_high[1];
-            const uint4 shifts = uint4(0, 8, 16, 24);
             FOR_UNROLL (short half_index = 0; half_index < 2; ++half_index) {
                 FOR_UNROLL (short word = 0; word < 4; ++word) {
-                    const uint4 bytes = uint4(packed[half_index][word]) >> shifts;
+                    const uchar4 bytes = as_type<uchar4>(packed[half_index][word]);
                     tile_row[half_index * 4 + word] =
-                        half4(dl_low * float4(bytes & 0x0F) - ml_low);
+                        half4(dl_low * float4(bytes & uchar4(0x0F)) - ml_low);
                     tile_row[8 + half_index * 4 + word] =
-                        half4(dl_high * float4(bytes & 0xF0) - ml_high);
+                        half4(dl_high * float4(bytes & uchar4(0xF0)) - ml_high);
                 }
-            }
-        } else {
-            FOR_UNROLL (short i = 0; i < tile_k / 4; ++i) {
-                tile_row[i] = half4(0.h);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1462,6 +2352,30 @@ template [[host_name("dinf_tensor_qmatmul_q8_0_h8")]] kernel decltype(dinf_tenso
 template [[host_name("dinf_tensor_qmatmul_q8_0_h16")]] kernel decltype(dinf_tensor_qmatmul_half_input<block_q8_0, 2, 16, dequantize_q8_0>) dinf_tensor_qmatmul_half_input<block_q8_0, 2, 16, dequantize_q8_0>;
 template [[host_name("dinf_tensor_qmatmul_q8_0_h32")]] kernel decltype(dinf_tensor_qmatmul_half_input<block_q8_0, 2, 32, dequantize_q8_0>) dinf_tensor_qmatmul_half_input<block_q8_0, 2, 32, dequantize_q8_0>;
 template [[host_name("dinf_tensor_qmatmul_q8_0_h128")]] kernel q8_0_h128_fn dinf_tensor_qmatmul_half_input<block_q8_0, 2, 128, dequantize_q8_0>;
+
+template [[host_name("dinf_tensor_qmatmul_q4k_k64_h32")]] kernel decltype(dinf_tensor_qmatmul_q4k_k64_half<32>) dinf_tensor_qmatmul_q4k_k64_half<32>;
+template [[host_name("dinf_tensor_qmatmul_q4k_k64_h64")]] kernel decltype(dinf_tensor_qmatmul_q4k_k64_half<64>) dinf_tensor_qmatmul_q4k_k64_half<64>;
+template [[host_name("dinf_tensor_qmatmul_q4k_k64_h128")]] kernel decltype(dinf_tensor_qmatmul_q4k_k64_half<128>) dinf_tensor_qmatmul_q4k_k64_half<128>;
+
+template [[host_name("dinf_tensor_qmatmul_q4k_swiglu_k64_h32")]] kernel decltype(dinf_tensor_qmatmul_q4k_swiglu_half<32>) dinf_tensor_qmatmul_q4k_swiglu_half<32>;
+template [[host_name("dinf_tensor_qmatmul_q4k_swiglu_k64_h64")]] kernel decltype(dinf_tensor_qmatmul_q4k_swiglu_half<64>) dinf_tensor_qmatmul_q4k_swiglu_half<64>;
+template [[host_name("dinf_tensor_qmatmul_q4k_swiglu_k64_h128")]] kernel decltype(dinf_tensor_qmatmul_q4k_swiglu_half<128>) dinf_tensor_qmatmul_q4k_swiglu_half<128>;
+
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_h8")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 8, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 8, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_h16")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 16, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 16, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_h32")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 32, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 32, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_h64")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 64, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 64, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_h128")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 128, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q8_0, 2, 128, dequantize_q8_0_pair>;
+
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_g_h8")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 8, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 8, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_g_h16")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 16, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 16, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_g_h32")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 32, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 32, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_g_h64")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 64, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 64, dequantize_q8_0_pair>;
+template [[host_name("dinf_tensor_qmatmul_q8_0_k64_g_h128")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 128, dequantize_q8_0_pair>) dinf_tensor_qmatmul_pair_k64_half_grouped<block_q8_0, 2, 128, dequantize_q8_0_pair>;
+
+template [[host_name("dinf_tensor_qmatmul_q6k_k64_h32")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 32, dequantize_q6_K_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 32, dequantize_q6_K_pair>;
+template [[host_name("dinf_tensor_qmatmul_q6k_k64_h64")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 64, dequantize_q6_K_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 64, dequantize_q6_K_pair>;
+template [[host_name("dinf_tensor_qmatmul_q6k_k64_h128")]] kernel decltype(dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 128, dequantize_q6_K_pair>) dinf_tensor_qmatmul_pair_k64_half<block_q6_K, 16, 128, dequantize_q6_K_pair>;
 
 template [[host_name("dinf_tensor_qmatmul_bf16_h128")]] kernel decltype(dinf_tensor_qmatmul_half_input<block_bf16_rows, 2, 128, dequantize_bf16_rows>) dinf_tensor_qmatmul_half_input<block_bf16_rows, 2, 128, dequantize_bf16_rows>;
 "#;
@@ -1984,18 +2898,96 @@ impl MetalTensorQMatMul {
         self.forward_with_tile(input, None)
     }
 
-    #[cfg(test)]
+    pub(super) fn forward_verify_groups(&self, input: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        if SPECULATIVE_VERIFY.get() {
+            return self.forward_groups(input);
+        }
+        self.forward_prefill_groups(input)
+    }
+
+    /// Run a grouped Q8_0 prompt projection directly into contiguous per-group
+    /// planes using the same half-activation tensor GEMM as ungrouped prefill,
+    /// avoiding post-GEMM narrow/contiguous copies while keeping prompt outputs
+    /// chunk-size invariant.
+    pub(super) fn forward_prefill_groups(&self, input: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        let Some(groups) = self.output_groups.as_deref() else {
+            return Ok(None);
+        };
+        if self.profile != MetalTensorProfile::Default
+            || self.dtype != GgmlDType::Q8_0
+            || !self.in_dim.is_multiple_of(64)
+            || !input.device().is_metal()
+            || input.dtype() != DType::F32
+            || input.rank() != 3
+            || !(2..=4).contains(&groups.len())
+            || groups.iter().sum::<usize>() != self.out_dim
+        {
+            return Ok(None);
+        }
+        let (batch, tokens, in_dim) = input.dims3()?;
+        if batch != 1 || tokens < 2 || in_dim != self.in_dim {
+            return Ok(None);
+        }
+        let device = input.device().as_metal_device()?;
+        if grouped_q8_half_input_pipeline(device, tile_tokens(tokens))?.is_none() {
+            return Ok(None);
+        }
+        let output = self.weights.apply_op2_no_bwd(
+            &input.contiguous()?,
+            &TensorQMatMul {
+                dtype: self.dtype,
+                out_dim: self.out_dim,
+                in_dim: self.in_dim,
+                preferred_tile_tokens: None,
+                relu_squared_epilogue: false,
+                output_groups: self.output_groups.clone(),
+                profile: self.profile,
+                prefill_weight_reuse: self.prefill_weight_reuse,
+                decode_rows: false,
+            },
+        )?;
+        let output = output.flatten_all()?;
+        let mut offset = 0usize;
+        let mut tensors = Vec::with_capacity(groups.len());
+        for &width in groups {
+            let elements = tokens * width;
+            tensors.push(
+                output
+                    .narrow(0, offset, elements)?
+                    .reshape((1, tokens, width))?,
+            );
+            offset += elements;
+        }
+        Ok(Some(tensors))
+    }
+
     pub(super) fn forward_groups(&self, input: &Tensor) -> Result<Option<Vec<Tensor>>> {
         let Some(groups) = self.output_groups.as_deref() else {
             return Ok(None);
         };
-        if self.dtype != GgmlDType::Q8_0
+        if input.rank() == 3 && input.dims3()?.1 != VERIFY_TILE_TOKENS {
+            return self.forward_prefill_groups(input);
+        }
+        if self.profile == MetalTensorProfile::PreM5
+            || self.dtype != GgmlDType::Q8_0
+            || self.out_dim < Q8_KSPLIT_MIN_OUT
+            || !self.in_dim.is_multiple_of(8 * 16)
+            || !input.device().is_metal()
+            || input.dtype() != DType::F32
             || input.rank() != 3
             || input.dims3()?.0 != 1
             || input.dims3()?.1 != VERIFY_TILE_TOKENS
             || !(2..=4).contains(&groups.len())
             || groups.iter().sum::<usize>() != self.out_dim
         {
+            return Ok(None);
+        }
+        let kernel = if self.in_dim.is_multiple_of(8 * 32) {
+            "dinf_tensor_qmatmul_q8_0_ksplit_k32_t8"
+        } else {
+            "dinf_tensor_qmatmul_q8_0_ksplit_t8"
+        };
+        if named_pipeline(input.device().as_metal_device()?, kernel)?.is_none() {
             return Ok(None);
         }
         let output = self.weights.apply_op2_no_bwd(
@@ -2068,8 +3060,8 @@ impl MetalTensorQMatMul {
         Ok(Some(outputs))
     }
 
-    /// Fuse equal-width packed Q6_K gate/up projections with SwiGLU for a
-    /// single decode token on pre-M5 Apple GPUs.
+    /// Fuse equal-width packed Q4_K (all Metal GPUs) or Q6_K (pre-M5) gate/up
+    /// projections with SwiGLU for a single decode token.
     pub(super) fn forward_swiglu(&self, input: &Tensor) -> Result<Option<Tensor>> {
         let Some(groups) = self.output_groups.as_deref() else {
             return Ok(None);
@@ -2079,8 +3071,13 @@ impl MetalTensorQMatMul {
         let batch = dims[..dims.len().saturating_sub(2)]
             .iter()
             .product::<usize>();
-        if self.profile != MetalTensorProfile::PreM5
-            || self.dtype != GgmlDType::Q6K
+        let supported_dtype = match self.dtype {
+            GgmlDType::Q4K => true,
+            GgmlDType::Q6K => self.profile == MetalTensorProfile::PreM5,
+            _ => false,
+        };
+        if !supported_dtype
+            || !self.in_dim.is_multiple_of(self.dtype.block_size())
             || groups.len() != 2
             || groups[0] != groups[1]
             || groups[0] * 2 != self.out_dim
@@ -2092,9 +3089,102 @@ impl MetalTensorQMatMul {
         {
             return Ok(None);
         }
-        if named_pipeline(
+        let kernel = match self.dtype {
+            GgmlDType::Q4K => "dinf_scalar_q4k_swiglu_r2_sg4",
+            GgmlDType::Q6K => "dinf_scalar_q6k_swiglu_r2_sg2",
+            _ => unreachable!(),
+        };
+        if named_pipeline(input.device().as_metal_device()?, kernel)?.is_none() {
+            return Ok(None);
+        }
+        let output = self.weights.apply_op2_no_bwd(
+            &input.contiguous()?,
+            &FusedScalarSwiGlu {
+                dtype: self.dtype,
+                in_dim: self.in_dim,
+                intermediate_dim: groups[0],
+            },
+        )?;
+        Ok(Some(output))
+    }
+
+    /// Fuse equal-width packed Q4_K `[gate; up]` prefill projections with
+    /// SwiGLU directly into F16 activations for a downstream half-input
+    /// `down_proj` on M5+.
+    pub(super) fn forward_swiglu_half(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        let Some(groups) = self.output_groups.as_deref() else {
+            return Ok(None);
+        };
+        if self.profile != MetalTensorProfile::Default
+            || self.dtype != GgmlDType::Q4K
+            || !self.in_dim.is_multiple_of(GgmlDType::Q4K.block_size())
+            || groups.len() != 2
+            || groups[0] != groups[1]
+            || groups[0] * 2 != self.out_dim
+            || !input.device().is_metal()
+            || input.dtype() != DType::F32
+            || input.rank() != 3
+        {
+            return Ok(None);
+        }
+        let (batch, tokens, in_dim) = input.dims3()?;
+        if batch != 1 || tokens < SMALL_TILE_TOKENS || in_dim != self.in_dim {
+            return Ok(None);
+        }
+        let tile_tokens = tile_tokens(tokens);
+        let kernel = match tile_tokens {
+            SMALL_TILE_TOKENS => "dinf_tensor_qmatmul_q4k_swiglu_k64_h32",
+            MEDIUM_TILE_TOKENS => "dinf_tensor_qmatmul_q4k_swiglu_k64_h64",
+            LARGE_TILE_TOKENS => "dinf_tensor_qmatmul_q4k_swiglu_k64_h128",
+            _ => return Ok(None),
+        };
+        if named_pipeline(input.device().as_metal_device()?, kernel)?.is_none()
+            || named_pipeline(input.device().as_metal_device()?, "dinf_cast_f32_f16")?.is_none()
+        {
+            return Ok(None);
+        }
+        let output = self.weights.apply_op2_no_bwd(
+            &input.contiguous()?,
+            &FusedPrefillQ4kSwiGluHalf {
+                in_dim: self.in_dim,
+                intermediate_dim: groups[0],
+                tile_tokens,
+                kernel,
+            },
+        )?;
+        Ok(Some(output))
+    }
+
+    /// True if `forward_half_input` can consume pre-cast F16 activations
+    /// directly without an intermediate `dinf_cast_f32_f16` pass.
+    pub(super) fn supports_half_input(&self, tokens: usize) -> bool {
+        self.profile == MetalTensorProfile::Default
+            && self.output_groups.is_none()
+            && tokens >= SMALL_TILE_TOKENS
+            && self.in_dim.is_multiple_of(64)
+            && matches!(
+                self.dtype,
+                GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0
+            )
+    }
+
+    /// Run a half-input prefill projection directly from F16 activations
+    /// (such as the output of `forward_swiglu_half`) into F32 outputs.
+    pub(super) fn forward_half_input(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        if !input.device().is_metal() || input.dtype() != DType::F16 || input.rank() != 3 {
+            return Ok(None);
+        }
+        let (batch, tokens, in_dim) = input.dims3()?;
+        if batch != 1 || in_dim != self.in_dim || !self.supports_half_input(tokens) {
+            return Ok(None);
+        }
+        let tile_tokens = tile_tokens(tokens);
+        if half_input_pipeline(
             input.device().as_metal_device()?,
-            "dinf_scalar_q6k_swiglu_r2_sg2",
+            self.dtype,
+            self.in_dim,
+            tile_tokens,
+            false,
         )?
         .is_none()
         {
@@ -2102,9 +3192,11 @@ impl MetalTensorQMatMul {
         }
         let output = self.weights.apply_op2_no_bwd(
             &input.contiguous()?,
-            &FusedQ6KSwiGlu {
+            &HalfInputTensorQMatMul {
+                dtype: self.dtype,
+                out_dim: self.out_dim,
                 in_dim: self.in_dim,
-                intermediate_dim: groups[0],
+                tile_tokens,
             },
         )?;
         Ok(Some(output))
@@ -2306,14 +3398,18 @@ impl MetalTensorQMatMul {
     }
 }
 
-struct FusedQ6KSwiGlu {
+struct FusedScalarSwiGlu {
+    dtype: GgmlDType,
     in_dim: usize,
     intermediate_dim: usize,
 }
 
-impl CustomOp2 for FusedQ6KSwiGlu {
+impl CustomOp2 for FusedScalarSwiGlu {
     fn name(&self) -> &'static str {
-        "dinf-pre-m5-q6k-swiglu"
+        match self.dtype {
+            GgmlDType::Q4K => "dinf-scalar-q4k-swiglu",
+            _ => "dinf-pre-m5-q6k-swiglu",
+        }
     }
 
     fn cpu_fwd(
@@ -2323,7 +3419,7 @@ impl CustomOp2 for FusedQ6KSwiGlu {
         _input: &CpuStorage,
         _input_layout: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("fused Q6_K SwiGLU is only dispatched on Metal")
+        candle_core::bail!("fused quantized SwiGLU is only dispatched on Metal")
     }
 
     fn metal_fwd(
@@ -2339,41 +3435,55 @@ impl CustomOp2 for FusedQ6KSwiGlu {
             || !input_layout.is_contiguous()
             || !matches!(input_layout.dims().len(), 2 | 3)
         {
-            candle_core::bail!("fused Q6_K SwiGLU requires contiguous u8/f32 inputs")
+            candle_core::bail!("fused quantized SwiGLU requires contiguous u8/f32 inputs")
         }
         let input_dims = input_layout.dims();
         if input_dims[input_dims.len() - 2] != 1
             || input_dims[input_dims.len() - 1] != self.in_dim
             || input_dims[..input_dims.len() - 2].iter().product::<usize>() != 1
         {
-            candle_core::bail!("fused Q6_K SwiGLU input geometry differs")
+            candle_core::bail!("fused quantized SwiGLU input geometry differs")
         }
-        let expected_weights = 2 * self.intermediate_dim * self.in_dim
-            / GgmlDType::Q6K.block_size()
-            * GgmlDType::Q6K.type_size();
+        let expected_weights = 2 * self.intermediate_dim * self.in_dim / self.dtype.block_size()
+            * self.dtype.type_size();
         if weights_layout.shape().elem_count() != expected_weights
             || weights_layout.start_offset() != 0
             || weights.device().id() != input.device().id()
         {
-            candle_core::bail!("fused Q6_K SwiGLU weight geometry differs")
+            candle_core::bail!("fused quantized SwiGLU weight geometry differs")
         }
         if self.in_dim > u32::MAX as usize || self.intermediate_dim > u32::MAX as usize {
-            candle_core::bail!("fused Q6_K SwiGLU geometry exceeds u32")
+            candle_core::bail!("fused quantized SwiGLU geometry exceeds u32")
         }
         let mut output_dims = input_dims.to_vec();
         *output_dims.last_mut().unwrap() = self.intermediate_dim;
         let output_shape = Shape::from(output_dims);
         let output_elements = output_shape.elem_count();
         let device = input.device();
+        let (kernel, label, rows_per_group, threads) = match self.dtype {
+            GgmlDType::Q4K => (
+                "dinf_scalar_q4k_swiglu_r2_sg4",
+                "dinf-scalar-q4k-swiglu",
+                8usize,
+                128usize,
+            ),
+            GgmlDType::Q6K => (
+                "dinf_scalar_q6k_swiglu_r2_sg2",
+                "dinf-pre-m5-q6k-swiglu",
+                4usize,
+                64usize,
+            ),
+            other => candle_core::bail!("unsupported fused SwiGLU dtype {other:?}"),
+        };
         let output = device
             .new_buffer_builder()
             .with_size_for(output_elements, DType::F32)
-            .with_label("dinf-pre-m5-q6k-swiglu")
+            .with_label(label)
             .build()?;
-        let pipeline = named_pipeline(device, "dinf_scalar_q6k_swiglu_r2_sg2")?
-            .ok_or_else(|| candle_core::Error::Msg("fused Q6_K SwiGLU unavailable".into()))?;
+        let pipeline = named_pipeline(device, kernel)?
+            .ok_or_else(|| candle_core::Error::Msg(format!("{label} unavailable")))?;
         let encoder = device.command_encoder()?;
-        encoder.set_label("dinf-pre-m5-q6k-swiglu");
+        encoder.set_label(label);
         encoder.set_compute_pipeline_state(&pipeline);
         let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
         encoder_ref.set_input_buffer(0, Some(weights.buffer()), 0);
@@ -2387,16 +3497,191 @@ impl CustomOp2 for FusedQ6KSwiGlu {
         encoder_ref.set_bytes(4, &(self.intermediate_dim as u32));
         encoder_ref.dispatch_thread_groups(
             objc2_metal::MTLSize {
-                width: self.intermediate_dim.div_ceil(4),
+                width: self.intermediate_dim.div_ceil(rows_per_group),
                 height: 1,
                 depth: 1,
             },
             objc2_metal::MTLSize {
-                width: 64,
+                width: threads,
                 height: 1,
                 depth: 1,
             },
         );
+        Ok((
+            MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+            output_shape,
+        ))
+    }
+}
+
+struct FusedPrefillQ4kSwiGluHalf {
+    in_dim: usize,
+    intermediate_dim: usize,
+    tile_tokens: usize,
+    kernel: &'static str,
+}
+
+impl CustomOp2 for FusedPrefillQ4kSwiGluHalf {
+    fn name(&self) -> &'static str {
+        "dinf-prefill-q4k-swiglu-half"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _weights: &CpuStorage,
+        _weights_layout: &Layout,
+        _input: &CpuStorage,
+        _input_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("fused prefill Q4_K SwiGLU is only dispatched on Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        weights: &MetalStorage,
+        weights_layout: &Layout,
+        input: &MetalStorage,
+        input_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        if weights.dtype() != DType::U8
+            || input.dtype() != DType::F32
+            || !weights_layout.is_contiguous()
+            || !input_layout.is_contiguous()
+            || input_layout.dims().len() != 3
+        {
+            candle_core::bail!("fused prefill Q4_K SwiGLU requires contiguous u8/f32 inputs")
+        }
+        let dims = input_layout.dims();
+        let (batch, tokens, in_dim) = (dims[0], dims[1], dims[2]);
+        if batch != 1 || tokens == 0 || in_dim != self.in_dim {
+            candle_core::bail!("fused prefill Q4_K SwiGLU input geometry differs")
+        }
+        let weight_row_bytes =
+            self.in_dim / GgmlDType::Q4K.block_size() * GgmlDType::Q4K.type_size();
+        let expected_weights = 2 * self.intermediate_dim * weight_row_bytes;
+        if weights_layout.shape().elem_count() != expected_weights
+            || weights_layout.start_offset() != 0
+            || weights.device().id() != input.device().id()
+        {
+            candle_core::bail!("fused prefill Q4_K SwiGLU weight geometry differs")
+        }
+        if self.in_dim > u32::MAX as usize
+            || self.intermediate_dim > u32::MAX as usize
+            || tokens > u32::MAX as usize
+        {
+            candle_core::bail!("fused prefill Q4_K SwiGLU geometry exceeds u32")
+        }
+        let device = input.device();
+        let pipeline = named_pipeline(device, self.kernel)?
+            .ok_or_else(|| candle_core::Error::Msg(format!("{} unavailable", self.kernel)))?;
+        let half_buffer = cast_input_to_half(device, input, input_layout, batch * tokens * in_dim)?;
+        let output_shape = Shape::from((batch, tokens, self.intermediate_dim));
+        let output_elements = output_shape.elem_count();
+        let output =
+            device.new_buffer(output_elements, DType::F16, "dinf-prefill-q4k-swiglu-f16")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("dinf-prefill-q4k-swiglu-f16");
+        encoder.set_compute_pipeline_state(&pipeline);
+        let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        encoder_ref.set_input_buffer(0, Some(weights.buffer()), 0);
+        encoder_ref.set_input_buffer(1, Some(&half_buffer), 0);
+        encoder_ref.set_output_buffer(2, Some(&output), 0);
+        encoder_ref.set_bytes(3, &(self.in_dim as u32));
+        encoder_ref.set_bytes(4, &(self.intermediate_dim as u32));
+        encoder_ref.set_bytes(5, &(tokens as u32));
+        encoder_ref.set_bytes(6, &(weight_row_bytes as u32));
+        encoder_ref.set_threadgroup_memory_length(0, 2 * 64 * 64 * DType::F16.size_in_bytes());
+        encoder_ref.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: tokens.div_ceil(self.tile_tokens),
+                height: self.intermediate_dim.div_ceil(32),
+                depth: batch,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok((
+            MetalStorage::new(output, device.clone(), output_elements, DType::F16),
+            output_shape,
+        ))
+    }
+}
+
+struct HalfInputTensorQMatMul {
+    dtype: GgmlDType,
+    out_dim: usize,
+    in_dim: usize,
+    tile_tokens: usize,
+}
+
+impl CustomOp2 for HalfInputTensorQMatMul {
+    fn name(&self) -> &'static str {
+        "dinf-metal4-half-input-qmatmul"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _weights: &CpuStorage,
+        _weights_layout: &Layout,
+        _input: &CpuStorage,
+        _input_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("half-input quantized matmul is only dispatched on Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        weights: &MetalStorage,
+        weights_layout: &Layout,
+        input: &MetalStorage,
+        input_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        if weights.dtype() != DType::U8
+            || input.dtype() != DType::F16
+            || !weights_layout.is_contiguous()
+            || !input_layout.is_contiguous()
+            || input_layout.dims().len() != 3
+        {
+            candle_core::bail!("half-input quantized matmul requires contiguous u8/f16 inputs")
+        }
+        let dims = input_layout.dims();
+        let (batch, tokens, in_dim) = (dims[0], dims[1], dims[2]);
+        if batch != 1 || tokens == 0 || in_dim != self.in_dim {
+            candle_core::bail!("half-input quantized matmul input geometry differs")
+        }
+        let expected_weights =
+            self.out_dim * self.in_dim / self.dtype.block_size() * self.dtype.type_size();
+        if weights_layout.shape().elem_count() != expected_weights
+            || weights_layout.start_offset() != 0
+            || weights.device().id() != input.device().id()
+        {
+            candle_core::bail!("half-input quantized matmul weight geometry differs")
+        }
+        let device = input.device();
+        let output_shape = Shape::from((batch, tokens, self.out_dim));
+        let output_elements = output_shape.elem_count();
+        let output = device.new_buffer(output_elements, DType::F32, "dinf-metal4-half-in-out")?;
+        if !dispatch_tensor_pipeline(
+            self.dtype,
+            self.in_dim,
+            self.out_dim,
+            batch,
+            tokens,
+            self.tile_tokens,
+            false,
+            false,
+            false,
+            None,
+            weights,
+            input,
+            input_layout,
+            &output,
+        )? {
+            candle_core::bail!("half-input quantized matmul pipeline unavailable")
+        }
         Ok((
             MetalStorage::new(output, device.clone(), output_elements, DType::F32),
             output_shape,
@@ -2906,7 +4191,6 @@ fn dispatch_tensor_qmatmul(
     if dtype == GgmlDType::Q8_0
         && preferred_tile_tokens.is_none()
         && !SPECULATIVE_VERIFY.get()
-        && output_groups.is_none()
         && profile == MetalTensorProfile::Default
         && tokens >= 2
         && dispatch_tensor_pipeline(
@@ -2919,6 +4203,7 @@ fn dispatch_tensor_qmatmul(
             relu_squared_epilogue,
             false,
             true,
+            output_groups,
             weights,
             input,
             input_layout,
@@ -2928,6 +4213,7 @@ fn dispatch_tensor_qmatmul(
         return Ok(true);
     }
     if dtype == GgmlDType::Q4K
+        && profile == MetalTensorProfile::PreM5
         && (MIN_Q4K_VERIFY_TOKENS..=MAX_Q4K_VERIFY_TOKENS).contains(&tokens)
         && out_dim >= Q4K_VERIFY_MIN_OUT
         && in_dim.is_multiple_of(GgmlDType::Q4K.block_size())
@@ -2944,14 +4230,21 @@ fn dispatch_tensor_qmatmul(
     {
         return Ok(true);
     }
+    let min_q4k_ksplit_tokens = if profile == MetalTensorProfile::Default {
+        MIN_Q4K_VERIFY_TOKENS
+    } else {
+        MIN_Q4K_KSPLIT_TOKENS
+    };
     if dtype == GgmlDType::Q4K
-        && (MIN_Q4K_KSPLIT_TOKENS..=TINY_TILE_TOKENS).contains(&kernel_tokens)
+        && (min_q4k_ksplit_tokens..=TINY_TILE_TOKENS).contains(&kernel_tokens)
         && in_dim.is_multiple_of(4 * 64)
         && {
             // Narrow batches are bound by the tensor matmul and dequantisation,
             // not bandwidth. Half-staged activations with a strict matmul (as
             // llama.cpp does) and 64-value steps that reuse each qs load are
-            // faster than the float-input K32 kernels below.
+            // faster than the float-input K32 kernels below. On M5-class GPUs
+            // this also beats the scalar m=3..6 verifier by ~3-4x on draft
+            // commit projections (`fc` and `kv`).
             let kernel = if kernel_tokens <= VERIFY_TILE_TOKENS {
                 "dinf_tensor_qmatmul_q4k_ksplit_k64_t8_h"
             } else {
@@ -3056,9 +4349,14 @@ fn dispatch_tensor_qmatmul(
         return Ok(true);
     }
     // Q6_K verify rows, including the vocabulary head: half-staged
-    // activations, a strict matmul, and paired 2-byte weight loads.
+    // activations with 16 KiB aliased-partials 32-row K-split.
+    let min_q6k_ksplit_tokens = if profile == MetalTensorProfile::Default {
+        MIN_Q4K_VERIFY_TOKENS
+    } else {
+        6
+    };
     if dtype == GgmlDType::Q6K
-        && (MIN_Q4K_KSPLIT_TOKENS..=VERIFY_TILE_TOKENS).contains(&kernel_tokens)
+        && (min_q6k_ksplit_tokens..=VERIFY_TILE_TOKENS).contains(&kernel_tokens)
         && in_dim.is_multiple_of(8 * 32)
         && dispatch_ksplit_staged(
             GgmlDType::Q6K,
@@ -3115,6 +4413,7 @@ fn dispatch_tensor_qmatmul(
         relu_squared_epilogue,
         prefill_weight_reuse,
         false,
+        None,
         weights,
         input,
         input_layout,
@@ -3133,36 +4432,45 @@ fn dispatch_tensor_pipeline(
     relu_squared_epilogue: bool,
     prefill_weight_reuse: bool,
     narrow_half_tiles: bool,
+    output_groups: Option<&[usize]>,
     weights: &MetalStorage,
     input: &MetalStorage,
     input_layout: &Layout,
     output: &candle_metal_kernels::metal::Buffer,
 ) -> Result<bool> {
     let device = input.device();
-    let mut reuse = prefill_weight_reuse && use_prefill_weight_reuse(dtype, tokens, tile_tokens);
+    let half_input = if output_groups.is_some() {
+        if dtype != GgmlDType::Q8_0 || !in_dim.is_multiple_of(64) {
+            return Ok(false);
+        }
+        grouped_q8_half_input_pipeline(device, tile_tokens)?.map(|pipeline| (pipeline, 64))
+    } else {
+        half_input_pipeline(device, dtype, in_dim, tile_tokens, narrow_half_tiles)?
+    };
+    if output_groups.is_some() && half_input.is_none() {
+        return Ok(false);
+    }
+    let mut reuse = half_input.is_none()
+        && prefill_weight_reuse
+        && use_prefill_weight_reuse(dtype, tokens, tile_tokens);
     let staged = if reuse {
         named_pipeline(device, "dinf_tensor_qmatmul_q4k_t64_w4")?
     } else {
         None
     };
-    let half_input = if staged.is_none() {
-        half_input_pipeline(device, dtype, tile_tokens, narrow_half_tiles)?
-    } else {
-        None
-    };
-    let pipeline = if let Some(staged) = staged {
-        Some(staged)
-    } else if let Some(half_input) = half_input.clone() {
+    let (pipeline, shared_k_elements) = if let Some((half_pipeline, tile_k)) = half_input.clone() {
         reuse = false;
-        Some(half_input)
+        (Some(half_pipeline), tile_k)
+    } else if let Some(staged) = staged {
+        (Some(staged), 32 * 4)
     } else {
         reuse = false;
-        pipeline(device, dtype, tile_tokens)?
+        (pipeline(device, dtype, tile_tokens)?, 32)
     };
     let Some(pipeline) = pipeline else {
         return Ok(false);
     };
-    let half_buffer = if half_input.is_some() {
+    let half_buffer = if half_input.is_some() && input.dtype() == DType::F32 {
         Some(cast_input_to_half(
             device,
             input,
@@ -3183,7 +4491,7 @@ fn dispatch_tensor_pipeline(
         encoder_ref.set_input_buffer(
             1,
             Some(input.buffer()),
-            input_layout.start_offset() * DType::F32.size_in_bytes(),
+            input_layout.start_offset() * input.dtype().size_in_bytes(),
         );
     }
     encoder_ref.set_output_buffer(2, Some(output), 0);
@@ -3193,9 +4501,29 @@ fn dispatch_tensor_pipeline(
     let weight_row_bytes = in_dim / dtype.block_size() * dtype.type_size();
     encoder_ref.set_bytes(6, &(weight_row_bytes as u32));
     encoder_ref.set_bytes(7, &u32::from(relu_squared_epilogue));
+    if let Some(groups) = output_groups {
+        if !(2..=4).contains(&groups.len()) || groups.iter().sum::<usize>() != out_dim {
+            candle_core::bail!("grouped Metal Q8 output geometry differs")
+        }
+        let mut group_starts = [0u32; 5];
+        let mut start = 0usize;
+        for (index, &width) in groups.iter().enumerate() {
+            group_starts[index] = start as u32;
+            start += width;
+        }
+        group_starts[groups.len()] = start as u32;
+        encoder_ref.set_bytes(8, &group_starts);
+        encoder_ref.set_bytes(9, &(groups.len() as u32));
+    }
+    let _ = reuse;
+    let tg_buffers = if half_input.is_some() && shared_k_elements == 64 {
+        2
+    } else {
+        1
+    };
     encoder_ref.set_threadgroup_memory_length(
         0,
-        64 * 32 * (if reuse { 4 } else { 1 }) * DType::F16.size_in_bytes(),
+        tg_buffers * 64 * shared_k_elements * DType::F16.size_in_bytes(),
     );
     encoder_ref.dispatch_thread_groups(
         objc2_metal::MTLSize {
@@ -3253,22 +4581,63 @@ fn cast_input_to_half(
     Ok(output)
 }
 
-/// Q8_0 prefill tiles stage activations through half, as llama.cpp does.
-fn half_input_pipeline(
+/// Grouped-output Q8_0 prefill tiles with half-staged activations and 64-K
+/// vectorized weight unpacking.
+fn grouped_q8_half_input_pipeline(
     device: &candle_core::MetalDevice,
-    dtype: GgmlDType,
     tile_tokens: usize,
-    narrow_tiles: bool,
 ) -> Result<Option<ComputePipeline>> {
-    let name = match (dtype, tile_tokens) {
-        (GgmlDType::Q8_0, VERIFY_TILE_TOKENS) if narrow_tiles => "dinf_tensor_qmatmul_q8_0_h8",
-        (GgmlDType::Q8_0, TINY_TILE_TOKENS) if narrow_tiles => "dinf_tensor_qmatmul_q8_0_h16",
-        (GgmlDType::Q8_0, SMALL_TILE_TOKENS) if narrow_tiles => "dinf_tensor_qmatmul_q8_0_h32",
-        (GgmlDType::Q8_0, MEDIUM_TILE_TOKENS) => "dinf_tensor_qmatmul_q8_0_h64",
-        (GgmlDType::Q8_0, LARGE_TILE_TOKENS) => "dinf_tensor_qmatmul_q8_0_h128",
+    let name = match tile_tokens {
+        VERIFY_TILE_TOKENS => "dinf_tensor_qmatmul_q8_0_k64_g_h8",
+        TINY_TILE_TOKENS => "dinf_tensor_qmatmul_q8_0_k64_g_h16",
+        SMALL_TILE_TOKENS => "dinf_tensor_qmatmul_q8_0_k64_g_h32",
+        MEDIUM_TILE_TOKENS => "dinf_tensor_qmatmul_q8_0_k64_g_h64",
+        LARGE_TILE_TOKENS => "dinf_tensor_qmatmul_q8_0_k64_g_h128",
         _ => return Ok(None),
     };
     named_pipeline(device, name)
+}
+
+/// Prefill tiles with half-staged activations and 64-K vectorized weight
+/// unpacking where `in_dim` is 64-aligned; Q8_0 falls back to 32-K when not.
+fn half_input_pipeline(
+    device: &candle_core::MetalDevice,
+    dtype: GgmlDType,
+    in_dim: usize,
+    tile_tokens: usize,
+    narrow_tiles: bool,
+) -> Result<Option<(ComputePipeline, usize)>> {
+    let k64 = in_dim.is_multiple_of(64);
+    let (name, shared_k) = match (dtype, tile_tokens) {
+        (GgmlDType::Q4K, SMALL_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q4k_k64_h32", 64),
+        (GgmlDType::Q4K, MEDIUM_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q4k_k64_h64", 64),
+        (GgmlDType::Q4K, LARGE_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q4k_k64_h128", 64),
+        (GgmlDType::Q6K, SMALL_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q6k_k64_h32", 64),
+        (GgmlDType::Q6K, MEDIUM_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q6k_k64_h64", 64),
+        (GgmlDType::Q6K, LARGE_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q6k_k64_h128", 64),
+        (GgmlDType::Q8_0, VERIFY_TILE_TOKENS) if narrow_tiles && k64 => {
+            ("dinf_tensor_qmatmul_q8_0_k64_h8", 64)
+        }
+        (GgmlDType::Q8_0, TINY_TILE_TOKENS) if narrow_tiles && k64 => {
+            ("dinf_tensor_qmatmul_q8_0_k64_h16", 64)
+        }
+        (GgmlDType::Q8_0, SMALL_TILE_TOKENS) if narrow_tiles && k64 => {
+            ("dinf_tensor_qmatmul_q8_0_k64_h32", 64)
+        }
+        (GgmlDType::Q8_0, MEDIUM_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q8_0_k64_h64", 64),
+        (GgmlDType::Q8_0, LARGE_TILE_TOKENS) if k64 => ("dinf_tensor_qmatmul_q8_0_k64_h128", 64),
+        (GgmlDType::Q8_0, VERIFY_TILE_TOKENS) if narrow_tiles => {
+            ("dinf_tensor_qmatmul_q8_0_h8", 32)
+        }
+        (GgmlDType::Q8_0, TINY_TILE_TOKENS) if narrow_tiles => ("dinf_tensor_qmatmul_q8_0_h16", 32),
+        (GgmlDType::Q8_0, SMALL_TILE_TOKENS) if narrow_tiles => {
+            ("dinf_tensor_qmatmul_q8_0_h32", 32)
+        }
+        (GgmlDType::Q8_0, MEDIUM_TILE_TOKENS) => ("dinf_tensor_qmatmul_q8_0_h64", 32),
+        (GgmlDType::Q8_0, LARGE_TILE_TOKENS) => ("dinf_tensor_qmatmul_q8_0_h128", 32),
+        _ => return Ok(None),
+    };
+    Ok(named_pipeline(device, name)?.map(|pipeline| (pipeline, shared_k)))
 }
 
 fn use_prefill_weight_reuse(dtype: GgmlDType, tokens: usize, tile_tokens: usize) -> bool {
@@ -3533,6 +4902,55 @@ fn dispatch_pre_m5_scalar_q6_r2(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_scalar_q4k_r2_sg4(
+    in_dim: usize,
+    out_dim: usize,
+    rows: usize,
+    weights: &MetalStorage,
+    input: &MetalStorage,
+    input_layout: &Layout,
+    output: &candle_metal_kernels::metal::Buffer,
+) -> Result<bool> {
+    if rows == 0
+        || !in_dim.is_multiple_of(GgmlDType::Q4K.block_size())
+        || in_dim > u32::MAX as usize
+        || out_dim > u32::MAX as usize
+    {
+        return Ok(false);
+    }
+    let device = input.device();
+    let Some(pipeline) = named_pipeline(device, "dinf_scalar_q4k_r2_sg4")? else {
+        return Ok(false);
+    };
+    let encoder = device.command_encoder()?;
+    encoder.set_label("dinf-scalar-q4k-r2-sg4");
+    encoder.set_compute_pipeline_state(&pipeline);
+    let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+    encoder_ref.set_input_buffer(0, Some(weights.buffer()), 0);
+    encoder_ref.set_input_buffer(
+        1,
+        Some(input.buffer()),
+        input_layout.start_offset() * DType::F32.size_in_bytes(),
+    );
+    encoder_ref.set_output_buffer(2, Some(output), 0);
+    encoder_ref.set_bytes(3, &(in_dim as u32));
+    encoder_ref.set_bytes(4, &(out_dim as u32));
+    encoder_ref.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: out_dim.div_ceil(8),
+            height: rows,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_legacy_qmatmul(
     dtype: GgmlDType,
     in_dim: usize,
@@ -3558,6 +4976,21 @@ fn dispatch_legacy_qmatmul(
         _ => unreachable!("unsupported Metal tensor quantization"),
     };
     let device = input.device();
+    if dtype == GgmlDType::Q4K
+        && (tokens == 1 || decode_rows)
+        && batch == 1
+        && dispatch_scalar_q4k_r2_sg4(
+            in_dim,
+            out_dim,
+            tokens,
+            weights,
+            input,
+            input_layout,
+            output,
+        )?
+    {
+        return Ok(());
+    }
     if profile == MetalTensorProfile::PreM5
         && dtype == GgmlDType::Q6K
         && tokens == 1
@@ -5000,6 +6433,85 @@ mod tests {
     }
 
     #[test]
+    fn metal4_grouped_q8_0_prefill_matches_ungrouped_and_separate() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        if !supports_metal_tensor(&device)? {
+            return Ok(());
+        }
+        // Mirrors Qwen3.5 DeltaNet geometry: two 64-aligned groups plus two
+        // 48-row groups that straddle a 64-row tile boundary.
+        let in_dim = 512;
+        let out_dims = [128, 64, 48, 48];
+        let mut packed = Vec::with_capacity(out_dims.len());
+        let mut separate = Vec::with_capacity(out_dims.len());
+        let mut row_base = 0usize;
+        for out_dim in out_dims {
+            let weights = (0..out_dim * in_dim)
+                .map(|index| {
+                    let x = (row_base * in_dim + index) as f32;
+                    (x * 0.0137).sin() * 0.2 + (x * 0.0031).cos() * 0.05
+                })
+                .collect::<Vec<_>>();
+            let weights =
+                Tensor::from_vec(weights, (out_dim, in_dim), &Device::Cpu)?.to_device(&device)?;
+            let tensor = Arc::new(QTensor::quantize(&weights, GgmlDType::Q8_0)?);
+            packed.push(Arc::clone(&tensor));
+            separate.push(CandleQMatMul::from_arc(tensor)?);
+            row_base += out_dim;
+        }
+        let grouped = MetalTensorQMatMul::try_from_qtensors(&packed, &device)?
+            .expect("Metal grouped tensor matmul should support Q8_0");
+        for tokens in [5usize, 17, 64, 129, 257] {
+            let input = (0..tokens * in_dim)
+                .map(|index| {
+                    let x = index as f32;
+                    (x * 0.021).sin() * 0.4 - (x * 0.007).cos() * 0.1
+                })
+                .collect::<Vec<_>>();
+            let input = Tensor::from_vec(input, (1, tokens, in_dim), &device)?;
+            let ungrouped = grouped.forward(&input)?.flatten_all()?.to_vec1::<f32>()?;
+            let actual_parts = grouped
+                .forward_prefill_groups(&input)?
+                .expect("grouped Q8_0 prefill should be active on M5");
+            assert_eq!(actual_parts.len(), out_dims.len());
+            let mut max_diff_ungrouped = 0f32;
+            let actual_refs = actual_parts.iter().collect::<Vec<_>>();
+            let actual = Tensor::cat(&actual_refs, 2)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for (u, a) in ungrouped.iter().zip(&actual) {
+                max_diff_ungrouped = max_diff_ungrouped.max((u - a).abs());
+            }
+            assert!(
+                max_diff_ungrouped <= 1e-6,
+                "grouped Q8_0 prefill diverged from ungrouped at tokens={tokens}: max_diff={max_diff_ungrouped}"
+            );
+            let expected = separate
+                .iter()
+                .map(|p| p.forward(&input))
+                .collect::<Result<Vec<_>>>()?;
+            let expected_refs = expected.iter().collect::<Vec<_>>();
+            let expected = Tensor::cat(&expected_refs, 2)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mut squared_error = 0f64;
+            let mut squared_reference = 0f64;
+            for (e, a) in expected.iter().zip(&actual) {
+                squared_error += f64::from((e - a).abs()).powi(2);
+                squared_reference += f64::from(*e).powi(2);
+            }
+            let relative_rmse = (squared_error / squared_reference.max(f64::EPSILON)).sqrt();
+            assert!(
+                relative_rmse < 0.005,
+                "grouped Q8_0 prefill tokens={tokens} relative RMSE {relative_rmse} is too high"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn metal4_q4k_matches_candle_with_partial_tiles() -> Result<()> {
         compare_with_candle(GgmlDType::Q4K, 3, Q4K_VERIFY_MIN_OUT)?;
         compare_with_candle(GgmlDType::Q4K, 5, Q4K_VERIFY_MIN_OUT)?;
@@ -5047,5 +6559,155 @@ mod tests {
         compare_with_candle(GgmlDType::Q8_0, MIN_TENSOR_TOKENS - 1, 70)?;
         compare_with_candle(GgmlDType::Q4K, 1, 70)?;
         compare_with_candle(GgmlDType::Q6K, MIN_TENSOR_TOKENS - 1, 70)
+    }
+
+    #[test]
+    fn fused_q4k_swiglu_decode_matches_separate_at_partial_and_aligned_widths() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        if !supports_metal_tensor(&device)? {
+            return Ok(());
+        }
+        let in_dim = 512usize;
+        for intermediate_dim in [70usize, 128] {
+            let make_qt = |seed: usize| -> Result<Arc<QTensor>> {
+                let data = (0..intermediate_dim * in_dim)
+                    .map(|i| (((i + seed * 37) as f32) * 0.013).sin() * 0.35)
+                    .collect::<Vec<_>>();
+                let tensor = Tensor::from_vec(data, (intermediate_dim, in_dim), &Device::Cpu)?;
+                Ok(Arc::new(QTensor::quantize_onto(
+                    &tensor,
+                    GgmlDType::Q4K,
+                    &device,
+                )?))
+            };
+            let gate_qt = make_qt(1)?;
+            let up_qt = make_qt(2)?;
+            let gate_ref = candle_core::quantized::QMatMul::from_arc(Arc::clone(&gate_qt))?;
+            let up_ref = candle_core::quantized::QMatMul::from_arc(Arc::clone(&up_qt))?;
+            let grouped = MetalTensorQMatMul::try_from_qtensors(&[gate_qt, up_qt], &device)?
+                .expect("Q4_K grouped projection supported");
+            let input = Tensor::from_vec(
+                (0..in_dim)
+                    .map(|i| (i as f32 * 0.019).cos() * 0.5)
+                    .collect::<Vec<_>>(),
+                (1, 1, in_dim),
+                &device,
+            )?;
+            let g = gate_ref.forward(&input)?;
+            let u = up_ref.forward(&input)?;
+            let expected = (candle_nn::ops::silu(&g)? * u)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let actual = grouped
+                .forward_swiglu(&input)?
+                .expect("fused Q4_K SwiGLU should dispatch")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(actual.len(), expected.len());
+            let max_diff = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "Q4_K fused SwiGLU drifted for width={intermediate_dim}: max_diff={max_diff}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_q4k_prefill_swiglu_half_matches_separate_with_down_proj() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        if !supports_metal_tensor(&device)?
+            || metal_tensor_profile(&device)? != MetalTensorProfile::Default
+        {
+            return Ok(());
+        }
+        let in_dim = 512usize;
+        let out_dim = 128usize;
+        for intermediate_dim in [70usize, 128] {
+            let make_qt =
+                |rows: usize, cols: usize, seed: usize, dtype: GgmlDType| -> Result<Arc<QTensor>> {
+                    let data = (0..rows * cols)
+                        .map(|i| (((i + seed * 37) as f32) * 0.013).sin() * 0.25)
+                        .collect::<Vec<_>>();
+                    let tensor = Tensor::from_vec(data, (rows, cols), &Device::Cpu)?;
+                    Ok(Arc::new(QTensor::quantize_onto(&tensor, dtype, &device)?))
+                };
+            let gate_qt = make_qt(intermediate_dim, in_dim, 1, GgmlDType::Q4K)?;
+            let up_qt = make_qt(intermediate_dim, in_dim, 2, GgmlDType::Q4K)?;
+            let grouped = MetalTensorQMatMul::try_from_qtensors(&[gate_qt, up_qt], &device)?
+                .expect("Q4_K grouped projection supported");
+            for tokens in [33usize, 64, 129, 256, 257] {
+                let input = Tensor::from_vec(
+                    (0..tokens * in_dim)
+                        .map(|i| (i as f32 * 0.017).cos() * 0.4)
+                        .collect::<Vec<_>>(),
+                    (1, tokens, in_dim),
+                    &device,
+                )?;
+                let gate_up = grouped.forward(&input)?;
+                let expected_f32 = crate::architectures::indexed_moe_metal::fused_swiglu(&gate_up)?;
+                let expected_f16 = expected_f32
+                    .to_dtype(DType::F16)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let actual_f16 = grouped
+                    .forward_swiglu_half(&input)?
+                    .expect("fused prefill Q4_K SwiGLU-half should dispatch");
+                assert_eq!(actual_f16.dtype(), DType::F16);
+                let actual = actual_f16
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let max_diff = actual
+                    .iter()
+                    .zip(&expected_f16)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 5e-3,
+                    "prefill Q4_K SwiGLU-half drifted (width={intermediate_dim}, tokens={tokens}): max_diff={max_diff}"
+                );
+                if intermediate_dim == 128 {
+                    for down_dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+                        let down_qt = make_qt(out_dim, 256, 3, down_dtype)?;
+                        let down = MetalTensorQMatMul::try_from_qtensor(down_qt, &device)?
+                            .expect("down projection supported");
+                        let wide_in = Tensor::from_vec(
+                            (0..tokens * 256)
+                                .map(|i| (i as f32 * 0.011).sin() * 0.3)
+                                .collect::<Vec<_>>(),
+                            (1, tokens, 256),
+                            &device,
+                        )?;
+                        let expected_down =
+                            down.forward(&wide_in)?.flatten_all()?.to_vec1::<f32>()?;
+                        let actual_down = down
+                            .forward_half_input(&wide_in.to_dtype(DType::F16)?)?
+                            .expect("half-input down_proj should dispatch")
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        let down_diff = actual_down
+                            .iter()
+                            .zip(&expected_down)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            down_diff < 1e-4,
+                            "half-input down_proj {down_dtype:?} tokens={tokens} drifted: {down_diff}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

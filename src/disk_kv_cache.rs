@@ -25,12 +25,12 @@
 //! in the user's cache folder (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME`
 //! or `~/.cache` elsewhere, `%LOCALAPPDATA%` on Windows).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -49,8 +49,10 @@ use crate::architectures::{
 };
 use crate::prompt_cache::PromptCacheInventoryEntry;
 
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const MANIFEST_FILE: &str = "store.json";
+const MANIFEST_LOCK_FILE: &str = "store.lock";
+const BLOCK_TRAILER_MAGIC: [u8; 8] = *b"DINFKB04";
 const FALLBACK_MAX_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const AUTO_MIN_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const AUTO_MAX_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -243,6 +245,20 @@ struct RowShape {
 }
 
 impl RowShape {
+    fn checked_values_per_token(self) -> Option<usize> {
+        if self.heads == 0 || self.head_dim == 0 {
+            return None;
+        }
+        self.heads.checked_mul(self.head_dim)
+    }
+
+    fn checked_bytes_per_token(self) -> Option<u64> {
+        let bytes = self
+            .checked_values_per_token()?
+            .checked_mul(size_of::<f16>())?;
+        u64::try_from(bytes).ok()
+    }
+
     fn values_per_token(self) -> usize {
         self.heads * self.head_dim
     }
@@ -406,15 +422,179 @@ fn manifest_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Fast content fingerprint of a model or draft GGUF file (size + up to five
-/// 64 KiB windows across the file), used to isolate disk KV caches across
-/// quantizations and weight revisions without reading gigabytes on startup.
-pub(crate) fn file_fingerprint(path: &Path) -> Option<String> {
+struct ManifestLockGuard {
+    // Drop the OS file lock before releasing the in-process mutex.
+    file: File,
+    _in_process: MutexGuard<'static, ()>,
+}
+
+impl Drop for ManifestLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn lock_manifest(dir: &Path) -> Result<ManifestLockGuard> {
+    let in_process = manifest_lock().lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(MANIFEST_LOCK_FILE);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "could not open disk KV manifest lock {}",
+                lock_path.display()
+            )
+        })?;
+    file.lock()
+        .with_context(|| format!("could not lock disk KV manifest {}", lock_path.display()))?;
+    Ok(ManifestLockGuard {
+        file,
+        _in_process: in_process,
+    })
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+#[derive(Clone, Copy)]
+struct Crc32Hasher {
+    state: u32,
+}
+
+impl Crc32Hasher {
+    fn new() -> Self {
+        Self { state: !0u32 }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.state;
+        for &byte in bytes {
+            let idx = ((crc ^ u32::from(byte)) & 0xff) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+        self.state = crc;
+    }
+
+    fn finalize(self) -> u32 {
+        !self.state
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+struct CrcWriter<'a, W> {
+    inner: &'a mut W,
+    hasher: Crc32Hasher,
+}
+
+impl<'a, W> CrcWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            hasher: Crc32Hasher::new(),
+        }
+    }
+
+    fn finalize(self) -> u32 {
+        self.hasher.finalize()
+    }
+}
+
+impl<W: Write> Write for CrcWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn block_trailer_bytes(slot_count: usize) -> u64 {
+    (slot_count as u64) * 4 + 4 + BLOCK_TRAILER_MAGIC.len() as u64
+}
+
+fn write_block_trailer(writer: &mut impl Write, slot_crcs: &[u32]) -> Result<()> {
+    let mut trailer = Vec::with_capacity(block_trailer_bytes(slot_crcs.len()) as usize);
+    for &slot_crc in slot_crcs {
+        trailer.extend_from_slice(&slot_crc.to_le_bytes());
+    }
+    let mut trailer_hasher = Crc32Hasher::new();
+    trailer_hasher.update(&trailer);
+    trailer_hasher.update(&BLOCK_TRAILER_MAGIC);
+    trailer.extend_from_slice(&trailer_hasher.finalize().to_le_bytes());
+    trailer.extend_from_slice(&BLOCK_TRAILER_MAGIC);
+    writer.write_all(&trailer)?;
+    Ok(())
+}
+
+fn parse_block_trailer(trailer: &[u8], slot_count: usize, name: &str) -> Result<Vec<u32>> {
+    let expected_len = usize::try_from(block_trailer_bytes(slot_count))
+        .context("disk KV block trailer length overflow")?;
+    anyhow::ensure!(
+        trailer.len() == expected_len,
+        "disk KV block {name} trailer has unexpected length"
+    );
+    let crc_bytes_len = slot_count * 4;
+    let crc_bytes = &trailer[..crc_bytes_len];
+    let stored_trailer_crc = u32::from_le_bytes([
+        trailer[crc_bytes_len],
+        trailer[crc_bytes_len + 1],
+        trailer[crc_bytes_len + 2],
+        trailer[crc_bytes_len + 3],
+    ]);
+    let magic = &trailer[crc_bytes_len + 4..];
+    anyhow::ensure!(
+        magic == BLOCK_TRAILER_MAGIC,
+        "disk KV block {name} has invalid trailer magic"
+    );
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(crc_bytes);
+    hasher.update(magic);
+    let computed_trailer_crc = hasher.finalize();
+    anyhow::ensure!(
+        computed_trailer_crc == stored_trailer_crc,
+        "disk KV block {name} trailer checksum mismatch"
+    );
+    Ok(crc_bytes
+        .chunks_exact(4)
+        .map(|quad| u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+        .collect())
+}
+
+fn hash_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Option<()> {
     const WINDOW_BYTES: usize = 64 * 1024;
     const WINDOWS: u64 = 5;
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let mut hasher = Sha256::new();
     hasher.update(len.to_le_bytes());
     if len <= WINDOW_BYTES as u64 * WINDOWS {
         let mut buf = vec![0u8; len as usize];
@@ -437,6 +617,29 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<String> {
             file.read_exact(&mut buf).ok()?;
             hasher.update(offset.to_le_bytes());
             hasher.update(&buf);
+        }
+    }
+    Some(())
+}
+
+/// Fast content fingerprint of a model, draft, or vision-projector file (size +
+/// up to five 64 KiB windows across the file — and across every discovered
+/// shard when `path` is shard 1 of a split GGUF), used to isolate KV and image
+/// caches across quantizations and weight revisions without reading gigabytes
+/// on startup.
+pub fn file_fingerprint(path: &Path) -> Option<String> {
+    let shards = crate::gguf_loader::discover_shard_paths(path)
+        .ok()
+        .filter(|paths| !paths.is_empty())
+        .unwrap_or_else(|| vec![path.to_path_buf()]);
+    let mut hasher = Sha256::new();
+    if shards.len() == 1 {
+        hash_file_fingerprint(&mut hasher, &shards[0])?;
+    } else {
+        hasher.update(b"dinf-sharded-file-v1");
+        hasher.update((shards.len() as u64).to_le_bytes());
+        for shard in &shards {
+            hash_file_fingerprint(&mut hasher, shard)?;
         }
     }
     let digest: [u8; 32] = hasher.finalize().into();
@@ -612,6 +815,7 @@ fn assemble(
                 conv_state: copy_persistent_tensor(&take(tensors)?)?,
                 recurrent_state: copy_persistent_tensor(&take(tensors)?)?,
                 speculative_state: None,
+                state_owner: std::sync::Arc::new(()),
             })),
             Some(LayerLayout::Mamba2) => Some(LayerCache::Mamba2(Mamba2Cache {
                 conv_state: copy_persistent_tensor(&take(tensors)?)?,
@@ -770,6 +974,14 @@ impl CheckpointKind {
             _ => None,
         }
     }
+
+    fn rank(self) -> u8 {
+        match self {
+            CheckpointKind::Grid => 0,
+            CheckpointKind::Turn => 1,
+            CheckpointKind::Shared => 2,
+        }
+    }
 }
 
 fn block_name(index: usize, digest: &str) -> String {
@@ -884,17 +1096,34 @@ impl Manifest {
     fn load(dir: &Path) -> Option<Self> {
         let raw = fs::read(dir.join(MANIFEST_FILE)).ok()?;
         let manifest: Manifest = serde_json::from_slice(&raw).ok()?;
-        (manifest.version == FORMAT_VERSION
-            && (MIN_BLOCK_TOKENS..=MAX_BLOCK_TOKENS).contains(&manifest.block_tokens))
-        .then_some(manifest)
+        if manifest.version != FORMAT_VERSION
+            || !(MIN_BLOCK_TOKENS..=MAX_BLOCK_TOKENS).contains(&manifest.block_tokens)
+        {
+            return None;
+        }
+        for record in &manifest.layouts {
+            if record.checkpoint_interval == 0 {
+                return None;
+            }
+            let row_bytes = record
+                .layout
+                .slots()
+                .rows(true)
+                .into_iter()
+                .try_fold(0u64, |acc, shape| {
+                    acc.checked_add(shape.checked_bytes_per_token()?)
+                })?;
+            if row_bytes != record.row_bytes_per_token {
+                return None;
+            }
+        }
+        Some(manifest)
     }
 
     fn store(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!("{MANIFEST_FILE}.tmp"));
-        fs::write(&tmp, serde_json::to_vec(self)?)?;
-        fs::rename(&tmp, dir.join(MANIFEST_FILE))?;
-        Ok(())
+        let json = serde_json::to_vec(self)?;
+        write_atomic(dir, MANIFEST_FILE, |writer| Ok(writer.write_all(&json)?))
     }
 }
 
@@ -991,12 +1220,18 @@ fn with_f16<R>(tensor: &Tensor, read: impl FnOnce(&[f16]) -> R) -> Result<R> {
     Ok(read(&values[start..end]))
 }
 
-fn write_f16(writer: &mut impl Write, values: &[f16], scratch: &mut Vec<u8>) -> Result<()> {
+fn write_f16(
+    writer: &mut impl Write,
+    values: &[f16],
+    scratch: &mut Vec<u8>,
+    crc: &mut Crc32Hasher,
+) -> Result<()> {
     for chunk in values.chunks(1 << 16) {
         scratch.clear();
         for value in chunk {
             scratch.extend_from_slice(&value.to_bits().to_le_bytes());
         }
+        crc.update(scratch);
         writer.write_all(scratch)?;
     }
     Ok(())
@@ -1060,21 +1295,30 @@ fn decode_tensor(blob: &[u8], desc: &TensorDesc, device: &Device) -> Result<Tens
     let pairs = || bytes.chunks_exact(2).map(|pair| [pair[0], pair[1]]);
     match desc.dtype.as_str() {
         "f16" => {
-            anyhow::ensure!(bytes.len() == elements * 2, "invalid f16 byte length");
+            let expected = elements
+                .checked_mul(2)
+                .context("f16 byte length overflow")?;
+            anyhow::ensure!(bytes.len() == expected, "invalid f16 byte length");
             let values = pairs()
                 .map(|pair| f16::from_bits(u16::from_le_bytes(pair)))
                 .collect();
             Ok(Tensor::from_vec::<_, f16>(values, shape, device)?)
         }
         "bf16" => {
-            anyhow::ensure!(bytes.len() == elements * 2, "invalid bf16 byte length");
+            let expected = elements
+                .checked_mul(2)
+                .context("bf16 byte length overflow")?;
+            anyhow::ensure!(bytes.len() == expected, "invalid bf16 byte length");
             let values = pairs()
                 .map(|pair| half::bf16::from_bits(u16::from_le_bytes(pair)))
                 .collect();
             Ok(Tensor::from_vec::<_, half::bf16>(values, shape, device)?)
         }
         "f32" => {
-            anyhow::ensure!(bytes.len() == elements * 4, "invalid f32 byte length");
+            let expected = elements
+                .checked_mul(4)
+                .context("f32 byte length overflow")?;
+            anyhow::ensure!(bytes.len() == expected, "invalid f32 byte length");
             let values = bytes
                 .chunks_exact(4)
                 .map(|quad| f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
@@ -1199,21 +1443,45 @@ struct CheckpointMeta {
     tail_offset: u64,
     logits: Option<TensorDesc>,
     bin_bytes: u64,
+    #[serde(default)]
+    bin_crc32: u32,
     saved_at_unix_secs: u64,
-    /// The scope the state was saved under, kept only alongside prefix tags
-    /// so they can be listed without the prompt. Checkpoints written before
-    /// tags were stored have neither.
+    /// The scope the state was saved under, persisted on every checkpoint so
+    /// scope purges remove untagged checkpoints as well as tagged ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
     /// Caller-supplied names for prefixes of the stored prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prefix_tags: Vec<StoredPrefixTag>,
     /// First and last row-block filenames required to restore this checkpoint,
-    /// checked by inventory scans so pruned chains are never advertised.
+    /// kept alongside `blocks` for compatibility with older v4 metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_block: Option<String>,
+    /// All row-block filenames (`blk_0`..`blk_{whole_blocks-1}`) required to
+    /// restore this checkpoint. Used to detect missing middle blocks during
+    /// save, prune, inventory scans, and full scope purges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocks: Vec<String>,
+}
+
+impl CheckpointMeta {
+    fn required_blocks(&self) -> Vec<&str> {
+        if !self.blocks.is_empty() {
+            return self.blocks.iter().map(String::as_str).collect();
+        }
+        let mut out = Vec::new();
+        if let Some(first) = self.first_block.as_deref() {
+            out.push(first);
+        }
+        if let Some(last) = self.last_block.as_deref()
+            && !out.contains(&last)
+        {
+            out.push(last);
+        }
+        out
+    }
 }
 
 /// A contiguous range of rows copied to the CPU, one tensor per row slot.
@@ -1248,20 +1516,35 @@ struct SaveJob {
     extract: Duration,
 }
 
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(dir: &Path, name: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{name}.{pid}.{seq}.tmp"))
+}
+
 fn write_atomic(
     dir: &Path,
     name: &str,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
+    let tmp = unique_temp_path(dir, name);
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&tmp)?);
-    let written = write(&mut writer).and_then(|()| Ok(writer.flush()?));
+    let written = write(&mut writer).and_then(|()| {
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    });
     drop(writer);
     if let Err(error) = written {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    fs::rename(&tmp, dir.join(name))?;
+    if let Err(error) = fs::rename(&tmp, dir.join(name)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -1272,30 +1555,34 @@ fn write_rows(
     start: usize,
     tokens: usize,
     scratch: &mut Vec<u8>,
-) -> Result<()> {
+) -> Result<Vec<u32>> {
     let run = runs
         .iter()
         .find(|run| run.start <= start && start + tokens <= run.start + run.tokens)
         .context("KV rows for this block were not copied")?;
+    let mut slot_crcs = Vec::with_capacity(shapes.len());
     for (shape, tensor) in shapes.iter().zip(&run.tensors) {
-        with_f16(tensor, |values| {
+        let slot_crc = with_f16(tensor, |values| -> Result<u32> {
             let head_len = run.tokens * shape.head_dim;
             anyhow::ensure!(
                 values.len() == shape.heads * head_len,
                 "KV rows have an unexpected size"
             );
+            let mut crc = Crc32Hasher::new();
             for head in 0..shape.heads {
                 let from = head * head_len + (start - run.start) * shape.head_dim;
                 write_f16(
                     writer,
                     &values[from..from + tokens * shape.head_dim],
                     scratch,
+                    &mut crc,
                 )?;
             }
-            Ok(())
+            Ok(crc.finalize())
         })??;
+        slot_crcs.push(slot_crc);
     }
-    Ok(())
+    Ok(slot_crcs)
 }
 
 fn set_modified(dir: &Path, names: &[String], time: SystemTime) {
@@ -1316,63 +1603,90 @@ impl SaveJob {
         names
     }
 
-    fn write(&mut self) -> Result<(u64, u64)> {
+    fn write(&mut self) -> Result<(u64, u64, bool)> {
         fs::create_dir_all(&self.dir)?;
         let mut scratch = Vec::new();
         let mut block_bytes = 0u64;
         for (index, name) in &self.blocks {
             write_atomic(&self.dir, name, |writer| {
-                write_rows(
+                let slot_crcs = write_rows(
                     writer,
                     &self.runs,
                     &self.shapes,
                     index * self.block_tokens,
                     self.block_tokens,
                     &mut scratch,
-                )
+                )?;
+                write_block_trailer(writer, &slot_crcs)
             })?;
             block_bytes += self.shapes.iter().map(|s| s.bytes_per_token()).sum::<u64>()
-                * self.block_tokens as u64;
+                * self.block_tokens as u64
+                + block_trailer_bytes(self.shapes.len());
         }
         let mut checkpoint_bytes = 0u64;
+        let mut wrote_checkpoint = false;
         if let Some(checkpoint) = &mut self.checkpoint {
             let meta = &mut checkpoint.meta;
-            let mut offset = 0u64;
-            write_atomic(&self.dir, &format!("{}.bin", checkpoint.stem), |writer| {
-                for tensor in &checkpoint.fixed {
-                    meta.fixed.push(encode_tensor(tensor, writer, &mut offset)?);
-                }
-                meta.tail_offset = offset;
-                if meta.tail_tokens > 0 {
-                    write_rows(
-                        writer,
-                        &self.runs,
-                        &self.shapes,
-                        meta.position - meta.tail_tokens,
-                        meta.tail_tokens,
-                        &mut scratch,
-                    )?;
-                    offset += self.shapes.iter().map(|s| s.bytes_per_token()).sum::<u64>()
-                        * meta.tail_tokens as u64;
-                }
-                if let Some(logits) = &checkpoint.logits {
-                    meta.logits = Some(encode_tensor(logits, writer, &mut offset)?);
-                }
-                Ok(())
-            })?;
-            meta.bin_bytes = offset;
-            checkpoint_bytes = offset;
-            let json = serde_json::to_vec(meta)?;
-            // The description is written last: a checkpoint without one is ignored.
-            write_atomic(&self.dir, &format!("{}.json", checkpoint.stem), |writer| {
-                Ok(writer.write_all(&json)?)
-            })?;
+            // Verify every prerequisite block exists on disk before writing the
+            // checkpoint so an earlier failed SaveJob can never leave a
+            // checkpoint stranded with missing middle blocks.
+            let missing_block = meta
+                .required_blocks()
+                .into_iter()
+                .find(|block| !self.dir.join(block).is_file())
+                .map(str::to_owned);
+            if let Some(missing) = missing_block {
+                tracing::warn!(
+                    tokens = self.position,
+                    missing_block = %missing,
+                    "Skipped writing disk KV checkpoint: prerequisite block missing on disk"
+                );
+            } else {
+                let mut offset = 0u64;
+                let mut bin_crc32 = 0u32;
+                write_atomic(&self.dir, &format!("{}.bin", checkpoint.stem), |writer| {
+                    let mut crc_writer = CrcWriter::new(writer);
+                    for tensor in &checkpoint.fixed {
+                        meta.fixed
+                            .push(encode_tensor(tensor, &mut crc_writer, &mut offset)?);
+                    }
+                    meta.tail_offset = offset;
+                    if meta.tail_tokens > 0 {
+                        write_rows(
+                            &mut crc_writer,
+                            &self.runs,
+                            &self.shapes,
+                            meta.position - meta.tail_tokens,
+                            meta.tail_tokens,
+                            &mut scratch,
+                        )?;
+                        offset += self.shapes.iter().map(|s| s.bytes_per_token()).sum::<u64>()
+                            * meta.tail_tokens as u64;
+                    }
+                    if let Some(logits) = &checkpoint.logits {
+                        meta.logits = Some(encode_tensor(logits, &mut crc_writer, &mut offset)?);
+                    }
+                    bin_crc32 = crc_writer.finalize();
+                    Ok(())
+                })?;
+                meta.bin_bytes = offset;
+                meta.bin_crc32 = bin_crc32;
+                checkpoint_bytes = offset;
+                let json = serde_json::to_vec(meta)?;
+                // The description is written last: a checkpoint without one is ignored.
+                write_atomic(&self.dir, &format!("{}.json", checkpoint.stem), |writer| {
+                    Ok(writer.write_all(&json)?)
+                })?;
+                wrote_checkpoint = true;
+            }
         }
-        for stem in &self.superseded {
-            let _ = fs::remove_file(self.dir.join(format!("{stem}.json")));
-            let _ = fs::remove_file(self.dir.join(format!("{stem}.bin")));
+        if wrote_checkpoint {
+            for stem in &self.superseded {
+                let _ = fs::remove_file(self.dir.join(format!("{stem}.json")));
+                let _ = fs::remove_file(self.dir.join(format!("{stem}.bin")));
+            }
         }
-        Ok((block_bytes, checkpoint_bytes))
+        Ok((block_bytes, checkpoint_bytes, wrote_checkpoint))
     }
 
     fn run(mut self, pending_bytes: u64) {
@@ -1387,15 +1701,21 @@ impl SaveJob {
         }
         PENDING_WRITE_BYTES.fetch_sub(pending_bytes, Ordering::Relaxed);
         match result {
-            Ok((block_bytes, checkpoint_bytes)) => {
-                if self.checkpoint.is_some() || !self.superseded.is_empty() {
+            Ok((block_bytes, checkpoint_bytes, wrote_checkpoint)) => {
+                if wrote_checkpoint {
                     STORE_REVISION.fetch_add(1, Ordering::Relaxed);
                 }
                 // One date for the whole chain: pruning removes the oldest
                 // files first and, among equals, those furthest into a prompt.
                 self.chain.extend(names);
                 set_modified(&self.dir, &self.chain, SystemTime::now());
-                prune(&self.dir, self.max_bytes, self.block_tokens);
+                let managed_root =
+                    cache_root().filter(|root| self.dir.parent() == Some(root.as_path()));
+                if let Some(root) = managed_root {
+                    prune_root(&root, self.max_bytes, Some((&self.dir, self.block_tokens)));
+                } else {
+                    prune(&self.dir, self.max_bytes, self.block_tokens);
+                }
                 tracing::info!(
                     tokens = self.position,
                     kind = ?self.kind,
@@ -1456,7 +1776,7 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
     let layout_id = layout.id()?;
 
     let (block_tokens, interval) = {
-        let _guard = manifest_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_manifest(dir)?;
         let mut manifest = Manifest::load(dir).unwrap_or_else(|| Manifest {
             version: FORMAT_VERSION,
             block_tokens: block_tokens_for(row_bytes),
@@ -1486,6 +1806,7 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
                         manifest.layouts.drain(..drop_count);
                     }
                 }
+                let has_draft = layout.draft.is_some();
                 let interval = checkpoint_interval_for(row_bytes, fixed_bytes);
                 manifest.layouts.push(ManifestLayout {
                     id: layout_id.clone(),
@@ -1498,17 +1819,18 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
                 intervals()
                     .lock()
                     .unwrap()
-                    .insert((dir.to_path_buf(), source.draft), interval);
+                    .insert((dir.to_path_buf(), has_draft), interval);
                 interval
             }
         };
         (manifest.block_tokens, interval)
     };
-    let block_bytes = block_tokens as u64 * row_bytes;
+    let block_bytes = block_tokens as u64 * row_bytes + block_trailer_bytes(shapes.len());
     let whole_blocks = position / block_tokens;
     let tail_tokens = position % block_tokens;
 
-    let mut listing = list_names(dir);
+    let on_disk_listing = list_names(dir);
+    let mut listing = on_disk_listing.clone();
     for path in in_flight().lock().unwrap().iter() {
         if path.parent() == Some(dir)
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -1553,17 +1875,67 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
     let logits = source
         .logits
         .filter(|_| source.kind != CheckpointKind::Grid);
+    let mut prefix_tags: Vec<StoredPrefixTag> = source
+        .prefix_tags
+        .iter()
+        .copied()
+        .filter(|tag| tag.tokens > 0 && tag.tokens <= position)
+        .collect();
     let checkpoint_bytes =
         fixed_bytes + tail_tokens as u64 * row_bytes + logits.map_or(0, tensor_bytes);
-    let nearest = on_chain.iter().map(|checkpoint| checkpoint.position).max();
+    let same_position: Vec<(&StoredCheckpoint, Option<CheckpointMeta>)> = on_chain
+        .iter()
+        .copied()
+        .filter(|checkpoint| checkpoint.position == position)
+        .map(|checkpoint| {
+            let meta = if on_disk_listing.contains(&format!("{}.json", checkpoint.stem)) {
+                read_checkpoint_meta(dir, checkpoint, &layout_id, block_tokens)
+            } else {
+                None
+            };
+            (checkpoint, meta)
+        })
+        .collect();
+    let already_satisfied = same_position.iter().any(|(checkpoint, meta)| {
+        if checkpoint.kind.rank() < source.kind.rank() {
+            return false;
+        }
+        match meta {
+            Some(meta) => {
+                if logits.is_some() && meta.logits.is_none() {
+                    return false;
+                }
+                if !prefix_tags.is_empty()
+                    && (meta.scope.as_deref() != Some(source.scope)
+                        || !prefix_tags.iter().all(|tag| meta.prefix_tags.contains(tag)))
+                {
+                    return false;
+                }
+                true
+            }
+            None => {
+                let in_flight_only =
+                    !on_disk_listing.contains(&format!("{}.json", checkpoint.stem));
+                in_flight_only && logits.is_none() && prefix_tags.is_empty()
+            }
+        }
+    });
     let nearest_turn = on_chain
         .iter()
-        .filter(|checkpoint| checkpoint.kind == CheckpointKind::Turn)
+        .filter(|checkpoint| {
+            checkpoint.kind == CheckpointKind::Turn && checkpoint.position < position
+        })
         .map(|checkpoint| checkpoint.position)
         .max();
     // A prompt larger than the whole store keeps only the part that fits.
     // Anything further would be pruned right after it was written.
-    let held_checkpoint_bytes = on_chain.len() as u64 * fixed_bytes;
+    let held_checkpoint_count = on_chain
+        .iter()
+        .filter(|checkpoint| {
+            !(checkpoint.position == position && checkpoint.kind.rank() <= source.kind.rank())
+        })
+        .count();
+    let held_checkpoint_bytes = held_checkpoint_count as u64 * fixed_bytes;
     let room_blocks = max_bytes.saturating_sub(held_checkpoint_bytes) / block_bytes;
     missing.retain(|(index, _)| (*index as u64) < room_blocks);
     let fits = (whole_blocks as u64 * block_bytes)
@@ -1571,7 +1943,7 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         .saturating_add(checkpoint_bytes)
         <= max_bytes;
     let write_checkpoint = fits
-        && nearest != Some(position)
+        && !already_satisfied
         && match source.kind {
             // Rows alone can be resumed at any block; only fixed state needs these.
             CheckpointKind::Grid => fixed_bytes > 0,
@@ -1629,25 +2001,43 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let prefix_tags: Vec<StoredPrefixTag> = source
-        .prefix_tags
-        .iter()
-        .copied()
-        .filter(|tag| tag.tokens > 0 && tag.tokens <= position)
-        .collect();
     let mut superseded = Vec::new();
     let checkpoint = if write_checkpoint {
+        // Preserve previously recorded same-scope tags when upgrading or
+        // refreshing a checkpoint at `position`, and retire strictly weaker
+        // checkpoints at `position` unless they hold logits this write lacks.
+        for (existing, meta) in &same_position {
+            if let Some(meta) = meta
+                && meta.scope.as_deref() == Some(source.scope)
+            {
+                for tag in &meta.prefix_tags {
+                    if tag.tokens > 0 && tag.tokens <= position && !prefix_tags.contains(tag) {
+                        prefix_tags.push(*tag);
+                    }
+                }
+            }
+            if existing.kind.rank() < source.kind.rank() {
+                let existing_has_needed_logits =
+                    logits.is_none() && meta.as_ref().is_some_and(|m| m.logits.is_some());
+                if !existing_has_needed_logits {
+                    superseded.push(existing.stem.clone());
+                }
+            }
+        }
         if source.kind == CheckpointKind::Turn {
             let mut turns: Vec<&&StoredCheckpoint> = on_chain
                 .iter()
-                .filter(|checkpoint| checkpoint.kind == CheckpointKind::Turn)
+                .filter(|checkpoint| {
+                    checkpoint.kind == CheckpointKind::Turn && checkpoint.position != position
+                })
                 .collect();
             turns.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint.position));
-            superseded = turns
-                .into_iter()
-                .skip(TURN_CHECKPOINTS_KEPT - 1)
-                .map(|checkpoint| checkpoint.stem.clone())
-                .collect();
+            superseded.extend(
+                turns
+                    .into_iter()
+                    .skip(TURN_CHECKPOINTS_KEPT - 1)
+                    .map(|checkpoint| checkpoint.stem.clone()),
+            );
         }
         Some(CheckpointWrite {
             stem: checkpoint_stem(position, source.kind, chain.at(position)),
@@ -1662,14 +2052,18 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
                 tail_offset: 0,
                 logits: None,
                 bin_bytes: 0,
+                bin_crc32: 0,
                 saved_at_unix_secs: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs()),
-                scope: (!prefix_tags.is_empty()).then(|| source.scope.to_owned()),
+                scope: Some(source.scope.to_owned()),
                 prefix_tags,
                 first_block: (whole_blocks > 0).then(|| block_name(0, chain.at(block_tokens))),
                 last_block: (whole_blocks > 0)
                     .then(|| block_name(whole_blocks - 1, chain.at(whole_blocks * block_tokens))),
+                blocks: (0..whole_blocks)
+                    .map(|index| block_name(index, chain.at((index + 1) * block_tokens)))
+                    .collect(),
             },
             fixed: fixed.iter().map(cpu_copy).collect::<Result<_>>()?,
             logits: logits.map(cpu_copy).transpose()?,
@@ -1717,7 +2111,38 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
 /// Removes files of the format this store replaced and abandoned temporary
 /// files, then the least recently used files until the folder fits `max_bytes`.
 fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
+    prune_dirs(&[(dir.to_path_buf(), block_tokens)], max_bytes);
+}
+
+/// Enforces `max_bytes` globally across all model subdirectories under `root`.
+fn prune_root(root: &Path, max_bytes: u64, current: Option<(&Path, usize)>) {
+    let mut dirs: Vec<(PathBuf, usize)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some((cur_dir, cur_block_tokens)) = current {
+        let owned = cur_dir.to_path_buf();
+        seen.insert(owned.clone());
+        dirs.push((owned, cur_block_tokens));
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if seen.contains(&path) {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|meta| meta.is_dir()) {
+                let block_tokens = Manifest::load(&path)
+                    .map_or(MIN_BLOCK_TOKENS, |manifest| manifest.block_tokens);
+                seen.insert(path.clone());
+                dirs.push((path, block_tokens));
+            }
+        }
+    }
+    prune_dirs(&dirs, max_bytes);
+}
+
+fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
     struct Item {
+        dir: PathBuf,
         modified: SystemTime,
         position: usize,
         size: u64,
@@ -1726,58 +2151,68 @@ fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
         names: Vec<String>,
     }
     let now = SystemTime::now();
-    let mut blocks = Vec::new();
-    let mut live_blocks: HashSet<String> = HashSet::new();
-    let mut checkpoints: HashMap<String, Item> = HashMap::new();
+    let mut blocks: Vec<Item> = Vec::new();
+    let mut live_blocks_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut checkpoints: HashMap<(PathBuf, String), Item> = HashMap::new();
     let mut total = 0u64;
     let (mut legacy_files, mut legacy_bytes) = (0usize, 0u64);
-    for (name, info) in list_dir(dir) {
-        if is_legacy_snapshot(&name) {
-            if fs::remove_file(dir.join(&name)).is_ok() {
-                legacy_files += 1;
-                legacy_bytes += info.size;
+    for (dir, block_tokens) in dirs {
+        let live_blocks = live_blocks_by_dir.entry(dir.clone()).or_default();
+        for (name, info) in list_dir(dir) {
+            if is_legacy_snapshot(&name) {
+                if fs::remove_file(dir.join(&name)).is_ok() {
+                    legacy_files += 1;
+                    legacy_bytes += info.size;
+                }
+                continue;
             }
-            continue;
-        }
-        if name.ends_with(".tmp") {
-            if now
-                .duration_since(info.modified)
-                .is_ok_and(|age| age > STALE_TEMP_FILE)
+            if name == MANIFEST_LOCK_FILE {
+                continue;
+            }
+            if name.ends_with(".tmp") {
+                if now
+                    .duration_since(info.modified)
+                    .is_ok_and(|age| age > STALE_TEMP_FILE)
+                {
+                    let _ = fs::remove_file(dir.join(&name));
+                } else {
+                    total = total.saturating_add(info.size);
+                }
+                continue;
+            }
+            total = total.saturating_add(info.size);
+            if let Some(index) = parse_block(&name) {
+                live_blocks.insert(name.clone());
+                blocks.push(Item {
+                    dir: dir.clone(),
+                    modified: info.modified,
+                    position: (index + 1).saturating_mul(*block_tokens),
+                    size: info.size,
+                    is_checkpoint: false,
+                    stem: None,
+                    names: vec![name],
+                });
+            } else if let Some(checkpoint) = name
+                .strip_suffix(".json")
+                .or_else(|| name.strip_suffix(".bin"))
+                .and_then(parse_checkpoint_stem)
             {
-                let _ = fs::remove_file(dir.join(&name));
-            } else {
-                total += info.size;
+                let stem = checkpoint.stem.clone();
+                let item = checkpoints
+                    .entry((dir.clone(), checkpoint.stem))
+                    .or_insert(Item {
+                        dir: dir.clone(),
+                        modified: info.modified,
+                        position: checkpoint.position,
+                        size: 0,
+                        is_checkpoint: true,
+                        stem: Some(stem),
+                        names: Vec::new(),
+                    });
+                item.modified = item.modified.max(info.modified);
+                item.size = item.size.saturating_add(info.size);
+                item.names.push(name);
             }
-            continue;
-        }
-        total += info.size;
-        if let Some(index) = parse_block(&name) {
-            live_blocks.insert(name.clone());
-            blocks.push(Item {
-                modified: info.modified,
-                position: (index + 1) * block_tokens,
-                size: info.size,
-                is_checkpoint: false,
-                stem: None,
-                names: vec![name],
-            });
-        } else if let Some(checkpoint) = name
-            .strip_suffix(".json")
-            .or_else(|| name.strip_suffix(".bin"))
-            .and_then(parse_checkpoint_stem)
-        {
-            let stem = checkpoint.stem.clone();
-            let item = checkpoints.entry(checkpoint.stem).or_insert(Item {
-                modified: info.modified,
-                position: checkpoint.position,
-                size: 0,
-                is_checkpoint: true,
-                stem: Some(stem),
-                names: Vec::new(),
-            });
-            item.modified = item.modified.max(info.modified);
-            item.size += info.size;
-            item.names.push(name);
         }
     }
     if legacy_files > 0 {
@@ -1789,30 +2224,39 @@ fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
     }
     // Checkpoints whose required blocks are already gone are unusable; remove
     // them before pruning valid files so stranded blobs never waste space.
-    let in_flight_names: HashSet<String> = in_flight()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|path| path.parent() == Some(dir))
-        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
-        .collect();
-    let is_orphaned = |stem: &str, live: &HashSet<String>| -> bool {
-        let Ok(raw) = fs::read(dir.join(format!("{stem}.json"))) else {
-            return false;
+    let mut in_flight_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for path in in_flight().lock().unwrap().iter() {
+        if let (Some(parent), Some(name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) {
+            in_flight_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(name.to_owned());
+        }
+    }
+    let is_orphaned =
+        |dir: &Path, stem: &str, live_by_dir: &HashMap<PathBuf, HashSet<String>>| -> bool {
+            let Ok(raw) = fs::read(dir.join(format!("{stem}.json"))) else {
+                return false;
+            };
+            let Ok(meta) = serde_json::from_slice::<CheckpointMeta>(&raw) else {
+                return false;
+            };
+            if meta.version != FORMAT_VERSION {
+                return true;
+            }
+            let live = live_by_dir.get(dir);
+            let pending = in_flight_by_dir.get(dir);
+            meta.required_blocks().into_iter().any(|block| {
+                !live.is_some_and(|set| set.contains(block))
+                    && !pending.is_some_and(|set| set.contains(block))
+            })
         };
-        let Ok(meta) = serde_json::from_slice::<CheckpointMeta>(&raw) else {
-            return false;
-        };
-        let block_missing = |block: &Option<String>| {
-            block
-                .as_ref()
-                .is_some_and(|b| !live.contains(b) && !in_flight_names.contains(b))
-        };
-        block_missing(&meta.first_block) || block_missing(&meta.last_block)
-    };
     let mut deleted_any = false;
-    checkpoints.retain(|stem, item| {
-        if is_orphaned(stem, &live_blocks) {
+    checkpoints.retain(|(dir, stem), item| {
+        if is_orphaned(dir, stem, &live_blocks_by_dir) {
             for name in &item.names {
                 let _ = fs::remove_file(dir.join(name));
             }
@@ -1838,7 +2282,7 @@ fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
                 .then(b.is_checkpoint.cmp(&a.is_checkpoint))
         });
         let mut remaining_checkpoints: Vec<Item> = Vec::new();
-        let mut deleted_block = false;
+        let mut deleted_block_dirs: HashSet<PathBuf> = HashSet::new();
         for item in items {
             if total <= max_bytes {
                 if item.is_checkpoint {
@@ -1848,21 +2292,24 @@ fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
             }
             for name in &item.names {
                 if !item.is_checkpoint {
-                    live_blocks.remove(name);
-                    deleted_block = true;
+                    if let Some(live) = live_blocks_by_dir.get_mut(&item.dir) {
+                        live.remove(name);
+                    }
+                    deleted_block_dirs.insert(item.dir.clone());
                 }
-                let _ = fs::remove_file(dir.join(name));
+                let _ = fs::remove_file(item.dir.join(name));
             }
             total = total.saturating_sub(item.size);
             deleted_any = true;
         }
-        if deleted_block {
+        if !deleted_block_dirs.is_empty() {
             for item in remaining_checkpoints {
-                if let Some(stem) = item.stem.as_deref()
-                    && is_orphaned(stem, &live_blocks)
+                if deleted_block_dirs.contains(&item.dir)
+                    && let Some(stem) = item.stem.as_deref()
+                    && is_orphaned(&item.dir, stem, &live_blocks_by_dir)
                 {
                     for name in &item.names {
-                        let _ = fs::remove_file(dir.join(name));
+                        let _ = fs::remove_file(item.dir.join(name));
                     }
                     deleted_any = true;
                 }
@@ -1874,7 +2321,8 @@ fn prune(dir: &Path, max_bytes: u64, block_tokens: usize) {
     }
 }
 
-/// Remove every persisted checkpoint owned by `scope` from `dir`.
+/// Remove every persisted checkpoint and all its row blocks owned by `scope`
+/// from `dir`.
 pub(crate) fn purge_scope(dir: &Path, scope: &str) {
     flush_disk_kv_cache();
     let names = list_names(dir);
@@ -1890,11 +2338,8 @@ pub(crate) fn purge_scope(dir: &Path, scope: &str) {
         if meta.scope.as_deref() == Some(scope) {
             let _ = fs::remove_file(&json_path);
             let _ = fs::remove_file(dir.join(format!("{}.bin", checkpoint.stem)));
-            if let Some(first_block) = meta.first_block.as_deref() {
-                let _ = fs::remove_file(dir.join(first_block));
-            }
-            if let Some(last_block) = meta.last_block.as_deref() {
-                let _ = fs::remove_file(dir.join(last_block));
+            for block in meta.required_blocks() {
+                let _ = fs::remove_file(dir.join(block));
             }
             removed = true;
         }
@@ -1914,6 +2359,7 @@ pub(crate) struct RestoredDiskSnapshot {
     pub(crate) logits: Option<Tensor>,
     pub(crate) reused: usize,
     pub(crate) has_embedded_prompt: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fixed_cache_allocation_tokens: usize,
 }
 
@@ -1951,6 +2397,8 @@ struct RowStream<'a> {
     blocks: &'a [String],
     #[cfg(unix)]
     open_blocks: Vec<Option<File>>,
+    block_slot_crcs: Vec<Vec<u32>>,
+    slot_index: usize,
     block_tokens: usize,
     position: usize,
     tail: &'a [u8],
@@ -1967,7 +2415,8 @@ impl<'a> RowStream<'a> {
         dir: &'a Path,
         blocks: &'a [String],
         block_tokens: usize,
-        shapes: &[RowShape],
+        all_shapes: &[RowShape],
+        active_shapes: &[RowShape],
         position: usize,
         tail: &'a [u8],
     ) -> Result<Self> {
@@ -1978,17 +2427,21 @@ impl<'a> RowStream<'a> {
         let tail_tokens = position
             .checked_sub(whole_tokens)
             .context("disk KV cache block count exceeds position")?;
-        let total_block_bytes = shapes.iter().try_fold(0u64, |acc, shape| {
+        let total_block_bytes = all_shapes.iter().try_fold(0u64, |acc, shape| {
             let slot_bytes = shape
-                .values_per_token()
+                .checked_values_per_token()?
                 .checked_mul(2)?
                 .checked_mul(block_tokens)?;
             acc.checked_add(u64::try_from(slot_bytes).ok()?)
         });
         let total_block_bytes = total_block_bytes.context("disk KV cache block size overflow")?;
-        let total_tail_bytes = shapes.iter().try_fold(0usize, |acc, shape| {
+        let trailer_bytes = block_trailer_bytes(all_shapes.len());
+        let expected_block_file_bytes = total_block_bytes
+            .checked_add(trailer_bytes)
+            .context("disk KV cache block file size overflow")?;
+        let total_tail_bytes = active_shapes.iter().try_fold(0usize, |acc, shape| {
             let slot_bytes = shape
-                .values_per_token()
+                .checked_values_per_token()?
                 .checked_mul(2)?
                 .checked_mul(tail_tokens)?;
             acc.checked_add(slot_bytes)
@@ -1998,36 +2451,52 @@ impl<'a> RowStream<'a> {
             tail.len() >= total_tail_bytes,
             "disk KV cache rows are truncated"
         );
+        let trailer_len = usize::try_from(trailer_bytes)
+            .context("disk KV cache block trailer length overflow")?;
+        let mut trailer_buf = vec![0u8; trailer_len];
+        let mut block_slot_crcs = Vec::with_capacity(blocks.len());
         #[cfg(unix)]
         let mut open_blocks = Vec::with_capacity(blocks.len());
         #[cfg(unix)]
         let cache_handles = blocks.len() <= Self::MAX_CACHED_BLOCK_HANDLES;
         for name in blocks {
             let path = dir.join(name);
-            #[cfg(unix)]
-            if cache_handles {
-                let file = File::open(&path)
-                    .with_context(|| format!("could not read disk KV block {name}"))?;
-                let len = file
-                    .metadata()
-                    .with_context(|| format!("could not inspect disk KV block {name}"))?
-                    .len();
-                anyhow::ensure!(len >= total_block_bytes, "disk KV cache rows are truncated");
-                open_blocks.push(Some(file));
-                continue;
-            }
-            let len = fs::metadata(&path)
-                .with_context(|| format!("could not read disk KV block {name}"))?
+            #[cfg_attr(unix, allow(unused_mut))]
+            let mut file = File::open(&path)
+                .with_context(|| format!("could not read disk KV block {name}"))?;
+            let len = file
+                .metadata()
+                .with_context(|| format!("could not inspect disk KV block {name}"))?
                 .len();
-            anyhow::ensure!(len >= total_block_bytes, "disk KV cache rows are truncated");
+            anyhow::ensure!(
+                len == expected_block_file_bytes,
+                "disk KV block {name} has unexpected length {len} (expected {expected_block_file_bytes})"
+            );
             #[cfg(unix)]
-            open_blocks.push(None);
+            {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(&mut trailer_buf, total_block_bytes)
+                    .with_context(|| format!("could not read disk KV block {name} trailer"))?;
+            }
+            #[cfg(not(unix))]
+            {
+                file.seek(SeekFrom::Start(total_block_bytes))
+                    .with_context(|| format!("could not seek disk KV block {name} trailer"))?;
+                file.read_exact(&mut trailer_buf)
+                    .with_context(|| format!("could not read disk KV block {name} trailer"))?;
+            }
+            let slot_crcs = parse_block_trailer(&trailer_buf, all_shapes.len(), name)?;
+            block_slot_crcs.push(slot_crcs);
+            #[cfg(unix)]
+            open_blocks.push(cache_handles.then_some(file));
         }
         Ok(Self {
             dir,
             blocks,
             #[cfg(unix)]
             open_blocks,
+            block_slot_crcs,
+            slot_index: 0,
             block_tokens,
             position,
             tail,
@@ -2040,8 +2509,12 @@ impl<'a> RowStream<'a> {
     fn decode_parts(bytes: &[u8], parts: Vec<&mut [u16]>) -> Result<()> {
         let mut bytes = bytes;
         for part in parts {
+            let byte_len = part
+                .len()
+                .checked_mul(2)
+                .context("disk KV cache row length overflow")?;
             let (head, rest) = bytes
-                .split_at_checked(part.len() * 2)
+                .split_at_checked(byte_len)
                 .context("disk KV cache rows are truncated")?;
             for (value, pair) in part.iter_mut().zip(head.chunks_exact(2)) {
                 *value = u16::from_le_bytes([pair[0], pair[1]]);
@@ -2079,33 +2552,65 @@ impl<'a> RowStream<'a> {
     }
 
     fn next_slot(&mut self, shape: RowShape) -> Result<Vec<u16>> {
-        let slot_block_bytes = shape.values_per_token() * 2 * self.block_tokens;
-        let slot_tail_bytes = shape.values_per_token() * 2 * self.tail_tokens;
+        let values_per_token = shape
+            .checked_values_per_token()
+            .context("disk KV cache row shape is invalid")?;
+        anyhow::ensure!(
+            self.block_tokens > 0 && self.position > 0,
+            "disk KV cache geometry must be non-empty"
+        );
+        let slot_idx = self.slot_index;
+        self.slot_index += 1;
+        let bytes_per_token = values_per_token
+            .checked_mul(2)
+            .context("disk KV cache row byte width overflow")?;
+        let slot_block_bytes = bytes_per_token
+            .checked_mul(self.block_tokens)
+            .context("disk KV cache block slot size overflow")?;
+        let slot_tail_bytes = bytes_per_token
+            .checked_mul(self.tail_tokens)
+            .context("disk KV cache tail slot size overflow")?;
         let block_offset = self.block_offset;
         let tail_offset = self.tail_offset;
         self.block_offset = self
             .block_offset
-            .checked_add(slot_block_bytes as u64)
+            .checked_add(u64::try_from(slot_block_bytes).context("block slot size overflow")?)
             .context("disk KV cache block offset overflow")?;
         self.tail_offset = self
             .tail_offset
             .checked_add(slot_tail_bytes)
             .context("disk KV cache tail offset overflow")?;
 
-        let mut values = vec![0u16; shape.values_per_token() * self.position];
+        let total_values = values_per_token
+            .checked_mul(self.position)
+            .context("disk KV cache slot value count overflow")?;
+        let mut values = vec![0u16; total_values];
         let mut per_block: Vec<Vec<&mut [u16]>> = self
             .blocks
             .iter()
             .map(|_| Vec::with_capacity(shape.heads))
             .collect();
         let mut tail_parts = Vec::with_capacity(shape.heads);
-        let whole_elems = self.blocks.len() * self.block_tokens * shape.head_dim;
-        for head in values.chunks_mut(self.position * shape.head_dim) {
+        let head_row_elems = self
+            .position
+            .checked_mul(shape.head_dim)
+            .context("disk KV cache head row overflow")?;
+        let block_head_elems = self
+            .block_tokens
+            .checked_mul(shape.head_dim)
+            .context("disk KV cache block head chunk overflow")?;
+        let whole_elems = self
+            .blocks
+            .len()
+            .checked_mul(block_head_elems)
+            .context("disk KV cache whole block element count overflow")?;
+        anyhow::ensure!(
+            head_row_elems > 0 && block_head_elems > 0 && whole_elems <= head_row_elems,
+            "disk KV cache head chunk layout is invalid"
+        );
+        for head in values.chunks_mut(head_row_elems) {
             let (whole, rest) = head.split_at_mut(whole_elems);
-            for (parts, chunk) in per_block
-                .iter_mut()
-                .zip(whole.chunks_mut(self.block_tokens * shape.head_dim))
-            {
+            for (parts, chunk) in per_block.iter_mut().zip(whole.chunks_mut(block_head_elems)) {
                 parts.push(chunk);
             }
             tail_parts.push(rest);
@@ -2132,7 +2637,20 @@ impl<'a> RowStream<'a> {
                             }
                             let read = reader
                                 .read_block_slice(block_idx, block_offset, &mut bytes)
-                                .and_then(|()| Self::decode_parts(&bytes, parts));
+                                .and_then(|()| {
+                                    let expected_crc = *reader
+                                        .block_slot_crcs
+                                        .get(block_idx)
+                                        .and_then(|crcs| crcs.get(slot_idx))
+                                        .context("disk KV block slot checksum missing")?;
+                                    let actual_crc = crc32(&bytes);
+                                    anyhow::ensure!(
+                                        actual_crc == expected_crc,
+                                        "disk KV block {} slot {slot_idx} checksum mismatch",
+                                        reader.blocks[block_idx]
+                                    );
+                                    Self::decode_parts(&bytes, parts)
+                                });
                             if let Err(error) = read {
                                 failure.lock().unwrap().get_or_insert(error);
                                 break;
@@ -2156,16 +2674,17 @@ impl<'a> RowStream<'a> {
     }
 }
 
-/// Sorted ascending prompt positions stored on disk that can resume `(scope, tokens)`.
-/// Used by multi-worker split pipelines to intersect cuttable positions across stages.
-pub(crate) fn available_resume_positions(
+/// Sorted ascending `(position, fixed_cache_allocation_tokens)` pairs stored on
+/// disk that can resume `(scope, tokens)`. Used by split pipelines to filter
+/// disk proposals against local KV headroom before `CACHE_PROPOSE`.
+pub(crate) fn available_resume_candidates(
     dir: &Path,
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
     draft: bool,
     require_logits_at_end: bool,
-) -> Vec<usize> {
+) -> Vec<(usize, usize)> {
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -2183,7 +2702,12 @@ pub(crate) fn available_resume_positions(
             .iter()
             .any(|key| key.start < position && position < key.start.saturating_add(key.len))
     };
-    let mut positions = BTreeSet::new();
+    let mut positions: BTreeMap<usize, usize> = BTreeMap::new();
+    let record_candidate = |map: &mut BTreeMap<usize, usize>, pos: usize, fixed_slots: usize| {
+        map.entry(pos)
+            .and_modify(|existing| *existing = (*existing).min(fixed_slots))
+            .or_insert(fixed_slots);
+    };
     for record in &manifest.layouts {
         if draft && record.layout.draft.is_none() {
             continue;
@@ -2221,7 +2745,11 @@ pub(crate) fn available_resume_positions(
             {
                 continue;
             }
-            positions.insert(checkpoint.position);
+            record_candidate(
+                &mut positions,
+                checkpoint.position,
+                meta.fixed_cache_allocation_tokens,
+            );
         }
         if slots.fixed(draft) == 0 {
             for block in 1..=whole_blocks {
@@ -2230,12 +2758,28 @@ pub(crate) fn available_resume_positions(
                     continue;
                 }
                 if !inside_image(pos) {
-                    positions.insert(pos);
+                    record_candidate(&mut positions, pos, record.fixed_cache_allocation_tokens);
                 }
             }
         }
     }
     positions.into_iter().collect()
+}
+
+/// Sorted ascending prompt positions stored on disk that can resume `(scope, tokens)`.
+#[cfg(test)]
+pub(crate) fn available_resume_positions(
+    dir: &Path,
+    scope: &str,
+    tokens: &[u32],
+    image_keys: &[ImageSpanKey],
+    draft: bool,
+    require_logits_at_end: bool,
+) -> Vec<usize> {
+    available_resume_candidates(dir, scope, tokens, image_keys, draft, require_logits_at_end)
+        .into_iter()
+        .map(|(pos, _)| pos)
+        .collect()
 }
 
 /// Finds the stored state that covers the longest prefix of `tokens` and
@@ -2250,22 +2794,41 @@ pub(crate) fn load_best_snapshot(
     draft: bool,
     device: &Device,
 ) -> Result<Option<RestoredDiskSnapshot>> {
-    load_best_snapshot_admitted(dir, scope, tokens, image_keys, draft, device, |_, _| true)
+    load_best_snapshot_admitted(
+        dir,
+        scope,
+        tokens,
+        image_keys,
+        draft,
+        true,
+        device,
+        |_, _| true,
+    )
 }
 
 /// [`load_best_snapshot`] gated by `admit(reused_tokens, fixed_slots)` before
 /// any KV block bytes are read from disk or allocated on the accelerator.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_best_snapshot_admitted(
     dir: &Path,
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
     draft: bool,
+    require_logits_at_end: bool,
     device: &Device,
     admit: impl FnMut(usize, usize) -> bool,
 ) -> Result<Option<RestoredDiskSnapshot>> {
     load_snapshot_inner(
-        dir, scope, tokens, image_keys, draft, None, true, device, admit,
+        dir,
+        scope,
+        tokens,
+        image_keys,
+        draft,
+        None,
+        require_logits_at_end,
+        device,
+        admit,
     )
 }
 
@@ -2357,7 +2920,12 @@ fn load_snapshot_inner(
                 && exact_position.is_none_or(|target| checkpoint.position == target)
         })
         .collect();
-    stored.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint.position));
+    stored.sort_by_key(|checkpoint| {
+        (
+            std::cmp::Reverse(checkpoint.position),
+            std::cmp::Reverse(checkpoint.kind.rank()),
+        )
+    });
     // A state that ends inside an image cannot be matched against its digest.
     let inside_image = |position: usize| {
         image_keys
@@ -2464,9 +3032,19 @@ fn load_snapshot_inner(
         return Ok(None);
     };
 
-    let fixed_slots = checkpoint
-        .as_ref()
-        .map_or(0, |(_, meta)| meta.fixed_cache_allocation_tokens);
+    let slots = record.layout.slots();
+    // Keep the fixed-slot count identical between `admit()` and the returned
+    // snapshot, and do not charge draft-only fixed state when restoring plain
+    // (`draft == false`) from a drafted layout whose target has no fixed state.
+    let fixed_slots = if !draft && record.layout.draft.is_some() && slots.fixed(false) == 0 {
+        0
+    } else {
+        checkpoint
+            .as_ref()
+            .map_or(record.fixed_cache_allocation_tokens, |(_, meta)| {
+                meta.fixed_cache_allocation_tokens
+            })
+    };
     if !admit(position, fixed_slots) {
         tracing::info!(
             reused_prompt_tokens = position,
@@ -2476,7 +3054,7 @@ fn load_snapshot_inner(
         return Ok(None);
     }
 
-    let slots = record.layout.slots();
+    let all_shapes = slots.rows(true);
     let shapes = slots.rows(draft);
     let blob = match &checkpoint {
         Some((stem, meta)) => {
@@ -2485,19 +3063,34 @@ fn load_snapshot_inner(
                 blob.len() as u64 == meta.bin_bytes,
                 "disk KV cache checkpoint is truncated"
             );
+            let actual_crc = crc32(&blob);
+            anyhow::ensure!(
+                actual_crc == meta.bin_crc32,
+                "disk KV cache checkpoint {stem} checksum mismatch"
+            );
             blob
         }
         None => Vec::new(),
     };
     let tail = match &checkpoint {
-        Some((_, meta)) if meta.tail_tokens > 0 => blob_range(
-            &blob,
-            meta.tail_offset,
-            record.row_bytes_per_token * meta.tail_tokens as u64,
-        )?,
+        Some((_, meta)) if meta.tail_tokens > 0 => {
+            let tail_bytes = record
+                .row_bytes_per_token
+                .checked_mul(u64::try_from(meta.tail_tokens).context("tail token count overflow")?)
+                .context("disk KV cache tail byte length overflow")?;
+            blob_range(&blob, meta.tail_offset, tail_bytes)?
+        }
         _ => &[],
     };
-    let mut row_stream = RowStream::new(dir, &blocks, block_tokens, &shapes, position, tail)?;
+    let mut row_stream = RowStream::new(
+        dir,
+        &blocks,
+        block_tokens,
+        &all_shapes,
+        &shapes,
+        position,
+        tail,
+    )?;
     let mut row_shapes = shapes.iter();
     let fixed_descs = checkpoint
         .as_ref()
@@ -2534,11 +3127,12 @@ fn load_snapshot_inner(
     if let Some((stem, _)) = &checkpoint {
         used.extend([format!("{stem}.json"), format!("{stem}.bin")]);
     }
-    let reused_mb =
-        (position as u64 * record.row_bytes_per_token + blob.len() as u64) / (1024 * 1024);
+    let restored_bytes = (position as u64)
+        .saturating_mul(record.row_bytes_per_token)
+        .saturating_add(blob.len() as u64);
+    let reused_mb = restored_bytes / (1024 * 1024);
     let touched = dir.to_path_buf();
     submit(move || set_modified(&touched, &used, SystemTime::now()));
-    let restored_bytes = position as u64 * record.row_bytes_per_token + blob.len() as u64;
     let micros = started.elapsed().as_micros().max(1) as u64;
     RESTORE_MIB_PER_S.store(
         (restored_bytes.saturating_mul(1_000_000) / micros / (1024 * 1024)).max(1),
@@ -2561,11 +3155,7 @@ fn load_snapshot_inner(
             || image_keys.iter().any(|key| key.start < position),
             |(_, meta)| meta.has_embedded_prompt,
         ),
-        fixed_cache_allocation_tokens: checkpoint
-            .as_ref()
-            .map_or(record.fixed_cache_allocation_tokens, |(_, meta)| {
-                meta.fixed_cache_allocation_tokens
-            }),
+        fixed_cache_allocation_tokens: fixed_slots,
     }))
 }
 
@@ -2589,7 +3179,7 @@ pub fn disk_prompt_cache_inventory(
             continue;
         };
         let (Some(scope), Some(known)) = (
-            meta.scope,
+            meta.scope.as_ref(),
             manifest
                 .layouts
                 .iter()
@@ -2603,16 +3193,13 @@ pub fn disk_prompt_cache_inventory(
         if meta.version != FORMAT_VERSION || meta.position != checkpoint.position {
             continue;
         }
-        // Skip checkpoints whose row blocks were pruned or whose binary payload
-        // was truncated so the coordinator never routes to an un-restorable hit.
+        // Skip checkpoints whose row blocks (including any middle block) were
+        // pruned or whose binary payload was truncated so the coordinator never
+        // routes to an un-restorable hit.
         if meta
-            .first_block
-            .as_ref()
-            .is_some_and(|block| !names.contains(block))
-            || meta
-                .last_block
-                .as_ref()
-                .is_some_and(|block| !names.contains(block))
+            .required_blocks()
+            .into_iter()
+            .any(|block| !names.contains(block))
         {
             continue;
         }
@@ -3373,6 +3960,697 @@ mod tests {
         let block_tokens = Manifest::load(dir).unwrap().block_tokens;
         prune(dir, GIB, block_tokens);
         assert!(stored_checkpoints(&list_names(dir)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn crc32_matches_ieee_standard_test_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn bit_flip_or_padding_in_disk_block_or_checkpoint_is_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..3000).collect();
+        let sliding_mask = [false, true];
+        let cache = vec![
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(3000, 2, 0.0),
+                v: rows(3000, 2, 0.5),
+            })),
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(16, 2, 3.0),
+                v: rows(16, 2, 3.5),
+            })),
+        ];
+        let logits = Tensor::from_vec(vec![0.25f32, -0.5, 1.0], (1, 3), &cpu)?;
+        save_snapshot(
+            dir,
+            GIB,
+            SnapshotSource {
+                sliding_layers: &sliding_mask,
+                ..source("a", &tokens, &cache, Some(&logits), CheckpointKind::Turn)
+            },
+        )?;
+        wait_for_writes();
+
+        // No temporary files should remain after atomic writes.
+        assert!(
+            !list_names(dir).iter().any(|name| name.ends_with(".tmp")),
+            "atomic write left temporary files behind"
+        );
+        assert!(load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)?.is_some());
+
+        // 1. Single-bit flip in checkpoint .bin payload must fail checksum verification.
+        let ckp_bin = list_names(dir)
+            .into_iter()
+            .find(|name| name.starts_with("ckp_") && name.ends_with(".bin"))
+            .expect("checkpoint bin exists");
+        let ckp_path = dir.join(&ckp_bin);
+        let original_ckp = fs::read(&ckp_path)?;
+        let mut flipped_ckp = original_ckp.clone();
+        flipped_ckp[0] ^= 0x01;
+        fs::write(&ckp_path, &flipped_ckp)?;
+        let err = load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)
+            .err()
+            .expect("bit-flipped checkpoint must fail");
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        fs::write(&ckp_path, &original_ckp)?;
+
+        // 2. Single-bit flip in block .bin row payload must fail slot checksum verification.
+        let blk_name = list_names(dir)
+            .into_iter()
+            .find(|name| name.starts_with("blk_0000000_"))
+            .expect("first block exists");
+        let blk_path = dir.join(&blk_name);
+        let original_blk = fs::read(&blk_path)?;
+        let mut flipped_blk = original_blk.clone();
+        flipped_blk[17] ^= 0x80;
+        fs::write(&blk_path, &flipped_blk)?;
+        let err = load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)
+            .err()
+            .expect("bit-flipped block payload must fail");
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+
+        // 3. Single-bit flip in block trailer must fail trailer verification.
+        let mut flipped_trailer = original_blk.clone();
+        let trailer_byte = flipped_trailer.len() - 10;
+        flipped_trailer[trailer_byte] ^= 0x01;
+        fs::write(&blk_path, &flipped_trailer)?;
+        let err = load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)
+            .err()
+            .expect("corrupted block trailer must fail");
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+
+        // 4. Oversized / padded block file must be rejected by exact length check.
+        let mut padded_blk = original_blk.clone();
+        padded_blk.push(0u8);
+        fs::write(&blk_path, &padded_blk)?;
+        let err = load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)
+            .err()
+            .expect("padded block file must fail");
+        assert!(err.to_string().contains("unexpected length"), "{err}");
+
+        // Restoring original block recovers cleanly.
+        fs::write(&blk_path, &original_blk)?;
+        assert_eq!(
+            load_best_snapshot(dir, "a", &tokens, &[], false, &cpu)?
+                .unwrap()
+                .reused,
+            3000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_manifest_saves_preserve_all_layouts_and_interval_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_path = dir.path().to_path_buf();
+        let tokens: Vec<u32> = (0..2048).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for heads in 1usize..=4 {
+                let dir_ref = dir_path.clone();
+                let tokens_ref = tokens.clone();
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let cache = vec![Some(LayerCache::Attention(KvCache::F16 {
+                        k: rows(2048, heads, 0.0),
+                        v: rows(2048, heads, 0.5),
+                    }))];
+                    // Pass draft=true with speculative=None to also verify C1 interval key normalization.
+                    save_snapshot(
+                        &dir_ref,
+                        GIB,
+                        SnapshotSource {
+                            draft: true,
+                            speculative: None,
+                            ..source("user", &tokens_ref, &cache, None, CheckpointKind::Turn)
+                        },
+                    )
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+        wait_for_writes();
+        let manifest = Manifest::load(&dir_path).expect("manifest loads cleanly");
+        assert_eq!(manifest.layouts.len(), 4);
+        assert!(manifest.layouts.iter().all(|l| l.layout.draft.is_none()));
+        assert_eq!(checkpoint_interval(&dir_path, false), 16_384);
+        Ok(())
+    }
+
+    #[test]
+    fn same_position_checkpoint_upgrades_kind_logits_and_tags_cleanly() -> Result<()> {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir()?;
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..5_120).collect();
+        let pos = 4_096usize;
+        let cache = vec![
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(pos, 1, 0.0),
+                v: rows(pos, 1, 0.5),
+            })),
+            Some(LayerCache::DeltaNet(DeltaNetCache {
+                conv_state: Tensor::zeros((1, 4, 4), DType::F32, &cpu)?,
+                recurrent_state: Tensor::zeros((1, 2, 4, 4), DType::F32, &cpu)?,
+                state_owner: Arc::new(()),
+                speculative_state: None,
+            })),
+        ];
+        let logits = Tensor::new(&[0.25f32, 0.75], &cpu)?;
+        let turn_tag = StoredPrefixTag {
+            tag: 0x1111_2222_3333_4444u64,
+            tokens: pos,
+        };
+        let shared_tag = StoredPrefixTag {
+            tag: 0x5555_6666_7777_8888u64,
+            tokens: pos,
+        };
+
+        // 1. Write a Grid checkpoint at 4096 (no logits, no tags).
+        save_snapshot(
+            dir.path(),
+            GIB,
+            SnapshotSource {
+                ..source("alice", &tokens[..pos], &cache, None, CheckpointKind::Grid)
+            },
+        )?;
+        wait_for_writes();
+        assert!(
+            load_best_snapshot(dir.path(), "alice", &tokens[..pos], &[], false, &cpu)?.is_none(),
+            "Grid checkpoint at exact end has no logits"
+        );
+
+        // 2. Write a Turn checkpoint with logits and prefix_tag at the SAME position 4096.
+        save_snapshot(
+            dir.path(),
+            GIB,
+            SnapshotSource {
+                prefix_tags: &[turn_tag],
+                ..source(
+                    "alice",
+                    &tokens[..pos],
+                    &cache,
+                    Some(&logits),
+                    CheckpointKind::Turn,
+                )
+            },
+        )?;
+        wait_for_writes();
+        let restored = load_best_snapshot(dir.path(), "alice", &tokens[..pos], &[], false, &cpu)?
+            .expect("Turn checkpoint must upgrade Grid at 4096");
+        assert_eq!(restored.reused, pos);
+        assert!(restored.logits.is_some());
+        let inv = disk_prompt_cache_inventory(dir.path(), 16);
+        assert!(inv.iter().any(|entry| entry.tag == turn_tag.tag));
+        // The weaker Grid checkpoint at 4096 was retired.
+        let names = list_names(dir.path());
+        assert!(
+            !names.iter().any(|n| n.starts_with("ckp_000004096_g_")),
+            "Grid checkpoint should be superseded by Turn: {names:?}"
+        );
+
+        // 3. Upgrade Turn -> Shared at the SAME position 4096 with an additional tag,
+        // then write newer Turn checkpoints to trigger TURN_CHECKPOINTS_KEPT turnover.
+        save_snapshot(
+            dir.path(),
+            GIB,
+            SnapshotSource {
+                prefix_tags: &[shared_tag],
+                ..source(
+                    "alice",
+                    &tokens[..pos],
+                    &cache,
+                    Some(&logits),
+                    CheckpointKind::Shared,
+                )
+            },
+        )?;
+        wait_for_writes();
+        for extra in [pos + 64, pos + 128, pos + 192] {
+            let longer_cache = vec![
+                Some(LayerCache::Attention(KvCache::F16 {
+                    k: rows(extra, 1, 0.0),
+                    v: rows(extra, 1, 0.5),
+                })),
+                Some(LayerCache::DeltaNet(DeltaNetCache {
+                    conv_state: Tensor::zeros((1, 4, 4), DType::F32, &cpu)?,
+                    recurrent_state: Tensor::zeros((1, 2, 4, 4), DType::F32, &cpu)?,
+                    state_owner: Arc::new(()),
+                    speculative_state: None,
+                })),
+            ];
+            save_snapshot(
+                dir.path(),
+                GIB,
+                SnapshotSource {
+                    ..source(
+                        "alice",
+                        &tokens[..extra],
+                        &longer_cache,
+                        Some(&logits),
+                        CheckpointKind::Turn,
+                    )
+                },
+            )?;
+            wait_for_writes();
+        }
+        // The Shared checkpoint at 4096 must survive Turn turnover and preserve both tags.
+        let shared_restored =
+            load_best_snapshot(dir.path(), "alice", &tokens[..pos], &[], false, &cpu)?
+                .expect("Shared checkpoint at 4096 must survive Turn turnover");
+        assert_eq!(shared_restored.reused, pos);
+        assert!(shared_restored.logits.is_some());
+        let inv = disk_prompt_cache_inventory(dir.path(), 16);
+        assert!(inv.iter().any(|entry| entry.tag == turn_tag.tag));
+        assert!(inv.iter().any(|entry| entry.tag == shared_tag.tag));
+        Ok(())
+    }
+
+    #[test]
+    fn file_fingerprint_hashes_all_gguf_shards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shard1 = dir.path().join("model-00001-of-00002.gguf");
+        let shard2 = dir.path().join("model-00002-of-00002.gguf");
+        fs::write(&shard1, vec![0xAAu8; 1024])?;
+        // Missing shard 2 fails closed rather than fingerprinting only shard 1.
+        assert!(file_fingerprint(&shard1).is_none());
+
+        fs::write(&shard2, vec![0xBBu8; 1024])?;
+        let fp_initial = file_fingerprint(&shard1).expect("both shards present");
+        assert_eq!(file_fingerprint(&shard1), Some(fp_initial.clone()));
+
+        // Modifying ONLY shard 2 must change the model fingerprint.
+        fs::write(&shard2, vec![0xCCu8; 1024])?;
+        let fp_edited_shard2 = file_fingerprint(&shard1).expect("edited shard 2");
+        assert_ne!(fp_initial, fp_edited_shard2);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_middle_block_hides_inventory_prunes_checkpoint_and_blocks_stranded_save()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..3_200).collect();
+        let cache = attention(tokens.len());
+        let logits = Tensor::from_vec(vec![0.1f32, 0.2, 0.9], (1, 3), &cpu)?;
+        let tag = StoredPrefixTag {
+            tag: 0xABCD_EF01_2345_6789u64,
+            tokens: tokens.len(),
+        };
+
+        // 3200 tokens = 3 whole blocks (blk_0, blk_1, blk_2) + 128 tail tokens.
+        save_snapshot(
+            dir,
+            GIB,
+            SnapshotSource {
+                prefix_tags: &[tag],
+                ..source(
+                    "alice",
+                    &tokens,
+                    &cache,
+                    Some(&logits),
+                    CheckpointKind::Turn,
+                )
+            },
+        )?;
+        wait_for_writes();
+        assert_eq!(block_files(dir), 3);
+        assert_eq!(disk_prompt_cache_inventory(dir, 16).len(), 1);
+
+        // Delete the middle block (blk_1) while keeping blk_0 and blk_2 intact.
+        let middle_block = list_dir(dir)
+            .keys()
+            .find(|name| parse_block(name) == Some(1))
+            .cloned()
+            .expect("blk_1 exists");
+        fs::remove_file(dir.join(&middle_block))?;
+
+        // 1. Inventory must hide checkpoints missing any required middle block.
+        assert!(
+            disk_prompt_cache_inventory(dir, 16).is_empty(),
+            "checkpoint with missing middle block must not be advertised"
+        );
+
+        // 2. A queued SaveJob whose prerequisite middle block is missing on disk
+        // must skip writing a stranded checkpoint.
+        let manifest = Manifest::load(dir).expect("manifest exists");
+        let existing_ckp_stem = list_dir(dir)
+            .keys()
+            .find_map(|name| {
+                name.strip_suffix(".json")
+                    .and_then(parse_checkpoint_stem)
+                    .map(|c| c.stem)
+            })
+            .expect("original checkpoint exists");
+        let existing_meta: CheckpointMeta =
+            serde_json::from_slice(&fs::read(dir.join(format!("{existing_ckp_stem}.json")))?)?;
+        let stranded_stem = "ckp_000003200_t_stranded".to_string();
+        let mut stranded_job = SaveJob {
+            dir: dir.to_path_buf(),
+            max_bytes: GIB,
+            block_tokens: manifest.block_tokens,
+            shapes: Vec::new(),
+            runs: Vec::new(),
+            blocks: Vec::new(),
+            checkpoint: Some(CheckpointWrite {
+                stem: stranded_stem.clone(),
+                meta: existing_meta,
+                fixed: Vec::new(),
+                logits: None,
+            }),
+            superseded: vec![existing_ckp_stem.clone()],
+            chain: Vec::new(),
+            position: tokens.len(),
+            kind: CheckpointKind::Turn,
+            extract: Duration::ZERO,
+        };
+        let (_, checkpoint_bytes, wrote_checkpoint) = stranded_job.write()?;
+        assert!(!wrote_checkpoint);
+        assert_eq!(checkpoint_bytes, 0);
+        assert!(!dir.join(format!("{stranded_stem}.json")).exists());
+        assert!(!dir.join(format!("{stranded_stem}.bin")).exists());
+
+        // 3. Pruning sweeps the orphaned checkpoint whose middle block is gone.
+        prune(dir, GIB, 0);
+        assert!(
+            !dir.join(format!("{existing_ckp_stem}.json")).exists(),
+            "orphaned checkpoint with missing middle block must be pruned"
+        );
+        assert!(!dir.join(format!("{existing_ckp_stem}.bin")).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_root_enforces_global_byte_cap_across_multiple_model_subdirs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let model_a = root.path().join("model_a");
+        let model_b = root.path().join("model_b");
+        let tokens_a: Vec<u32> = (0..2_500).collect();
+        let tokens_b: Vec<u32> = (10_000..12_500).collect();
+        let cache = attention(2_500);
+
+        save_snapshot(
+            &model_a,
+            GIB,
+            source("alice", &tokens_a, &cache, None, CheckpointKind::Turn),
+        )?;
+        wait_for_writes();
+        // Backdate model_a so global pruning evicts model_a before model_b.
+        let older = SystemTime::now() - Duration::from_secs(120);
+        let a_names: Vec<String> = list_dir(&model_a).into_keys().collect();
+        set_modified(&model_a, &a_names, older);
+
+        save_snapshot(
+            &model_b,
+            GIB,
+            source("bob", &tokens_b, &cache, None, CheckpointKind::Turn),
+        )?;
+        wait_for_writes();
+
+        let bytes_a: u64 = list_dir(&model_a).values().map(|f| f.size).sum();
+        let bytes_b: u64 = list_dir(&model_b).values().map(|f| f.size).sum();
+        assert!(bytes_a > 0 && bytes_b > 0);
+
+        // Cap below combined total (bytes_a + bytes_b) but above bytes_b alone.
+        let global_cap = bytes_b + bytes_a / 2;
+        prune_root(root.path(), global_cap, Some((&model_b, 0)));
+
+        let after_a: u64 = list_dir(&model_a).values().map(|f| f.size).sum();
+        let after_b: u64 = list_dir(&model_b).values().map(|f| f.size).sum();
+        assert!(
+            after_a + after_b <= global_cap,
+            "combined bytes ({} + {}) must not exceed global cap {global_cap}",
+            after_a,
+            after_b
+        );
+        assert_eq!(after_b, bytes_b, "newer model_b should remain intact");
+        assert!(after_a < bytes_a, "older model_a should be pruned first");
+        Ok(())
+    }
+
+    #[test]
+    fn purge_scope_removes_untagged_checkpoints_and_all_middle_blocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens_a: Vec<u32> = (0..3_200).collect();
+        let tokens_b: Vec<u32> = (10_000..13_200).collect();
+        let cache = attention(3_200);
+        let logits = Tensor::from_vec(vec![0.1f32, 0.9], (1, 2), &cpu)?;
+
+        // Save with EMPTY prefix_tags (untagged) across 3 blocks + checkpoint.
+        save_snapshot(
+            dir,
+            GIB,
+            source(
+                "alice",
+                &tokens_a,
+                &cache,
+                Some(&logits),
+                CheckpointKind::Turn,
+            ),
+        )?;
+        save_snapshot(
+            dir,
+            GIB,
+            source(
+                "bob",
+                &tokens_b,
+                &cache,
+                Some(&logits),
+                CheckpointKind::Turn,
+            ),
+        )?;
+        wait_for_writes();
+        assert_eq!(block_files(dir), 6);
+
+        purge_scope(dir, "alice");
+        assert_eq!(
+            block_files(dir),
+            3,
+            "all 3 blocks of untagged scope 'alice' (including middle block) must be removed"
+        );
+        assert!(load_best_snapshot(dir, "alice", &tokens_a, &[], false, &cpu)?.is_none());
+        let bob = load_best_snapshot(dir, "bob", &tokens_b, &[], false, &cpu)?
+            .expect("peer scope 'bob' must remain intact");
+        assert_eq!(bob.reused, tokens_b.len());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_manifest_zero_dim_or_overflow_returns_none_without_panicking() -> Result<()> {
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..2_048).collect();
+        assert!(
+            RowShape {
+                heads: 0,
+                head_dim: 64
+            }
+            .checked_values_per_token()
+            .is_none()
+        );
+        assert!(
+            RowShape {
+                heads: 2,
+                head_dim: 0
+            }
+            .checked_values_per_token()
+            .is_none()
+        );
+        assert!(
+            RowShape {
+                heads: usize::MAX,
+                head_dim: 2,
+            }
+            .checked_bytes_per_token()
+            .is_none()
+        );
+
+        let corrupt_manifests = [
+            // head_dim == 0
+            serde_json::json!({
+                "version": FORMAT_VERSION,
+                "block_tokens": 1024,
+                "layouts": [{
+                    "id": "l0",
+                    "layout": {
+                        "layers": [{ "Attention": { "k": { "heads": 2, "head_dim": 0 }, "v": { "heads": 2, "head_dim": 4 } } }],
+                        "draft": null
+                    },
+                    "row_bytes_per_token": 16,
+                    "checkpoint_interval": 1024,
+                    "fixed_cache_allocation_tokens": 0
+                }]
+            }),
+            // heads == 0
+            serde_json::json!({
+                "version": FORMAT_VERSION,
+                "block_tokens": 1024,
+                "layouts": [{
+                    "id": "l0",
+                    "layout": {
+                        "layers": [{ "Attention": { "k": { "heads": 0, "head_dim": 4 }, "v": { "heads": 2, "head_dim": 4 } } }],
+                        "draft": null
+                    },
+                    "row_bytes_per_token": 16,
+                    "checkpoint_interval": 1024,
+                    "fixed_cache_allocation_tokens": 0
+                }]
+            }),
+            // checkpoint_interval == 0
+            serde_json::json!({
+                "version": FORMAT_VERSION,
+                "block_tokens": 1024,
+                "layouts": [{
+                    "id": "l0",
+                    "layout": {
+                        "layers": [{ "Attention": { "k": { "heads": 2, "head_dim": 4 }, "v": { "heads": 2, "head_dim": 4 } } }],
+                        "draft": null
+                    },
+                    "row_bytes_per_token": 32,
+                    "checkpoint_interval": 0,
+                    "fixed_cache_allocation_tokens": 0
+                }]
+            }),
+            // row_bytes_per_token mismatch / overflow
+            serde_json::json!({
+                "version": FORMAT_VERSION,
+                "block_tokens": 1024,
+                "layouts": [{
+                    "id": "l0",
+                    "layout": {
+                        "layers": [{ "Attention": { "k": { "heads": 2, "head_dim": 4 }, "v": { "heads": 2, "head_dim": 4 } } }],
+                        "draft": null
+                    },
+                    "row_bytes_per_token": 999999,
+                    "checkpoint_interval": 1024,
+                    "fixed_cache_allocation_tokens": 0
+                }]
+            }),
+        ];
+
+        for (idx, payload) in corrupt_manifests.into_iter().enumerate() {
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join("store.json"), serde_json::to_vec(&payload)?)?;
+            assert!(
+                Manifest::load(dir.path()).is_none(),
+                "corrupt manifest case {idx} must be rejected cleanly"
+            );
+            assert!(
+                load_best_snapshot(dir.path(), "alice", &tokens, &[], false, &cpu)?.is_none(),
+                "corrupt manifest case {idx} must fall back to None without panicking"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disk_restore_admit_and_snapshot_fixed_slots_agree_for_block_and_plain_from_draft()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..3_000).collect();
+        let cache = attention(tokens.len());
+        let draft = SpeculativeCache::DSpark(DSparkCache::import_tensors(
+            tokens.len(),
+            vec![Some((
+                rows(tokens.len(), 1, 0.25),
+                rows(tokens.len(), 1, 0.5),
+            ))],
+            Some(Tensor::from_vec(vec![1.0f32; 4], (1, 4), &cpu)?),
+        )?);
+        let logits = Tensor::from_vec(vec![0.1f32, 0.9], (1, 2), &cpu)?;
+
+        save_snapshot(
+            dir,
+            GIB,
+            SnapshotSource {
+                draft: true,
+                speculative: Some(&draft),
+                fixed_cache_allocation_tokens: 12,
+                ..source(
+                    "alice",
+                    &tokens,
+                    &cache,
+                    Some(&logits),
+                    CheckpointKind::Turn,
+                )
+            },
+        )?;
+        wait_for_writes();
+
+        // 1. Drafted restore charges 12 fixed slots in both admit() and RestoredDiskSnapshot.
+        let mut admitted_draft = None;
+        let restored_draft = load_best_snapshot_admitted(
+            dir,
+            "alice",
+            &tokens,
+            &[],
+            true,
+            true,
+            &cpu,
+            |pos, fixed| {
+                admitted_draft = Some((pos, fixed));
+                true
+            },
+        )?
+        .expect("drafted turn restore succeeds");
+        assert_eq!(admitted_draft, Some((tokens.len(), 12)));
+        assert_eq!(restored_draft.fixed_cache_allocation_tokens, 12);
+        assert!(restored_draft.speculative_cache.is_some());
+
+        // 2. Plain restore (draft = false) from a drafted layout on pure-attention target
+        // discards draft state and charges 0 fixed slots in both admit() and RestoredDiskSnapshot.
+        let mut admitted_plain = None;
+        let restored_plain = load_best_snapshot_admitted(
+            dir,
+            "alice",
+            &tokens,
+            &[],
+            false,
+            true,
+            &cpu,
+            |pos, fixed| {
+                admitted_plain = Some((pos, fixed));
+                true
+            },
+        )?
+        .expect("plain restore from drafted turn succeeds");
+        assert_eq!(admitted_plain, Some((tokens.len(), 0)));
+        assert_eq!(restored_plain.fixed_cache_allocation_tokens, 0);
+        assert!(restored_plain.speculative_cache.is_none());
+
+        // 3. Plain block-boundary restore (checkpoint = None) also agrees: 0 in admit() and snapshot.
+        let mut divergent = tokens.clone();
+        divergent[2_500] = 9_999_999;
+        let mut admitted_block = None;
+        let restored_block = load_best_snapshot_admitted(
+            dir,
+            "alice",
+            &divergent,
+            &[],
+            false,
+            true,
+            &cpu,
+            |pos, fixed| {
+                admitted_block = Some((pos, fixed));
+                true
+            },
+        )?
+        .expect("block boundary restore succeeds");
+        assert_eq!(admitted_block, Some((2_048, 0)));
+        assert_eq!(restored_block.fixed_cache_allocation_tokens, 0);
         Ok(())
     }
 }

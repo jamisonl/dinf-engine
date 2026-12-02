@@ -42,7 +42,7 @@ fn mlp(device: &Device) -> Result<Mlp> {
 fn stage(device: &Device) -> Result<Qwen35Stage> {
     let dn = DeltaNetBlock {
         attn_norm: norm(256, device)?,
-        projections: DeltaNetProjections {
+        projections: DeltaNetProjections::Pairs {
             qkv_gate: HomogeneousProjectionPair::Separate {
                 first: matrix(1024, 256, 4, device)?,
                 second: matrix(512, 256, 5, device)?,

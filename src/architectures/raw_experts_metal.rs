@@ -96,11 +96,23 @@ inline half4 raw_fp4_lo_h(uint w) {
   return as_type<half4>(((b & ushort4(8)) << 12) | ((b & ushort4(7)) << 9));
 }
 inline half4 raw_fp4_hi_h(uint w) {
-  const ushort4 b = ushort4(as_type<uchar4>(w)) >> 4;
-  return as_type<half4>(((b & ushort4(8)) << 12) | ((b & ushort4(7)) << 9));
+  const ushort4 b = ushort4(as_type<uchar4>(w));
+  return as_type<half4>(((b & ushort4(0x80)) << 8) | ((b & ushort4(0x70)) << 5));
 }
 inline float4 raw_fp4_lo(uint w) { return float4(raw_fp4_lo_h(w)); }
 inline float4 raw_fp4_hi(uint w) { return float4(raw_fp4_hi_h(w)); }
+
+// Decode both low and high nibbles of a packed word in one byte-to-ushort widen.
+inline void raw_fp4_lo_hi(uint w, thread float4 &lo, thread float4 &hi) {
+  const ushort4 b = ushort4(as_type<uchar4>(w));
+  lo = float4(as_type<half4>(((b & ushort4(8)) << 12) | ((b & ushort4(7)) << 9)));
+  hi = float4(as_type<half4>(((b & ushort4(0x80)) << 8) | ((b & ushort4(0x70)) << 5)));
+}
+
+// UE4M3 scale * 2^14 (undoes raw_fp4_lo/hi's 2^-14 in one float multiply).
+inline float raw_nvfp4_scale_f32(uchar sc) {
+  return (sc == 0x7fu) ? 0.0f : float(as_type<half>(ushort((sc & 0x7fu) << 7))) * 4194304.0f;
+}
 
 inline half raw_e4m3_half(uint b) {
   return as_type<half>(ushort(((b & 0x80) << 8) | ((b & 0x7f) << 7)));
@@ -124,16 +136,9 @@ struct raw_nvfp4 {
   static void load(device const uchar *block, uint g, thread float4 *w,
                    thread float &gs, threadgroup const float2 *) {
     const uint2 q = *(device const packed_uint2 *)(block + 4 + 8 * g);
-    const uint w0 = q.x;
-    const uint w1 = q.y;
-    w[0] = raw_fp4_lo(w0);
-    w[1] = raw_fp4_lo(w1);
-    w[2] = raw_fp4_hi(w0);
-    w[3] = raw_fp4_hi(w1);
-    // raw_ue4m3 is the halved scale; 2^15 undoes it and the decode's 2^-14.
-    const uchar sc = block[g];
-    const half sh = (sc == 0x7fu) ? 0.0h : as_type<half>(ushort((sc & 0x7fu) << 7)) * half(128.0h);
-    gs = float(sh) * 32768.0f;
+    raw_fp4_lo_hi(q.x, w[0], w[2]);
+    raw_fp4_lo_hi(q.y, w[1], w[3]);
+    gs = raw_nvfp4_scale_f32(block[g]);
   }
   static float dot(device const uchar *block, uint g, thread const float4 *x,
                    threadgroup const float2 *lut) {
@@ -202,6 +207,7 @@ struct raw_iq4_nl {
 struct RawMvParams {
   uint in_dim; uint out_dim; uint top_k; uint input_rows; uint experts; uint has_scales;
   ulong row_bytes; ulong expert_bytes; float beta; float linear_beta;
+  uint sumsq_len; float rms_eps;
 };
 
 constant constexpr uint RAW_MV_ROWS = 2;
@@ -217,7 +223,7 @@ constant constexpr uint GROUPED_MV_SIMDGROUPS = 4;
 //   warp tail and half the register pressure.
 // - !SITU: 8 lanes per row (4 rows per simdgroup), so in_dim=1152 (72 groups)
 //   runs 9 exact iterations with zero warp tail and 4x L1 broadcast on x.
-template <typename F, bool SITU>
+template <typename F, bool SITU, bool HAS_RMS>
 kernel void dinf_raw_mv(
     device const uchar *weights [[buffer(0)]],
     device const float *input [[buffer(1)]],
@@ -225,6 +231,7 @@ kernel void dinf_raw_mv(
     device const float *scales [[buffer(3)]],
     device float *out [[buffer(4)]],
     constant RawMvParams &p [[buffer(5)]],
+    device const float *part_sumsq [[buffer(6)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]],
@@ -244,7 +251,6 @@ kernel void dinf_raw_mv(
   device const float *x = input + ulong(p.input_rows == 1 ? token : route) * p.in_dim;
   device const uchar *bank = weights + ulong(expert) * p.expert_bytes;
   const uint groups = p.in_dim / 16;
-  const float scale = p.has_scales != 0 ? scales[expert] : 1.0f;
 
   if (SITU) {
     const uint half_rows = p.out_dim / 2;
@@ -267,7 +273,14 @@ kernel void dinf_raw_mv(
     sum += simd_shuffle_xor(sum, 2);
     sum += simd_shuffle_xor(sum, 1);
     const float uv_raw = simd_shuffle_xor(sum, 16);
+    float inv_rms = 1.0f;
+    if (HAS_RMS) {
+      float ss = 0.0f;
+      for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += part_sumsq[k]; }
+      inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+    }
     if (lane == 0 && r < half_rows) {
+      const float scale = (p.has_scales != 0 ? scales[expert] : 1.0f) * inv_rms;
       const float gv = sum * scale;
       const float uv = uv_raw * scale;
       // Clamped: fast-math tanh and exp overflow far out, where both saturate.
@@ -296,17 +309,21 @@ kernel void dinf_raw_mv(
   sum += simd_shuffle_xor(sum, 2);
   sum += simd_shuffle_xor(sum, 1);
   if (sub == 0 && row < p.out_dim) {
+    const float scale = p.has_scales != 0 ? scales[expert] : 1.0f;
     out[ulong(route) * p.out_dim + row] = sum * scale;
   }
 }
 
-typedef decltype(dinf_raw_mv<raw_nvfp4, false>) dinf_raw_mv_t;
-template [[host_name("dinf_raw_mv_nvfp4")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_nvfp4, false>;
-template [[host_name("dinf_raw_mv_mxfp8")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_mxfp8, false>;
-template [[host_name("dinf_raw_mv_iq4_nl")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_iq4_nl, false>;
-template [[host_name("dinf_raw_mv_situ_nvfp4")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_nvfp4, true>;
-template [[host_name("dinf_raw_mv_situ_mxfp8")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_mxfp8, true>;
-template [[host_name("dinf_raw_mv_situ_iq4_nl")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_iq4_nl, true>;
+typedef decltype(dinf_raw_mv<raw_nvfp4, false, false>) dinf_raw_mv_t;
+template [[host_name("dinf_raw_mv_nvfp4")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_nvfp4, false, false>;
+template [[host_name("dinf_raw_mv_mxfp8")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_mxfp8, false, false>;
+template [[host_name("dinf_raw_mv_iq4_nl")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_iq4_nl, false, false>;
+template [[host_name("dinf_raw_mv_situ_nvfp4")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_nvfp4, true, false>;
+template [[host_name("dinf_raw_mv_situ_mxfp8")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_mxfp8, true, false>;
+template [[host_name("dinf_raw_mv_situ_iq4_nl")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_iq4_nl, true, false>;
+template [[host_name("dinf_raw_mv_situ_rms_nvfp4")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_nvfp4, true, true>;
+template [[host_name("dinf_raw_mv_situ_rms_mxfp8")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_mxfp8, true, true>;
+template [[host_name("dinf_raw_mv_situ_rms_iq4_nl")]] kernel dinf_raw_mv_t dinf_raw_mv<raw_iq4_nl, true, true>;
 
 struct RawMvDownPostConvParams {
   uint in_dim; uint out_dim; uint top_k; uint experts; uint has_scales;
@@ -396,8 +413,77 @@ kernel void dinf_raw_mv_down_post_conv(
   }
 }
 
-typedef decltype(dinf_raw_mv_down_post_conv<raw_nvfp4>) dinf_raw_mv_down_pc_t;
-template [[host_name("dinf_raw_mv_down_pc_nvfp4")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_nvfp4>;
+// NVFP4 single-token fused down + route_sum + post_conv + residual:
+// 1 output channel per TG (2304 TGs on out_dim=2304), 4 simdgroups (128 threads),
+// 16 contiguous lanes per route (2 routes/SG, 8 routes/TG) matching gate_up's
+// 144-byte contiguous half-simdgroup streaming pattern.
+kernel void dinf_raw_mv_down_pc_nvfp4(
+    device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device const float *scales [[buffer(3)]],
+    device const float *route_weights [[buffer(4)]],
+    device const float *past [[buffer(5)]],
+    device const float *conv_weight [[buffer(6)]],
+    device const float *residual [[buffer(7)]],
+    device float *out [[buffer(8)]],
+    device float *state [[buffer(9)]],
+    constant RawMvDownPostConvParams &p [[buffer(10)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tg_sum[8];
+  const uint row = group;
+  const uint route = simd * 2u + (lane >> 4);
+  const uint sub = lane & 15u;
+  float sum = 0.0f;
+  if (route < p.top_k && row < p.out_dim) {
+    const uint expert = min(ids[route], p.experts - 1u);
+    device const float *x = input + ulong(route) * p.in_dim;
+    device const uchar *row_ptr =
+        weights + ulong(expert) * p.expert_bytes + ulong(row) * p.row_bytes;
+    const uint groups = p.in_dim >> 4;
+    for (uint gi = sub; gi < groups; gi += 16u) {
+      device const float4 *x4 = (device const float4 *)(x + (gi << 4));
+      const float4 xg[4] = {x4[0], x4[1], x4[2], x4[3]};
+      sum += raw_nvfp4::dot(row_ptr + ulong(gi >> 2) * 36ul, gi & 3u, xg, nullptr);
+    }
+    sum += simd_shuffle_xor(sum, 8);
+    sum += simd_shuffle_xor(sum, 4);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 1);
+    if (sub == 0u) {
+      const float es = p.has_scales != 0u ? scales[expert] : 1.0f;
+      tg_sum[route] = sum * es * route_weights[route];
+    }
+  } else if (route < 8u && sub == 0u) {
+    tg_sum[route] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u && row < p.out_dim) {
+    float current = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+      current += tg_sum[k];
+    }
+    const uint history = p.width - 1u;
+    for (uint r = 0u; r < history; ++r) {
+      const float sv = (r + 1u < history)
+          ? (p.has_past != 0u ? past[(r + 1u) * p.out_dim + row] : 0.0f)
+          : current;
+      state[r * p.out_dim + row] = sv;
+    }
+    float acc = current;
+    for (uint j = 0u; j < history; ++j) {
+      const float h = p.has_past != 0u ? past[j * p.out_dim + row] : 0.0f;
+      acc += conv_weight[row * p.width + j] * h;
+    }
+    acc += conv_weight[row * p.width + history] * current;
+    out[row] = acc * p.conv_scale + residual[row];
+  }
+}
+
+typedef decltype(dinf_raw_mv_down_post_conv<raw_mxfp8>) dinf_raw_mv_down_pc_t;
 template [[host_name("dinf_raw_mv_down_pc_mxfp8")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_mxfp8>;
 template [[host_name("dinf_raw_mv_down_pc_iq4_nl")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_iq4_nl>;
 
@@ -1097,6 +1183,8 @@ struct RawMvParams {
     expert_bytes: u64,
     beta: f32,
     linear_beta: f32,
+    sumsq_len: u32,
+    rms_eps: f32,
 }
 
 pub(super) fn metal_view(tensor: &Tensor, dtype: DType, what: &str) -> Result<(Buffer, usize)> {
@@ -1271,6 +1359,7 @@ pub(crate) fn forward_with_plan(
         plan,
         [experts, out_dim, in_dim],
         None,
+        None,
     )
 }
 
@@ -1418,14 +1507,19 @@ pub(crate) fn forward_down_post_conv_1(
     encoder.set_output_buffer(8, Some(&out_buf), 0);
     encoder.set_output_buffer(9, Some(&state_buf), 0);
     encoder.set_bytes(10, &params);
+    let (grid_w, tg_threads) = if format == RawFormat::Nvfp4 {
+        (out_dim, 128)
+    } else {
+        (out_dim.div_ceil(4), 256)
+    };
     encoder.dispatch_thread_groups(
         objc2_metal::MTLSize {
-            width: out_dim.div_ceil(4),
+            width: grid_w,
             height: 1,
             depth: 1,
         },
         objc2_metal::MTLSize {
-            width: 256,
+            width: tg_threads,
             height: 1,
             depth: 1,
         },
@@ -1463,6 +1557,33 @@ pub(crate) fn forward_situ_with_plan(
     beta: f32,
     linear_beta: f32,
 ) -> Result<Tensor> {
+    forward_situ_with_rms(
+        format,
+        bytes,
+        scales,
+        input,
+        ids,
+        plan,
+        [experts, out_dim, in_dim],
+        beta,
+        linear_beta,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_situ_with_rms(
+    format: RawFormat,
+    bytes: &Tensor,
+    scales: Option<&Tensor>,
+    input: &Tensor,
+    ids: &Tensor,
+    plan: Option<&RawRoutePlan>,
+    [experts, out_dim, in_dim]: [usize; 3],
+    beta: f32,
+    linear_beta: f32,
+    rms: Option<(&Tensor, f32)>,
+) -> Result<Tensor> {
     if !situ_serves(input.dim(0)?) || !out_dim.is_multiple_of(2) {
         candle_core::bail!("raw expert SiTU runs on up to eight tokens of an even bank")
     }
@@ -1475,6 +1596,7 @@ pub(crate) fn forward_situ_with_plan(
         plan,
         [experts, out_dim, in_dim],
         Some((beta, linear_beta)),
+        rms,
     )
 }
 
@@ -1488,6 +1610,7 @@ fn run(
     plan: Option<&RawRoutePlan>,
     [experts, out_dim, in_dim]: [usize; 3],
     situ: Option<(f32, f32)>,
+    rms: Option<(&Tensor, f32)>,
 ) -> Result<Tensor> {
     let candle_core::Device::Metal(device) = bytes.device() else {
         candle_core::bail!("raw expert bank is not on Metal")
@@ -1548,6 +1671,12 @@ fn run(
     let encoder: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
 
     if tokens < VECTOR_MAX_TOKENS {
+        let rms_view = match rms {
+            Some((t, eps)) if tokens == 1 => {
+                Some((metal_view(t, DType::F32, "rms sumsq")?, t.elem_count(), eps))
+            }
+            _ => None,
+        };
         let params = RawMvParams {
             in_dim: to_u32(in_dim, "input width")?,
             out_dim: to_u32(out_dim, "output width")?,
@@ -1559,6 +1688,8 @@ fn run(
             expert_bytes: expert_bytes as u64,
             beta: situ.map_or(1.0, |(beta, _)| beta),
             linear_beta: situ.map_or(1.0, |(_, linear_beta)| linear_beta),
+            sumsq_len: to_u32(rms_view.as_ref().map_or(0, |v| v.1), "sumsq len")?,
+            rms_eps: rms_view.as_ref().map_or(0.0, |v| v.2),
         };
         // SITU: 4 simdgroups (128 threads), 1 gate+up pair per simdgroup (4 pairs/TG).
         // !SITU: 2 simdgroups (64 threads), 4 rows per simdgroup (8 rows/TG).
@@ -1668,7 +1799,15 @@ fn run(
             return Ok(wrap(output));
         }
         let name = if situ.is_some() {
-            situ_kernel(format)
+            if rms_view.is_some() {
+                match format {
+                    RawFormat::Nvfp4 => "dinf_raw_mv_situ_rms_nvfp4",
+                    RawFormat::Mxfp8 => "dinf_raw_mv_situ_rms_mxfp8",
+                    RawFormat::Iq4Nl => "dinf_raw_mv_situ_rms_iq4_nl",
+                }
+            } else {
+                situ_kernel(format)
+            }
         } else {
             vector
         };
@@ -1683,6 +1822,10 @@ fn run(
         }
         encoder.set_output_buffer(4, Some(&output), 0);
         encoder.set_bytes(5, &params);
+        match &rms_view {
+            Some(((buffer, offset), _, _)) => encoder.set_input_buffer(6, Some(buffer), *offset),
+            None => encoder.set_input_buffer(6, Some(&input_buffer), input_offset),
+        }
         encoder.dispatch_thread_groups(
             objc2_metal::MTLSize {
                 width: tiles,

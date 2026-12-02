@@ -136,15 +136,36 @@ impl DraftQMatMul {
         Ok(Self::Candle(QMatMul::from_arc(qt)?))
     }
 
+    #[cfg(target_os = "macos")]
+    fn try_grouped(qts: &[Arc<QTensor>], device: &Device) -> Result<Option<Self>> {
+        Ok(
+            super::tensor_qmatmul_metal::MetalTensorQMatMul::try_from_qtensors(qts, device)?
+                .map(Self::MetalTensor),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_groups(&self, input: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.forward_groups(input).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
     /// [`Self::forward`] for `[rows, in]` inputs of a few rows, read once in
     /// decode's per-row reduction on Metal; other inputs as `forward`.
     pub(super) fn forward_rows(&self, input: &Tensor) -> Result<Tensor> {
         #[cfg(target_os = "macos")]
-        if let Self::MetalTensor(matmul) = self
-            && input.rank() == 2
-            && (2..=8).contains(&input.dim(0)?)
-        {
-            return matmul.forward_decode_rows(input).map_err(Into::into);
+        if let Self::MetalTensor(matmul) = self {
+            if input.rank() == 2 && (2..=8).contains(&input.dim(0)?) {
+                return matmul.forward_decode_rows(input).map_err(Into::into);
+            }
+            if input.rank() == 3 && input.dim(0)? == 1 && (2..=8).contains(&input.dim(1)?) {
+                return matmul
+                    .forward_decode_rows(&input.squeeze(0)?)?
+                    .unsqueeze(0)
+                    .map_err(Into::into);
+            }
         }
         self.forward(input)
     }
@@ -230,19 +251,47 @@ pub(super) fn take_linear(
     DraftQMatMul::from_qtensor(take_qtensor(tensors, name)?, device)
 }
 
+enum DraftMlpGateUp {
+    Separate {
+        gate: DraftQMatMul,
+        up: DraftQMatMul,
+    },
+    #[cfg(target_os = "macos")]
+    Grouped(DraftQMatMul),
+}
+
 struct DraftMlp {
-    gate: DraftQMatMul,
-    up: DraftQMatMul,
+    gate_up: DraftMlpGateUp,
     down: DraftQMatMul,
 }
 
 impl DraftMlp {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let gate = self.gate.forward(input)?;
-        let up = self.up.forward(input)?;
-        let activated = match super::qwen3moe::dflash_cpu_swiglu(&gate, &up)? {
-            Some(activated) => activated,
-            None => (&candle_nn::Activation::Silu.forward(&gate)? * &up)?,
+        let activated = match &self.gate_up {
+            #[cfg(target_os = "macos")]
+            DraftMlpGateUp::Grouped(gate_up) => {
+                let packed = gate_up.forward(input)?;
+                super::indexed_moe_metal::fused_swiglu(&packed)?
+            }
+            DraftMlpGateUp::Separate { gate, up } => {
+                let gate = gate.forward(input)?;
+                let up = up.forward(input)?;
+                match super::qwen3moe::dflash_cpu_swiglu(&gate, &up)? {
+                    Some(activated) => activated,
+                    None => {
+                        #[cfg(target_os = "macos")]
+                        if gate.device().is_metal() && gate.dtype() == DType::F32 {
+                            super::indexed_moe_metal::fused_silu_mul(&gate, &up)?
+                        } else {
+                            (&candle_nn::Activation::Silu.forward(&gate)? * &up)?
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            (&candle_nn::Activation::Silu.forward(&gate)? * &up)?
+                        }
+                    }
+                }
+            }
         };
         self.down.forward(&activated)
     }
@@ -334,11 +383,57 @@ fn take_dynamic_conv(
     })
 }
 
+enum DraftKvProj {
+    Separate {
+        k: DraftQMatMul,
+        v: DraftQMatMul,
+    },
+    #[cfg(target_os = "macos")]
+    Grouped {
+        kv: DraftQMatMul,
+        k_dim: usize,
+        v_dim: usize,
+    },
+}
+
+impl DraftKvProj {
+    fn forward(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Grouped { kv, k_dim, v_dim } => {
+                if let Some(mut parts) = kv.forward_groups(input)?
+                    && parts.len() == 2
+                {
+                    let v = parts.pop().unwrap();
+                    let k = parts.pop().unwrap();
+                    return Ok((k, v));
+                }
+                let seq_len = input.dim(D::Minus2)?;
+                let packed = if seq_len == 2 {
+                    kv.forward_rows(input)?
+                } else {
+                    kv.forward(input)?
+                };
+                let k = packed.narrow(D::Minus1, 0, *k_dim)?.contiguous()?;
+                let v = packed.narrow(D::Minus1, *k_dim, *v_dim)?.contiguous()?;
+                Ok((k, v))
+            }
+            Self::Separate { k, v } => {
+                let seq_len = input.dim(D::Minus2)?;
+                if seq_len == 2 {
+                    Ok((k.forward_rows(input)?, v.forward_rows(input)?))
+                } else {
+                    Ok((k.forward(input)?, v.forward(input)?))
+                }
+            }
+        }
+    }
+}
+
 struct DraftBlock {
     attn_norm: RmsNorm,
     q: DraftQMatMul,
-    k: DraftQMatMul,
-    v: DraftQMatMul,
+    kv: DraftKvProj,
     output: DraftQMatMul,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
@@ -359,23 +454,61 @@ impl DraftBlock {
         head_dim: usize,
     ) -> Result<(Tensor, Tensor)> {
         let (batch, seq_len, _) = fused_target.dims3()?;
-        let k = self
-            .k
-            .forward(fused_target)?
+        let (k_raw, v_raw) = self.kv.forward(fused_target)?;
+        #[cfg(target_os = "macos")]
+        if let Some((k, v)) = super::dflash2_conv_metal::try_fused_kv_norm_rope_f16(
+            &k_raw,
+            &v_raw,
+            &self.k_norm.weight,
+            rope_cos,
+            rope_sin,
+            start_pos,
+            batch,
+            seq_len,
+            kv_heads,
+            head_dim,
+            self.k_norm.eps as f32,
+        )? {
+            return Ok((k, v));
+        }
+        #[cfg(target_os = "macos")]
+        let k = match super::fused_norm_metal::try_fused_head_rms_norm_rope(
+            &k_raw,
+            &self.k_norm.weight,
+            rope_cos,
+            rope_sin,
+            start_pos,
+            batch,
+            seq_len,
+            kv_heads,
+            head_dim,
+            self.k_norm.eps as f32,
+        )? {
+            Some(k) => k,
+            None => {
+                let k = k_raw
+                    .reshape((batch, seq_len, kv_heads, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                apply_rope(&self.k_norm.forward(&k)?, start_pos, rope_cos, rope_sin)?
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let k = {
+            let k = k_raw
+                .reshape((batch, seq_len, kv_heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            apply_rope(&self.k_norm.forward(&k)?, start_pos, rope_cos, rope_sin)?
+        };
+        let v = v_raw
             .reshape((batch, seq_len, kv_heads, head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
-        let v = self
-            .v
-            .forward(fused_target)?
-            .reshape((batch, seq_len, kv_heads, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self.k_norm.forward(&k)?;
-        let k = apply_rope(&k, start_pos, rope_cos, rope_sin)?;
         Ok((k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn forward_noise(
         &self,
@@ -388,33 +521,124 @@ impl DraftBlock {
         kv_heads: usize,
         head_dim: usize,
     ) -> Result<Tensor> {
+        Ok(self
+            .forward_noise_with_norm(
+                input, None, None, cache, start_pos, rope_cos, rope_sin, heads, kv_heads, head_dim,
+            )?
+            .0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_noise_with_norm(
+        &self,
+        input: &Tensor,
+        pre_norm: Option<&Tensor>,
+        next_norm: Option<&RmsNorm>,
+        cache: Option<&DraftKvCache>,
+        start_pos: usize,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let (batch, seq_len, _) = input.dims3()?;
-        let noise_norm = self.attn_norm.forward(input)?;
+        let noise_norm = match pre_norm {
+            Some(norm) => norm.clone(),
+            None => self.attn_norm.forward(input)?,
+        };
         let attn_coefficients = self.attn_conv.coefficients(&noise_norm)?;
         let attention_input = self.attn_conv.apply(&noise_norm, &attn_coefficients, 0)?;
 
-        let q = self
-            .q
-            .forward(&attention_input)?
-            .reshape((batch, seq_len, heads, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k
-            .forward(&attention_input)?
-            .reshape((batch, seq_len, kv_heads, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v
-            .forward(&attention_input)?
-            .reshape((batch, seq_len, kv_heads, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let q = apply_rope(&self.q_norm.forward(&q)?, start_pos, rope_cos, rope_sin)?;
-        let k = apply_rope(&self.k_norm.forward(&k)?, start_pos, rope_cos, rope_sin)?;
-        let k = k.to_dtype(DType::F16)?;
-        let v = v.to_dtype(DType::F16)?;
+        let q_raw = self.q.forward(&attention_input)?;
+        let (k_raw, v_raw) = self.kv.forward(&attention_input)?;
+        #[cfg(target_os = "macos")]
+        let q = match super::fused_norm_metal::try_fused_head_rms_norm_rope(
+            &q_raw,
+            &self.q_norm.weight,
+            rope_cos,
+            rope_sin,
+            start_pos,
+            batch,
+            seq_len,
+            heads,
+            head_dim,
+            self.q_norm.eps as f32,
+        )? {
+            Some(q) => q,
+            None => {
+                let q = q_raw
+                    .reshape((batch, seq_len, heads, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                apply_rope(&self.q_norm.forward(&q)?, start_pos, rope_cos, rope_sin)?
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let q = {
+            let q = q_raw
+                .reshape((batch, seq_len, heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            apply_rope(&self.q_norm.forward(&q)?, start_pos, rope_cos, rope_sin)?
+        };
+        #[cfg(target_os = "macos")]
+        let (k, v) = match super::dflash2_conv_metal::try_fused_kv_norm_rope_f16(
+            &k_raw,
+            &v_raw,
+            &self.k_norm.weight,
+            rope_cos,
+            rope_sin,
+            start_pos,
+            batch,
+            seq_len,
+            kv_heads,
+            head_dim,
+            self.k_norm.eps as f32,
+        )? {
+            Some(kv) => kv,
+            None => {
+                let k = match super::fused_norm_metal::try_fused_head_rms_norm_rope(
+                    &k_raw,
+                    &self.k_norm.weight,
+                    rope_cos,
+                    rope_sin,
+                    start_pos,
+                    batch,
+                    seq_len,
+                    kv_heads,
+                    head_dim,
+                    self.k_norm.eps as f32,
+                )? {
+                    Some(k) => k,
+                    None => {
+                        let k = k_raw
+                            .reshape((batch, seq_len, kv_heads, head_dim))?
+                            .transpose(1, 2)?
+                            .contiguous()?;
+                        apply_rope(&self.k_norm.forward(&k)?, start_pos, rope_cos, rope_sin)?
+                    }
+                };
+                let v = v_raw
+                    .reshape((batch, seq_len, kv_heads, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                (k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (k, v) = {
+            let k = k_raw
+                .reshape((batch, seq_len, kv_heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let k = apply_rope(&self.k_norm.forward(&k)?, start_pos, rope_cos, rope_sin)?;
+            let v = v_raw
+                .reshape((batch, seq_len, kv_heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            (k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)
+        };
         let (k, v) = match cache {
             Some(cache) => (
                 Tensor::cat(&[&cache.k, &k], 2)?,
@@ -435,6 +659,17 @@ impl DraftBlock {
             candle_nn::ops::softmax_last_dim(&(q.matmul(&k.transpose(2, 3)?)? * scale as f64)?)?
                 .matmul(&v)?
         };
+        #[cfg(target_os = "macos")]
+        let attention =
+            match super::qkv_layout_metal::try_fused_attention_output_layout(&attention)? {
+                Some(output) => output,
+                None => attention
+                    .to_dtype(DType::F32)?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape((batch, seq_len, heads * head_dim))?,
+            };
+        #[cfg(not(target_os = "macos"))]
         let attention = attention
             .to_dtype(DType::F32)?
             .transpose(1, 2)?
@@ -442,14 +677,48 @@ impl DraftBlock {
             .reshape((batch, seq_len, heads * head_dim))?;
         let attention = self.output.forward(&attention)?;
         let attention = self.attn_conv.apply(&attention, &attn_coefficients, 1)?;
-        let residual = (input + &attention)?;
+        #[cfg(target_os = "macos")]
+        let (residual, ffn_norm) = match super::fused_norm_metal::try_fused_add_rms_norm(
+            input,
+            &attention,
+            &self.ffn_norm.weight,
+            self.ffn_norm.eps as f32,
+        )? {
+            Some(pair) => pair,
+            None => {
+                let residual = (input + &attention)?;
+                let ffn_norm = self.ffn_norm.forward(&residual)?;
+                (residual, ffn_norm)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (residual, ffn_norm) = {
+            let residual = (input + &attention)?;
+            let ffn_norm = self.ffn_norm.forward(&residual)?;
+            (residual, ffn_norm)
+        };
 
-        let ffn_norm = self.ffn_norm.forward(&residual)?;
         let ffn_coefficients = self.ffn_conv.coefficients(&ffn_norm)?;
         let ffn_input = self.ffn_conv.apply(&ffn_norm, &ffn_coefficients, 0)?;
         let ffn = self.mlp.forward(&ffn_input)?;
         let ffn = self.ffn_conv.apply(&ffn, &ffn_coefficients, 1)?;
-        (&residual + &ffn).map_err(Into::into)
+        #[cfg(target_os = "macos")]
+        if let Some(next_norm) = next_norm
+            && let Some((next_hidden, next_normed)) =
+                super::fused_norm_metal::try_fused_add_rms_norm(
+                    &residual,
+                    &ffn,
+                    &next_norm.weight,
+                    next_norm.eps as f32,
+                )?
+        {
+            return Ok((next_hidden, Some(next_normed)));
+        }
+        let next_hidden = (&residual + &ffn)?;
+        let next_normed = next_norm
+            .map(|norm| norm.forward(&next_hidden))
+            .transpose()?;
+        Ok((next_hidden, next_normed))
     }
 }
 
@@ -643,6 +912,56 @@ impl DFlash2Draft {
         let mut blocks = Vec::with_capacity(block_count);
         for layer in 0..block_count {
             let prefix = format!("blk.{layer}");
+            let k_qt = take_qtensor(&mut tensors, &format!("{prefix}.attn_k.weight"))?;
+            let v_qt = take_qtensor(&mut tensors, &format!("{prefix}.attn_v.weight"))?;
+            #[cfg(target_os = "macos")]
+            let kv = if k_qt.dtype() == v_qt.dtype()
+                && let Some(grouped) =
+                    DraftQMatMul::try_grouped(&[Arc::clone(&k_qt), Arc::clone(&v_qt)], device)?
+            {
+                let k_dim = k_qt.shape().dims2()?.0;
+                let v_dim = v_qt.shape().dims2()?.0;
+                drop(k_qt);
+                drop(v_qt);
+                DraftKvProj::Grouped {
+                    kv: grouped,
+                    k_dim,
+                    v_dim,
+                }
+            } else {
+                DraftKvProj::Separate {
+                    k: DraftQMatMul::from_qtensor(k_qt, device)?,
+                    v: DraftQMatMul::from_qtensor(v_qt, device)?,
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let kv = DraftKvProj::Separate {
+                k: DraftQMatMul::from_qtensor(k_qt, device)?,
+                v: DraftQMatMul::from_qtensor(v_qt, device)?,
+            };
+
+            let gate_qt = take_qtensor(&mut tensors, &format!("{prefix}.ffn_gate.weight"))?;
+            let up_qt = take_qtensor(&mut tensors, &format!("{prefix}.ffn_up.weight"))?;
+            #[cfg(target_os = "macos")]
+            let gate_up = if gate_qt.dtype() == up_qt.dtype()
+                && let Some(grouped) =
+                    DraftQMatMul::try_grouped(&[Arc::clone(&gate_qt), Arc::clone(&up_qt)], device)?
+            {
+                drop(gate_qt);
+                drop(up_qt);
+                DraftMlpGateUp::Grouped(grouped)
+            } else {
+                DraftMlpGateUp::Separate {
+                    gate: DraftQMatMul::from_qtensor(gate_qt, device)?,
+                    up: DraftQMatMul::from_qtensor(up_qt, device)?,
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let gate_up = DraftMlpGateUp::Separate {
+                gate: DraftQMatMul::from_qtensor(gate_qt, device)?,
+                up: DraftQMatMul::from_qtensor(up_qt, device)?,
+            };
+
             blocks.push(DraftBlock {
                 attn_norm: take_norm(
                     &mut tensors,
@@ -651,8 +970,7 @@ impl DFlash2Draft {
                     eps,
                 )?,
                 q: take_linear(&mut tensors, &format!("{prefix}.attn_q.weight"), device)?,
-                k: take_linear(&mut tensors, &format!("{prefix}.attn_k.weight"), device)?,
-                v: take_linear(&mut tensors, &format!("{prefix}.attn_v.weight"), device)?,
+                kv,
                 output: take_linear(
                     &mut tensors,
                     &format!("{prefix}.attn_output.weight"),
@@ -686,8 +1004,7 @@ impl DFlash2Draft {
                     eps,
                 )?,
                 mlp: DraftMlp {
-                    gate: take_linear(&mut tensors, &format!("{prefix}.ffn_gate.weight"), device)?,
-                    up: take_linear(&mut tensors, &format!("{prefix}.ffn_up.weight"), device)?,
+                    gate_up,
                     down: take_linear(&mut tensors, &format!("{prefix}.ffn_down.weight"), device)?,
                 },
                 ffn_conv: take_dynamic_conv(
@@ -844,16 +1161,20 @@ impl DFlash2Draft {
             blocks: vec![DraftBlock {
                 attn_norm: norm()?,
                 q: linear(64, 64)?,
-                k: linear(64, 64)?,
-                v: linear(64, 64)?,
+                kv: DraftKvProj::Separate {
+                    k: linear(64, 64)?,
+                    v: linear(64, 64)?,
+                },
                 output: linear(64, 64)?,
                 q_norm: norm()?,
                 k_norm: norm()?,
                 attn_conv: conv()?,
                 ffn_norm: norm()?,
                 mlp: DraftMlp {
-                    gate: linear(64, 64)?,
-                    up: linear(64, 64)?,
+                    gate_up: DraftMlpGateUp::Separate {
+                        gate: linear(64, 64)?,
+                        up: linear(64, 64)?,
+                    },
                     down: linear(64, 64)?,
                 },
                 ffn_conv: conv()?,
@@ -949,7 +1270,12 @@ impl DFlash2Draft {
                 .collect::<candle_core::Result<Vec<_>>>()?;
             let fused = Tensor::cat(&refs, 1)?.unsqueeze(0)?;
             drop(refs);
-            let fused = self.encoder_norm.forward(&self.fc.forward(&fused)?)?;
+            let projected = if len == 2 {
+                self.fc.forward_rows(&fused)?
+            } else {
+                self.fc.forward(&fused)?
+            };
+            let fused = self.encoder_norm.forward(&projected)?;
             for (layer, block) in self.blocks.iter().enumerate() {
                 let (k, v) = block.injected_kv(
                     &fused,
@@ -1013,9 +1339,17 @@ impl DFlash2Draft {
             &self.device,
         )?
         .reshape((1, block_size, self.hidden_size))?;
+        let mut carry_norm: Option<Tensor> = None;
         for (layer, block) in self.blocks.iter().enumerate() {
-            hidden = block.forward_noise(
+            let next_norm = self
+                .blocks
+                .get(layer + 1)
+                .map(|next| &next.attn_norm)
+                .or(Some(&self.output_norm));
+            let (next_hidden, next_normed) = block.forward_noise_with_norm(
                 &hidden,
+                carry_norm.as_ref(),
+                next_norm,
                 cache.layers[layer].as_ref(),
                 start_pos,
                 &self.rope_cos,
@@ -1024,10 +1358,17 @@ impl DFlash2Draft {
                 self.kv_heads,
                 self.head_dim,
             )?;
+            hidden = next_hidden;
+            carry_norm = next_normed;
         }
-        let hidden = self.output_norm.forward(&hidden)?;
-        let logits = self.output_logits(&hidden.squeeze(0)?)?;
-        self.select_path(anchor, &hidden, &logits, block_size)
+        let hidden = match carry_norm {
+            Some(normed) => normed,
+            None => self.output_norm.forward(&hidden)?,
+        };
+        // Anchor row 0 is never read by output_logits, top-k, or selector.
+        let draft_hidden = hidden.narrow(1, 1, block_size - 1)?.contiguous()?;
+        let logits = self.output_logits(&draft_hidden.squeeze(0)?)?;
+        self.select_path(anchor, &draft_hidden, &logits, block_size)
     }
 
     fn output_logits(&self, input: &Tensor) -> Result<Tensor> {
@@ -1050,11 +1391,15 @@ impl DFlash2Draft {
         logits: &Tensor,
         block_size: usize,
     ) -> Result<Vec<u32>> {
-        let logits = logits.contiguous()?;
-        anyhow::ensure!(
-            logits.dims2()?.0 == block_size,
-            "DFlash output row count changed"
-        );
+        let draft_rows = block_size - 1;
+        let (hidden, logits) = match logits.dims2()?.0 {
+            rows if rows == draft_rows => (hidden.clone(), logits.contiguous()?),
+            rows if rows == block_size => (
+                hidden.narrow(1, 1, draft_rows)?.contiguous()?,
+                logits.narrow(0, 1, draft_rows)?.contiguous()?,
+            ),
+            _ => anyhow::bail!("DFlash output row count changed"),
+        };
         #[cfg(target_os = "macos")]
         let metal_top_k = if self.device.is_metal() {
             // The validity check is deferred to the candidate read below,
@@ -1073,7 +1418,7 @@ impl DFlash2Draft {
             top_k
         } else {
             let rows = logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-            let mut candidate_ids = Vec::with_capacity(block_size * self.selector_top_k);
+            let mut candidate_ids = Vec::with_capacity(draft_rows * self.selector_top_k);
             let mut candidate_logits = Vec::with_capacity(candidate_ids.capacity());
             for (row_index, row) in rows.into_iter().enumerate() {
                 anyhow::ensure!(
@@ -1087,17 +1432,17 @@ impl DFlash2Draft {
             (
                 Tensor::from_vec(
                     candidate_ids,
-                    (block_size, self.selector_top_k),
+                    (draft_rows, self.selector_top_k),
                     &self.device,
                 )?,
                 Tensor::from_vec(
                     candidate_logits,
-                    (block_size, self.selector_top_k),
+                    (draft_rows, self.selector_top_k),
                     &self.device,
                 )?,
             )
         };
-        let selector_hidden = self.selector_hidden.forward(hidden)?.squeeze(0)?;
+        let selector_hidden = self.selector_hidden.forward(&hidden)?.squeeze(0)?;
         // One host read of the candidates serves the CPU table gathers below
         // and the deferred non-finite check from the Metal top-k.
         let candidate_rows = candidates.to_vec2::<u32>()?;
@@ -1112,21 +1457,67 @@ impl DFlash2Draft {
                     .collect::<Vec<u32>>()
             };
             let successor_ids =
-                Tensor::new(host_ids(1..block_size), &self.selector_successor_device)?;
-            let successors = self
-                .selector_successor
-                .embedding(&successor_ids)?
-                .to_device(&self.device)?;
+                Tensor::new(host_ids(0..draft_rows), &self.selector_successor_device)?;
+            let successors_local = self.selector_successor.embedding(&successor_ids)?;
             let mut predecessor_values = vec![anchor];
-            if block_size > 2 {
-                predecessor_values.extend(host_ids(1..block_size - 1));
+            if draft_rows > 1 {
+                predecessor_values.extend(host_ids(0..draft_rows - 1));
             }
             let predecessor_ids =
                 Tensor::new(predecessor_values, &self.selector_predecessor_device)?;
-            let predecessors = self
-                .selector_predecessor
-                .embedding(&predecessor_ids)?
-                .to_device(&self.device)?;
+            let predecessors_local = self.selector_predecessor.embedding(&predecessor_ids)?;
+            // When both selector tables live on CPU (e.g. Q4_K tables on Metal),
+            // reading the tiny completed unary + selector_hidden vectors and
+            // running the ~14K-FLOP path walk directly on CPU avoids uploading
+            // both tables back to Metal and eliminates a second GPU-CPU sync.
+            if self.selector_predecessor_device.is_cpu()
+                && self.selector_successor_device.is_cpu()
+                && selector_hidden.dtype() == DType::F32
+                && unary.dtype() == DType::F32
+            {
+                let rank = selector_hidden.dim(D::Minus1)?;
+                let hidden_flat = selector_hidden.flatten_all()?.to_vec1::<f32>()?;
+                let unary_flat = unary.flatten_all()?.to_vec1::<f32>()?;
+                let pred_flat = predecessors_local
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let succ_flat = successors_local
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let top_k = self.selector_top_k;
+                let mut selected = 0usize;
+                let mut result = Vec::with_capacity(draft_rows);
+                for position in 0..draft_rows {
+                    let pred_row = if position == 0 {
+                        0
+                    } else {
+                        1 + (position - 1) * top_k + selected
+                    };
+                    let pred_slice = &pred_flat[pred_row * rank..(pred_row + 1) * rank];
+                    let hidden_slice = &hidden_flat[position * rank..(position + 1) * rank];
+                    let mut best = 0usize;
+                    let mut best_score = f32::NEG_INFINITY;
+                    for candidate in 0..top_k {
+                        let succ_row = position * top_k + candidate;
+                        let succ_slice = &succ_flat[succ_row * rank..(succ_row + 1) * rank];
+                        let mut score = unary_flat[position * top_k + candidate];
+                        for column in 0..rank {
+                            score += pred_slice[column] * hidden_slice[column] * succ_slice[column];
+                        }
+                        if candidate == 0 || score > best_score {
+                            best_score = score;
+                            best = candidate;
+                        }
+                    }
+                    selected = best;
+                    result.push(candidate_rows[position][best]);
+                }
+                return Ok(result);
+            }
+            let successors = successors_local.to_device(&self.device)?;
+            let predecessors = predecessors_local.to_device(&self.device)?;
             if let Some(selected) = super::dflash2_selector_metal::try_select_path(
                 &selector_hidden,
                 &predecessors,
@@ -1139,8 +1530,8 @@ impl DFlash2Draft {
                 return selected.to_vec1::<u32>().map_err(Into::into);
             }
         }
-        let mut score_matrices = Vec::with_capacity(block_size - 1);
-        for position in 1..block_size {
+        let mut score_matrices = Vec::with_capacity(draft_rows);
+        for position in 0..draft_rows {
             let candidate_ids = candidates
                 .i(position)?
                 .contiguous()?
@@ -1149,7 +1540,7 @@ impl DFlash2Draft {
                 .selector_successor
                 .embedding(&candidate_ids)?
                 .to_device(&self.device)?;
-            let predecessor_ids = if position == 1 {
+            let predecessor_ids = if position == 0 {
                 Tensor::new(&[anchor], &self.selector_predecessor_device)?
             } else {
                 candidates
@@ -1165,17 +1556,17 @@ impl DFlash2Draft {
             let mut scores = conditioned
                 .matmul(&successors.transpose(0, 1)?)?
                 .broadcast_add(&unary.i(position)?)?;
-            if position == 1 {
+            if position == 0 {
                 scores = scores.broadcast_as((self.selector_top_k, self.selector_top_k))?;
             }
             score_matrices.push(scores.unsqueeze(0)?);
         }
 
-        let candidates = candidates.narrow(0, 1, block_size - 1)?.to_vec2::<u32>()?;
+        let candidates = candidates.to_vec2::<u32>()?;
         let scores = Tensor::cat(&score_matrices, 0)?.to_vec3::<f32>()?;
         let mut predecessor = 0usize;
-        let mut result = Vec::with_capacity(block_size - 1);
-        for position in 0..block_size - 1 {
+        let mut result = Vec::with_capacity(draft_rows);
+        for position in 0..draft_rows {
             let row = &scores[position][predecessor];
             let selected =
                 row.iter().enumerate().fold(
@@ -1254,6 +1645,18 @@ fn append_rolling_kv(
         v.dim(2)? == incoming,
         "DFlash rolling KV key/value lengths differ"
     );
+    #[cfg(target_os = "macos")]
+    if let Some(new_k) =
+        super::dflash2_conv_metal::try_append_rolling_kv_f16(cache.as_ref().map(|c| &c.k), k, keep)?
+        && let Some(new_v) = super::dflash2_conv_metal::try_append_rolling_kv_f16(
+            cache.as_ref().map(|c| &c.v),
+            v,
+            keep,
+        )?
+    {
+        *cache = Some(DraftKvCache { k: new_k, v: new_v });
+        return Ok(());
+    }
     let (mut k, mut v) = if incoming >= keep {
         // Incoming rows completely replace the rolling window; skip concatenating
         // old history only to discard it immediately.
@@ -1592,8 +1995,10 @@ mod tests {
         };
         let mut draft = DFlash2Draft::test_zero_draft(4, 2048)?;
         draft.fc = random(64, 128)?;
-        draft.blocks[0].k = random(64, 64)?;
-        draft.blocks[0].v = random(64, 64)?;
+        draft.blocks[0].kv = DraftKvProj::Separate {
+            k: random(64, 64)?,
+            v: random(64, 64)?,
+        };
         // A window shorter than the chunk: only its newest rows are kept.
         draft.sliding_window = 44;
         let retained = draft.sliding_window - draft.block_size;

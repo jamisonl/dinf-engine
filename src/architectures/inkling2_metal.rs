@@ -50,7 +50,7 @@ kernel void inkling_rms_pair(
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[2][32];
   device const float *xr = x + x_row(p, row) * p.hidden;
-  device const float *mr = m + row * p.hidden;
+  device const float *mr = m + major_row(p, row, (p.flags & 4u) != 0) * p.hidden;
   device float *o = out + major_row(p, row, (p.flags & 2u) != 0) * 2 * p.hidden;
   float sx = 0.0f;
   float sm = 0.0f;
@@ -112,9 +112,36 @@ kernel void inkling_rms_pair_half(
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[2][32];
   device const float *xr = x + x_row(p, row) * p.hidden;
-  device const float *mr = m + row * p.hidden;
+  device const float *mr = m + major_row(p, row, (p.flags & 4u) != 0) * p.hidden;
+  device half *o = out + major_row(p, row, (p.flags & 2u) != 0) * 2 * p.hidden;
   float sx = 0.0f;
   float sm = 0.0f;
+  if ((p.hidden & 3u) == 0u) {
+    const uint n4 = p.hidden >> 2;
+    device const float4 *x4 = (device const float4 *)xr;
+    device const float4 *m4 = (device const float4 *)mr;
+    device half4 *o4 = (device half4 *)o;
+    for (uint i = tid; i < n4; i += threads) {
+      const float4 xv = x4[i];
+      const float4 mv = m4[i];
+      sx += dot(xv, xv);
+      sm += dot(mv, mv);
+    }
+    sx = simd_sum(sx);
+    sm = simd_sum(sm);
+    if (lane == 0) { partial[0][sg] = sx; partial[1][sg] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tx = 0.0f;
+    float tm = 0.0f;
+    for (uint g = 0; g < (threads + 31) / 32; ++g) { tx += partial[0][g]; tm += partial[1][g]; }
+    const float ix = rsqrt(tx / float(p.hidden) + p.eps);
+    const float im = rsqrt(tm / float(p.hidden) + p.eps);
+    for (uint i = tid; i < n4; i += threads) {
+      o4[i] = half4(x4[i] * ix);
+      o4[n4 + i] = half4(m4[i] * im);
+    }
+    return;
+  }
   for (uint i = tid; i < p.hidden; i += threads) {
     const float xv = xr[i];
     const float mv = mr[i];
@@ -130,7 +157,6 @@ kernel void inkling_rms_pair_half(
   for (uint g = 0; g < (threads + 31) / 32; ++g) { tx += partial[0][g]; tm += partial[1][g]; }
   const float ix = rsqrt(tx / float(p.hidden) + p.eps);
   const float im = rsqrt(tm / float(p.hidden) + p.eps);
-  device half *o = out + major_row(p, row, (p.flags & 2u) != 0) * 2 * p.hidden;
   for (uint i = tid; i < p.hidden; i += threads) {
     o[i] = half(xr[i] * ix);
     o[p.hidden + i] = half(mr[i] * im);
@@ -597,21 +623,56 @@ inline void mix_token(thread const MixSources &src, device const float *queries,
   const bool major = (p.flags & 4u) != 0;
   if (vec4 && normed && Q <= 3 && p.hidden <= threads * 12) {
     const uint n4 = p.hidden >> 2;
-    float4 vals[Q][3];
+    float4 v0[Q];
+    float4 v1[Q];
+    float4 v2[Q];
     float squares[Q];
     #pragma unroll
-    for (uint q = 0; q < Q; ++q) { squares[q] = 0.0f; }
-    uint k = 0;
-    for (uint i = tid; i < n4; i += threads, ++k) {
+    for (uint q = 0; q < Q; ++q) {
+      squares[q] = 0.0f;
+      v0[q] = float4(0.0f);
+      v1[q] = float4(0.0f);
+      v2[q] = float4(0.0f);
+    }
+    const uint i0 = tid;
+    if (i0 < n4) {
       float4 values[S];
       #pragma unroll
-      for (uint s = 0; s < S; ++s) { values[s] = ((device const float4 *)src.row[s])[i]; }
+      for (uint s = 0; s < S; ++s) { values[s] = ((device const float4 *)src.row[s])[i0]; }
       #pragma unroll
       for (uint q = 0; q < Q; ++q) {
         float4 v = float4(0.0f);
         #pragma unroll
         for (uint s = 0; s < S; ++s) { v += scratch.weights[q][s] * values[s]; }
-        vals[q][k] = v;
+        v0[q] = v;
+        squares[q] += dot(v, v);
+      }
+    }
+    const uint i1 = tid + threads;
+    if (i1 < n4) {
+      float4 values[S];
+      #pragma unroll
+      for (uint s = 0; s < S; ++s) { values[s] = ((device const float4 *)src.row[s])[i1]; }
+      #pragma unroll
+      for (uint q = 0; q < Q; ++q) {
+        float4 v = float4(0.0f);
+        #pragma unroll
+        for (uint s = 0; s < S; ++s) { v += scratch.weights[q][s] * values[s]; }
+        v1[q] = v;
+        squares[q] += dot(v, v);
+      }
+    }
+    const uint i2 = tid + 2u * threads;
+    if (i2 < n4) {
+      float4 values[S];
+      #pragma unroll
+      for (uint s = 0; s < S; ++s) { values[s] = ((device const float4 *)src.row[s])[i2]; }
+      #pragma unroll
+      for (uint q = 0; q < Q; ++q) {
+        float4 v = float4(0.0f);
+        #pragma unroll
+        for (uint s = 0; s < S; ++s) { v += scratch.weights[q][s] * values[s]; }
+        v2[q] = v;
         squares[q] += dot(v, v);
       }
     }
@@ -627,15 +688,16 @@ inline void mix_token(thread const MixSources &src, device const float *queries,
       scratch.norm_inv[tid] = rsqrt(total / float(p.hidden) + p.norm_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    k = 0;
-    for (uint i = tid; i < n4; i += threads, ++k) {
-      #pragma unroll
-      for (uint q = 0; q < Q; ++q) {
-        const uint out_row = major ? q * p.tokens + token : token * Q + q;
-        const uint norm_row = (p.flags & 2u) != 0 ? 0 : q;
-        const float4 nw = ((device const float4 *)(norm + norm_row * p.hidden))[i];
-        ((device float4 *)(out + out_row * p.hidden))[i] = vals[q][k] * scratch.norm_inv[q] * nw;
-      }
+    #pragma unroll
+    for (uint q = 0; q < Q; ++q) {
+      const uint out_row = major ? q * p.tokens + token : token * Q + q;
+      const uint norm_row = (p.flags & 2u) != 0 ? 0 : q;
+      device const float4 *nw4 = (device const float4 *)(norm + norm_row * p.hidden);
+      device float4 *o4 = (device float4 *)(out + out_row * p.hidden);
+      const float inv = scratch.norm_inv[q];
+      if (i0 < n4) { o4[i0] = v0[q] * inv * nw4[i0]; }
+      if (i1 < n4) { o4[i1] = v1[q] * inv * nw4[i1]; }
+      if (i2 < n4) { o4[i2] = v2[q] * inv * nw4[i2]; }
     }
     return;
   }
@@ -783,6 +845,507 @@ template [[host_name("inkling_depth_mix_one_8_1")]] kernel decltype(inkling_dept
 template [[host_name("inkling_depth_mix_one_8_2")]] kernel decltype(inkling_depth_mix_one<8, 2>) inkling_depth_mix_one<8, 2>;
 template [[host_name("inkling_depth_mix_one_8_3")]] kernel decltype(inkling_depth_mix_one<8, 3>) inkling_depth_mix_one<8, 3>;
 template [[host_name("inkling_depth_mix_one_8_4")]] kernel decltype(inkling_depth_mix_one<8, 4>) inkling_depth_mix_one<8, 4>;
+
+struct LoopAttnPrep1Params {
+  uint hidden; uint s_m;
+  float mix_eps; float mix_scale; float norm_eps;
+};
+
+struct LoopMsgScratch {
+  float sums[8][20];
+  float weights[4][4];
+  float nsums[8][3];
+  float inv_m[3];
+};
+
+template <uint SM>
+inline void loop_msg_prep_tg1(
+    device const float4 *src0,
+    device const float4 *src1,
+    device const float4 *src2,
+    device const float4 *src3,
+    device const float4 *q_msg,
+    device float4 *mo4,
+    device float4 *j4,
+    constant LoopAttnPrep1Params &p,
+    threadgroup LoopMsgScratch &sc_tg,
+    uint tid, uint threads, uint lane, uint sg) {
+  device const float4 *src[4] = {src0, src1, src2, src3};
+  const uint n4 = p.hidden >> 2;
+  const uint nsg = (threads + 31u) >> 5;
+  const uint i0 = tid;
+  const uint i1 = tid + threads;
+  const uint i2 = tid + 2u * threads;
+  float s_sq[SM];
+  float s_dot[4][SM];
+  #pragma unroll
+  for (uint s = 0u; s < SM; ++s) {
+    s_sq[s] = 0.0f;
+    s_dot[0][s] = 0.0f; s_dot[1][s] = 0.0f; s_dot[2][s] = 0.0f; s_dot[3][s] = 0.0f;
+  }
+  for (uint i = tid; i < n4; i += threads) {
+    const float4 q0 = q_msg[0u * n4 + i];
+    const float4 q1 = q_msg[1u * n4 + i];
+    const float4 q2 = q_msg[2u * n4 + i];
+    const float4 q3 = q_msg[3u * n4 + i];
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      const float4 v = src[s][i];
+      s_sq[s] += dot(v, v);
+      s_dot[0][s] += dot(v, q0);
+      s_dot[1][s] += dot(v, q1);
+      s_dot[2][s] += dot(v, q2);
+      s_dot[3][s] += dot(v, q3);
+    }
+  }
+  #pragma unroll
+  for (uint s = 0u; s < SM; ++s) {
+    const float t = simd_sum(s_sq[s]);
+    if (lane == 0u) { sc_tg.sums[sg][s] = t; }
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+      const float d = simd_sum(s_dot[q][s]);
+      if (lane == 0u) { sc_tg.sums[sg][(q + 1u) * SM + s] = d; }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 4u) {
+    const uint q = tid;
+    float inv[SM];
+    float sc[SM];
+    float best = NEG_LARGE;
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      float sumsq = 0.0f;
+      float dt = 0.0f;
+      for (uint g = 0u; g < nsg; ++g) {
+        sumsq += sc_tg.sums[g][s];
+        dt += sc_tg.sums[g][(q + 1u) * SM + s];
+      }
+      inv[s] = rsqrt(sumsq / float(p.hidden) + p.mix_eps);
+      sc[s] = dt * inv[s] * p.mix_scale;
+      best = max(best, sc[s]);
+    }
+    float tot = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      sc[s] = exp(sc[s] - best);
+      tot += sc[s];
+    }
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) { sc_tg.weights[q][s] = sc[s] / tot * inv[s]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float4 v0[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+  float4 v1[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+  float4 v2[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+  float sq[3] = {0.0f, 0.0f, 0.0f};
+  if (i0 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      const float4 sv = src[s][i0];
+      #pragma unroll
+      for (uint q = 0u; q < 4u; ++q) { v0[q] += sc_tg.weights[q][s] * sv; }
+    }
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) { mo4[q * n4 + i0] = v0[q]; }
+    sq[0] += dot(v0[0], v0[0]); sq[1] += dot(v0[1], v0[1]); sq[2] += dot(v0[2], v0[2]);
+  }
+  if (i1 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      const float4 sv = src[s][i1];
+      #pragma unroll
+      for (uint q = 0u; q < 4u; ++q) { v1[q] += sc_tg.weights[q][s] * sv; }
+    }
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) { mo4[q * n4 + i1] = v1[q]; }
+    sq[0] += dot(v1[0], v1[0]); sq[1] += dot(v1[1], v1[1]); sq[2] += dot(v1[2], v1[2]);
+  }
+  if (i2 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SM; ++s) {
+      const float4 sv = src[s][i2];
+      #pragma unroll
+      for (uint q = 0u; q < 4u; ++q) { v2[q] += sc_tg.weights[q][s] * sv; }
+    }
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) { mo4[q * n4 + i2] = v2[q]; }
+    sq[0] += dot(v2[0], v2[0]); sq[1] += dot(v2[1], v2[1]); sq[2] += dot(v2[2], v2[2]);
+  }
+  #pragma unroll
+  for (uint g = 0u; g < 3u; ++g) {
+    const float t = simd_sum(sq[g]);
+    if (lane == 0u) { sc_tg.nsums[sg][g] = t; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 3u) {
+    float tot = 0.0f;
+    for (uint g = 0u; g < nsg; ++g) { tot += sc_tg.nsums[g][tid]; }
+    sc_tg.inv_m[tid] = rsqrt(tot / float(p.hidden) + p.norm_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (uint g = 0u; g < 3u; ++g) {
+    const float iv = sc_tg.inv_m[g];
+    const uint base = (g * 2u + 1u) * n4;
+    if (i0 < n4) { j4[base + i0] = v0[g] * iv; }
+    if (i1 < n4) { j4[base + i1] = v1[g] * iv; }
+    if (i2 < n4) { j4[base + i2] = v2[g] * iv; }
+  }
+}
+
+// Single-token fused loop attention prep in 2 parallel 256-thread TGs:
+// compile-time SX, QX, SM eliminate dynamic-index stack spills.
+template <uint SX, uint QX>
+kernel void inkling_loop_attn_prep_1(
+    device const float *bx0 [[buffer(0)]],
+    device const float *bx1 [[buffer(1)]],
+    device const float *bx2 [[buffer(2)]],
+    device const float *bx3 [[buffer(3)]],
+    device const float *bx4 [[buffer(4)]],
+    device const float *bx5 [[buffer(5)]],
+    device const float *bx6 [[buffer(6)]],
+    device const float *bx7 [[buffer(7)]],
+    device const float *q_attn [[buffer(8)]],
+    device const float *bm0 [[buffer(9)]],
+    device const float *bm1 [[buffer(10)]],
+    device const float *bm2 [[buffer(11)]],
+    device const float *bm3 [[buffer(12)]],
+    device const float *q_msg [[buffer(13)]],
+    device float *mixed_out [[buffer(14)]],
+    device float *msg_out [[buffer(15)]],
+    device float *qkv_joined [[buffer(16)]],
+    constant LoopAttnPrep1Params &p [[buffer(17)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (group == 0u) {
+    constexpr uint SLOTS = (QX + 1u) * SX;
+    threadgroup float sums[8][SLOTS];
+    threadgroup float weights[QX][SX];
+    threadgroup float nsums[8][QX];
+    threadgroup float inv_x[QX];
+    device const float4 *src[8] = {
+      (device const float4 *)bx0, (device const float4 *)bx1,
+      (device const float4 *)bx2, (device const float4 *)bx3,
+      (device const float4 *)bx4, (device const float4 *)bx5,
+      (device const float4 *)bx6, (device const float4 *)bx7
+    };
+    const uint n4 = p.hidden >> 2;
+    const uint nsg = (threads + 31u) >> 5;
+    const uint i0 = tid;
+    const uint i1 = tid + threads;
+    const uint i2 = tid + 2u * threads;
+    float s_sq[SX];
+    float s_dot[QX][SX];
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) {
+      s_sq[s] = 0.0f;
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) { s_dot[q][s] = 0.0f; }
+    }
+    for (uint i = tid; i < n4; i += threads) {
+      float4 qv[QX];
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) { qv[q] = ((device const float4 *)q_attn)[q * n4 + i]; }
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        const float4 v = src[s][i];
+        s_sq[s] += dot(v, v);
+        #pragma unroll
+        for (uint q = 0u; q < QX; ++q) { s_dot[q][s] += dot(v, qv[q]); }
+      }
+    }
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) {
+      const float t = simd_sum(s_sq[s]);
+      if (lane == 0u) { sums[sg][s] = t; }
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) {
+        const float d = simd_sum(s_dot[q][s]);
+        if (lane == 0u) { sums[sg][(q + 1u) * SX + s] = d; }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < QX) {
+      const uint q = tid;
+      float inv[SX];
+      float sc[SX];
+      float best = NEG_LARGE;
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        float sumsq = 0.0f;
+        float dt = 0.0f;
+        for (uint g = 0u; g < nsg; ++g) {
+          sumsq += sums[g][s];
+          dt += sums[g][(q + 1u) * SX + s];
+        }
+        inv[s] = rsqrt(sumsq / float(p.hidden) + p.mix_eps);
+        sc[s] = dt * inv[s] * p.mix_scale;
+        best = max(best, sc[s]);
+      }
+      float tot = 0.0f;
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        sc[s] = exp(sc[s] - best);
+        tot += sc[s];
+      }
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) { weights[q][s] = sc[s] / tot * inv[s]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 v0[QX], v1[QX], v2[QX];
+    float sq[QX];
+    #pragma unroll
+    for (uint q = 0u; q < QX; ++q) {
+      v0[q] = float4(0.0f); v1[q] = float4(0.0f); v2[q] = float4(0.0f); sq[q] = 0.0f;
+    }
+    if (i0 < n4) {
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        const float4 sv = src[s][i0];
+        #pragma unroll
+        for (uint q = 0u; q < QX; ++q) { v0[q] += weights[q][s] * sv; }
+      }
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) {
+        ((device float4 *)mixed_out)[q * n4 + i0] = v0[q];
+        sq[q] += dot(v0[q], v0[q]);
+      }
+    }
+    if (i1 < n4) {
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        const float4 sv = src[s][i1];
+        #pragma unroll
+        for (uint q = 0u; q < QX; ++q) { v1[q] += weights[q][s] * sv; }
+      }
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) {
+        ((device float4 *)mixed_out)[q * n4 + i1] = v1[q];
+        sq[q] += dot(v1[q], v1[q]);
+      }
+    }
+    if (i2 < n4) {
+      #pragma unroll
+      for (uint s = 0u; s < SX; ++s) {
+        const float4 sv = src[s][i2];
+        #pragma unroll
+        for (uint q = 0u; q < QX; ++q) { v2[q] += weights[q][s] * sv; }
+      }
+      #pragma unroll
+      for (uint q = 0u; q < QX; ++q) {
+        ((device float4 *)mixed_out)[q * n4 + i2] = v2[q];
+        sq[q] += dot(v2[q], v2[q]);
+      }
+    }
+    #pragma unroll
+    for (uint q = 0u; q < QX; ++q) {
+      const float t = simd_sum(sq[q]);
+      if (lane == 0u) { nsums[sg][q] = t; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < QX) {
+      float tot = 0.0f;
+      for (uint g = 0u; g < nsg; ++g) { tot += nsums[g][tid]; }
+      inv_x[tid] = rsqrt(tot / float(p.hidden) + p.norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float4 *j4 = (device float4 *)qkv_joined;
+    #pragma unroll
+    for (uint g = 0u; g < 3u; ++g) {
+      const uint q = QX == 1u ? 0u : g;
+      const float iv = inv_x[q];
+      const uint base = (g * 2u) * n4;
+      if (i0 < n4) { j4[base + i0] = v0[q] * iv; }
+      if (i1 < n4) { j4[base + i1] = v1[q] * iv; }
+      if (i2 < n4) { j4[base + i2] = v2[q] * iv; }
+    }
+    return;
+  }
+  threadgroup LoopMsgScratch msg_sc;
+  device const float4 *m0 = (device const float4 *)bm0;
+  device const float4 *m1 = (device const float4 *)bm1;
+  device const float4 *m2 = (device const float4 *)bm2;
+  device const float4 *m3 = (device const float4 *)bm3;
+  device const float4 *qm = (device const float4 *)q_msg;
+  device float4 *mo4 = (device float4 *)msg_out;
+  device float4 *j4 = (device float4 *)qkv_joined;
+  if (p.s_m == 2u) {
+    loop_msg_prep_tg1<2>(m0, m1, m2, m3, qm, mo4, j4, p, msg_sc, tid, threads, lane, sg);
+  } else if (p.s_m == 3u) {
+    loop_msg_prep_tg1<3>(m0, m1, m2, m3, qm, mo4, j4, p, msg_sc, tid, threads, lane, sg);
+  } else {
+    loop_msg_prep_tg1<4>(m0, m1, m2, m3, qm, mo4, j4, p, msg_sc, tid, threads, lane, sg);
+  }
+}
+
+template [[host_name("inkling_loop_attn_prep_1_2_1")]] kernel decltype(inkling_loop_attn_prep_1<2, 1>) inkling_loop_attn_prep_1<2, 1>;
+template [[host_name("inkling_loop_attn_prep_1_2_3")]] kernel decltype(inkling_loop_attn_prep_1<2, 3>) inkling_loop_attn_prep_1<2, 3>;
+template [[host_name("inkling_loop_attn_prep_1_3_1")]] kernel decltype(inkling_loop_attn_prep_1<3, 1>) inkling_loop_attn_prep_1<3, 1>;
+template [[host_name("inkling_loop_attn_prep_1_3_3")]] kernel decltype(inkling_loop_attn_prep_1<3, 3>) inkling_loop_attn_prep_1<3, 3>;
+template [[host_name("inkling_loop_attn_prep_1_4_1")]] kernel decltype(inkling_loop_attn_prep_1<4, 1>) inkling_loop_attn_prep_1<4, 1>;
+template [[host_name("inkling_loop_attn_prep_1_4_3")]] kernel decltype(inkling_loop_attn_prep_1<4, 3>) inkling_loop_attn_prep_1<4, 3>;
+template [[host_name("inkling_loop_attn_prep_1_5_1")]] kernel decltype(inkling_loop_attn_prep_1<5, 1>) inkling_loop_attn_prep_1<5, 1>;
+template [[host_name("inkling_loop_attn_prep_1_5_3")]] kernel decltype(inkling_loop_attn_prep_1<5, 3>) inkling_loop_attn_prep_1<5, 3>;
+template [[host_name("inkling_loop_attn_prep_1_6_1")]] kernel decltype(inkling_loop_attn_prep_1<6, 1>) inkling_loop_attn_prep_1<6, 1>;
+template [[host_name("inkling_loop_attn_prep_1_6_3")]] kernel decltype(inkling_loop_attn_prep_1<6, 3>) inkling_loop_attn_prep_1<6, 3>;
+template [[host_name("inkling_loop_attn_prep_1_7_1")]] kernel decltype(inkling_loop_attn_prep_1<7, 1>) inkling_loop_attn_prep_1<7, 1>;
+template [[host_name("inkling_loop_attn_prep_1_7_3")]] kernel decltype(inkling_loop_attn_prep_1<7, 3>) inkling_loop_attn_prep_1<7, 3>;
+template [[host_name("inkling_loop_attn_prep_1_8_1")]] kernel decltype(inkling_loop_attn_prep_1<8, 1>) inkling_loop_attn_prep_1<8, 1>;
+template [[host_name("inkling_loop_attn_prep_1_8_3")]] kernel decltype(inkling_loop_attn_prep_1<8, 3>) inkling_loop_attn_prep_1<8, 3>;
+
+struct DepthMixRmsPair1Params {
+  uint hidden;
+  float mix_eps; float mix_scale; float norm_eps;
+};
+
+// Single-token fused depth_mix(Q=1) + rms_pair(mixed, msg) for gated MoE input.
+template <uint SX>
+kernel void inkling_depth_mix_rms_pair_1(
+    device const float *bx0 [[buffer(0)]],
+    device const float *bx1 [[buffer(1)]],
+    device const float *bx2 [[buffer(2)]],
+    device const float *bx3 [[buffer(3)]],
+    device const float *bx4 [[buffer(4)]],
+    device const float *bx5 [[buffer(5)]],
+    device const float *bx6 [[buffer(6)]],
+    device const float *bx7 [[buffer(7)]],
+    device const float *q_moe [[buffer(8)]],
+    device const float *msg [[buffer(9)]],
+    device float *mixed_out [[buffer(10)]],
+    device float *joined_out [[buffer(11)]],
+    constant DepthMixRmsPair1Params &p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sums[8][2 * SX + 1];
+  threadgroup float weights[SX];
+  threadgroup float nsums[8];
+  threadgroup float inv_xm[2];
+  device const float4 *src[8] = {
+    (device const float4 *)bx0, (device const float4 *)bx1,
+    (device const float4 *)bx2, (device const float4 *)bx3,
+    (device const float4 *)bx4, (device const float4 *)bx5,
+    (device const float4 *)bx6, (device const float4 *)bx7
+  };
+  const uint n4 = p.hidden >> 2;
+  const uint nsg = (threads + 31u) >> 5;
+  const uint i0 = tid;
+  const uint i1 = tid + threads;
+  const uint i2 = tid + 2u * threads;
+  float s_sq[SX];
+  float s_dot[SX];
+  #pragma unroll
+  for (uint s = 0u; s < SX; ++s) { s_sq[s] = 0.0f; s_dot[s] = 0.0f; }
+  device const float4 *m4 = (device const float4 *)msg;
+  const float4 m0 = i0 < n4 ? m4[i0] : float4(0.0f);
+  const float4 m1 = i1 < n4 ? m4[i1] : float4(0.0f);
+  const float4 m2 = i2 < n4 ? m4[i2] : float4(0.0f);
+  const float m_sq = dot(m0, m0) + dot(m1, m1) + dot(m2, m2);
+  for (uint i = tid; i < n4; i += threads) {
+    const float4 qv = ((device const float4 *)q_moe)[i];
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) {
+      const float4 v = src[s][i];
+      s_sq[s] += dot(v, v);
+      s_dot[s] += dot(v, qv);
+    }
+  }
+  #pragma unroll
+  for (uint s = 0u; s < SX; ++s) {
+    const float t = simd_sum(s_sq[s]);
+    const float d = simd_sum(s_dot[s]);
+    if (lane == 0u) {
+      sums[sg][s] = t;
+      sums[sg][SX + s] = d;
+    }
+  }
+  {
+    const float mt = simd_sum(m_sq);
+    if (lane == 0u) { sums[sg][2u * SX] = mt; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float inv[SX];
+    float sc[SX];
+    float best = NEG_LARGE;
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) {
+      float sumsq = 0.0f;
+      float dt = 0.0f;
+      for (uint g = 0u; g < nsg; ++g) {
+        sumsq += sums[g][s];
+        dt += sums[g][SX + s];
+      }
+      inv[s] = rsqrt(sumsq / float(p.hidden) + p.mix_eps);
+      sc[s] = dt * inv[s] * p.mix_scale;
+      best = max(best, sc[s]);
+    }
+    float tot = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) {
+      sc[s] = exp(sc[s] - best);
+      tot += sc[s];
+    }
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) { weights[s] = sc[s] / tot * inv[s]; }
+    float mtot = 0.0f;
+    for (uint g = 0u; g < nsg; ++g) { mtot += sums[g][2u * SX]; }
+    inv_xm[1] = rsqrt(mtot / float(p.hidden) + p.norm_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float4 v0 = float4(0.0f), v1 = float4(0.0f), v2 = float4(0.0f);
+  float x_sq = 0.0f;
+  device float4 *mo4 = (device float4 *)mixed_out;
+  if (i0 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) { v0 += weights[s] * src[s][i0]; }
+    mo4[i0] = v0;
+    x_sq += dot(v0, v0);
+  }
+  if (i1 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) { v1 += weights[s] * src[s][i1]; }
+    mo4[i1] = v1;
+    x_sq += dot(v1, v1);
+  }
+  if (i2 < n4) {
+    #pragma unroll
+    for (uint s = 0u; s < SX; ++s) { v2 += weights[s] * src[s][i2]; }
+    mo4[i2] = v2;
+    x_sq += dot(v2, v2);
+  }
+  {
+    const float xt = simd_sum(x_sq);
+    if (lane == 0u) { nsums[sg] = xt; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float xtot = 0.0f;
+    for (uint g = 0u; g < nsg; ++g) { xtot += nsums[g]; }
+    inv_xm[0] = rsqrt(xtot / float(p.hidden) + p.norm_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float ix = inv_xm[0];
+  const float im = inv_xm[1];
+  device float4 *j4 = (device float4 *)joined_out;
+  if (i0 < n4) { j4[i0] = v0 * ix; j4[n4 + i0] = m0 * im; }
+  if (i1 < n4) { j4[i1] = v1 * ix; j4[n4 + i1] = m1 * im; }
+  if (i2 < n4) { j4[i2] = v2 * ix; j4[n4 + i2] = m2 * im; }
+}
+
+template [[host_name("inkling_depth_mix_rms_pair_1_2")]] kernel decltype(inkling_depth_mix_rms_pair_1<2>) inkling_depth_mix_rms_pair_1<2>;
+template [[host_name("inkling_depth_mix_rms_pair_1_3")]] kernel decltype(inkling_depth_mix_rms_pair_1<3>) inkling_depth_mix_rms_pair_1<3>;
+template [[host_name("inkling_depth_mix_rms_pair_1_4")]] kernel decltype(inkling_depth_mix_rms_pair_1<4>) inkling_depth_mix_rms_pair_1<4>;
+template [[host_name("inkling_depth_mix_rms_pair_1_5")]] kernel decltype(inkling_depth_mix_rms_pair_1<5>) inkling_depth_mix_rms_pair_1<5>;
+template [[host_name("inkling_depth_mix_rms_pair_1_6")]] kernel decltype(inkling_depth_mix_rms_pair_1<6>) inkling_depth_mix_rms_pair_1<6>;
+template [[host_name("inkling_depth_mix_rms_pair_1_7")]] kernel decltype(inkling_depth_mix_rms_pair_1<7>) inkling_depth_mix_rms_pair_1<7>;
+template [[host_name("inkling_depth_mix_rms_pair_1_8")]] kernel decltype(inkling_depth_mix_rms_pair_1<8>) inkling_depth_mix_rms_pair_1<8>;
 
 struct KvFinishParams {
   uint tokens; uint heads; uint dim; uint width;
@@ -958,8 +1521,215 @@ kernel void inkling_query_prep(
 
 template [[host_name("inkling_query_prep_16")]] kernel decltype(inkling_query_prep<16, float>) inkling_query_prep<16, float>;
 template [[host_name("inkling_query_prep_32")]] kernel decltype(inkling_query_prep<32, float>) inkling_query_prep<32, float>;
-template [[host_name("inkling_query_prep_16_f16")]] kernel decltype(inkling_query_prep<16, half>) inkling_query_prep<16, half>;
-template [[host_name("inkling_query_prep_32_f16")]] kernel decltype(inkling_query_prep<32, half>) inkling_query_prep<32, half>;
+
+struct QueryPrepRelParams {
+  uint tokens; uint heads; uint dim; uint rel;
+  uint x_stride; uint q_offset; uint rel_offset; uint sink_offset;
+  float q_clip; float rel_clip; float q_post; uint flags;
+};
+
+// Prompt query prep for FlashAttention with on-the-fly relative bias:
+// emits F16 queries [tokens, heads, dim], F16 clipped relative coefficients
+// [tokens, heads, R] (zero-padded past p.rel), and F32 sinks [tokens, heads],
+// avoiding materializing the [tokens, heads, extent + 2] bias table.
+template <uint R>
+kernel void inkling_query_prep_rel_f16(
+    device const float *x [[buffer(0)]],
+    device const float *q_scale [[buffer(1)]],
+    device const float *rel_scale [[buffer(2)]],
+    device const float *token_scale [[buffer(3)]],
+    device half *q_out [[buffer(4)]],
+    device half *rel_out [[buffer(5)]],
+    device float *sinks_out [[buffer(6)]],
+    constant QueryPrepRelParams &p [[buffer(7)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint head = group.x;
+  const uint token = group.y * QUERY_PREP_TOKENS + sg;
+  if (sg >= QUERY_PREP_TOKENS || token >= p.tokens) { return; }
+  device const float *row = x + ulong(token) * p.x_stride;
+  const float ts = (p.flags & 1u) != 0 ? token_scale[token] : 1.0f;
+
+  float r = 0.0f;
+  if (lane < p.rel) {
+    r = row[p.rel_offset + head * p.rel + lane] * rel_scale[head * p.rel + lane];
+  }
+  const float rel_factor = min(p.rel_clip / (sqrt(simd_sum(r * r)) + 1.0e-6f), 1.0f) * ts;
+  if (lane < R) {
+    rel_out[(ulong(token) * p.heads + head) * R + lane] = (lane < p.rel) ? half(r * rel_factor) : 0.0h;
+  }
+  if (lane == 0) {
+    sinks_out[ulong(token) * p.heads + head] = row[p.sink_offset + head];
+  }
+
+  if (p.dim == 128u) {
+    float v[4];
+    float sumsq = 0.0f;
+    device const float *xq = row + p.q_offset + head * 128u;
+    device const float *qs = q_scale + head * 128u;
+    for (uint i = 0; i < 4u; ++i) {
+      const uint d = lane + i * 32u;
+      v[i] = xq[d] * qs[d];
+      sumsq += v[i] * v[i];
+    }
+    const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+    device half *qo = q_out + (ulong(token) * p.heads + head) * 128u;
+    for (uint i = 0; i < 4u; ++i) {
+      qo[lane + i * 32u] = half(v[i] * factor);
+    }
+  } else {
+    float sumsq = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+      const float v = row[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+      sumsq += v * v;
+    }
+    const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+    for (uint d = lane; d < p.dim; d += 32u) {
+      const float v = row[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+      q_out[(ulong(token) * p.heads + head) * p.dim + d] = half(v * factor);
+    }
+  }
+}
+
+template [[host_name("inkling_query_prep_rel_16_f16")]] kernel decltype(inkling_query_prep_rel_f16<16>) inkling_query_prep_rel_f16<16>;
+template [[host_name("inkling_query_prep_rel_32_f16")]] kernel decltype(inkling_query_prep_rel_f16<32>) inkling_query_prep_rel_f16<32>;
+
+struct QkvPrep1Params {
+  uint heads; uint kv_heads; uint dim; uint rel; uint extent;
+  uint q_offset; uint rel_offset; uint sink_offset;
+  float q_clip; float rel_clip; float q_post; uint q_flags; uint first_position;
+  uint bias_slices;
+  uint width; float kv_scale; float kv_clip; float kv_eps; uint kv_flags;
+  uint capacity; uint cache_row;
+};
+
+// Single-token fused query_prep + kv_finish in one launch:
+// (heads * bias_slices) query TGs (1 bias slice of 256 cols per TG, slice 0
+// also computes q_out + sink) + (2 * kv_heads) KV TGs.
+template <uint R>
+kernel void inkling_qkv_prep_1(
+    device const float *qs [[buffer(0)]],
+    device const float *q_scale [[buffer(1)]],
+    device const float *rel_scale [[buffer(2)]],
+    device const float *token_scale [[buffer(3)]],
+    device const float *basis [[buffer(4)]],
+    device const float *k_in [[buffer(5)]],
+    device const float *v_in [[buffer(6)]],
+    device const float *k_past [[buffer(7)]],
+    device const float *v_past [[buffer(8)]],
+    device const float *k_weight [[buffer(9)]],
+    device const float *v_weight [[buffer(10)]],
+    device const float *k_taps [[buffer(11)]],
+    device const float *v_taps [[buffer(12)]],
+    device float *q_out [[buffer(13)]],
+    device float *bias [[buffer(14)]],
+    device float *kv_state [[buffer(15)]],
+    device half *k_cache [[buffer(16)]],
+    device half *v_cache [[buffer(17)]],
+    constant QkvPrep1Params &p [[buffer(18)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint q_groups = p.heads * p.bias_slices;
+  if (group < q_groups) {
+    threadgroup float rel_tg[R];
+    const uint head = group / p.bias_slices;
+    const uint slice = group % p.bias_slices;
+    const float ts = (p.q_flags & 1u) != 0u ? token_scale[0] : 1.0f;
+    if (sg == 0u) {
+      float r = 0.0f;
+      if (lane < p.rel) {
+        r = qs[p.rel_offset + head * p.rel + lane] * rel_scale[head * p.rel + lane];
+      }
+      const float norm = sqrt(simd_sum(r * r));
+      if (lane < R) {
+        rel_tg[lane] = r * min(p.rel_clip / (norm + 1.0e-6f), 1.0f) * ts;
+      }
+    } else if (sg == 1u && slice == 0u) {
+      float sumsq = 0.0f;
+      for (uint d = lane; d < p.dim; d += 32u) {
+        const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+        sumsq += v * v;
+      }
+      const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+      for (uint d = lane; d < p.dim; d += 32u) {
+        const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+        q_out[head * p.dim + d] = v * factor;
+      }
+      if (lane == 0u) {
+        bias[head * (p.extent + 2u) + p.extent + 1u] = qs[p.sink_offset + head];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = slice * threads + tid;
+    if (e <= min(p.extent, p.first_position)) {
+      const uint bstride = p.extent + 1u;
+      float a = 0.0f;
+      #pragma unroll
+      for (uint r = 0u; r < R; ++r) {
+        if (r < p.rel) { a += rel_tg[r] * basis[r * bstride + e]; }
+      }
+      bias[head * (p.extent + 2u) + e] = a;
+    }
+    return;
+  }
+  const uint kv_idx = group - q_groups;
+  const uint which = kv_idx >= p.kv_heads ? 1u : 0u;
+  const uint kv_head = which != 0u ? (kv_idx - p.kv_heads) : kv_idx;
+  const bool is_v = which == 1u;
+  const uint channels = p.kv_heads * p.dim;
+  const uint history = p.width - 1u;
+  const bool has_past = (p.kv_flags & 2u) != 0u;
+  device const float *x = is_v ? v_in : k_in;
+  device const float *past = is_v ? v_past : k_past;
+  device const float *weight = is_v ? v_weight : k_weight;
+  device const float *taps = is_v ? v_taps : k_taps;
+  threadgroup float partial[32];
+  float acc = 0.0f;
+  if (tid < p.dim) {
+    const uint c = kv_head * p.dim + tid;
+    const float curr = x[c];
+    for (uint r = 0u; r < history; ++r) {
+      const float sv = (r + 1u < history)
+          ? (has_past ? past[(r + 1u) * channels + c] : 0.0f)
+          : curr;
+      kv_state[(which * history + r) * channels + c] = sv;
+    }
+    acc = curr;
+    for (uint j = 0u; j < history; ++j) {
+      const float h = has_past ? past[j * channels + c] : 0.0f;
+      acc += weight[c * p.width + j] * h;
+    }
+    acc += weight[c * p.width + history] * curr;
+    if ((p.kv_flags & 1u) != 0u) {
+      device const float *trow = taps + kv_head * p.width;
+      acc += trow[0] * curr;
+      for (uint lag = 1u; lag < p.width; ++lag) {
+        const float h = has_past ? past[(history - lag) * channels + c] : 0.0f;
+        acc += trow[lag] * h;
+      }
+    }
+    acc *= p.kv_scale;
+  }
+  const float sumsq = simd_sum(acc * acc);
+  if (lane == 0u) { partial[sg] = sumsq; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  const uint used_sg = (p.dim + 31u) / 32u;
+  for (uint g = 0u; g < used_sg; ++g) { total += partial[g]; }
+  const float factor = is_v ? rsqrt(total / float(p.dim) + p.kv_eps)
+                            : min(p.kv_clip / (sqrt(total) + 1.0e-6f), 1.0f);
+  if (tid < p.dim) {
+    device half *cache = is_v ? v_cache : k_cache;
+    cache[(kv_head * p.capacity + p.cache_row) * p.dim + tid] = half(acc * factor);
+  }
+}
+
+template [[host_name("inkling_qkv_prep_1_16")]] kernel decltype(inkling_qkv_prep_1<16>) inkling_qkv_prep_1<16>;
+template [[host_name("inkling_qkv_prep_1_32")]] kernel decltype(inkling_qkv_prep_1<32>) inkling_qkv_prep_1<32>;
 
 struct SoftcapParams { uint count; float cap; };
 
@@ -1033,6 +1803,61 @@ kernel void inkling_post_conv(
   out[t * p.channels + c] = acc;
 }
 
+// Vectorized float4 static post_conv + optional residual (no route sum, width == 4).
+kernel void inkling_post_conv_v4(
+    device const float *x [[buffer(0)]],
+    device const float *route_weights [[buffer(1)]],
+    device const float *past [[buffer(2)]],
+    device const float *weight [[buffer(3)]],
+    device const float *residual [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    device float *state [[buffer(6)]],
+    device float *raw_out [[buffer(7)]],
+    constant PostConvParams &p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint n4 = p.channels >> 2;
+  const uint history = 3u;
+  if (gid >= (p.tokens + history) * n4) { return; }
+  const uint t = gid / n4;
+  const uint c4 = gid - t * n4;
+  const uint c = c4 << 2;
+  const uint s4 = p.x_stride >> 2;
+  const bool has_past = (p.flags & 4u) != 0u;
+  device const float4 *x4 = (device const float4 *)x;
+  device const float4 *past4 = (device const float4 *)past;
+  if (t >= p.tokens) {
+    const uint r = t - p.tokens;
+    const uint row = p.tokens + r;
+    const float4 v = row < history
+        ? (has_past ? past4[row * n4 + c4] : float4(0.0f))
+        : x4[(row - history) * s4 + c4];
+    ((device float4 *)state)[r * n4 + c4] = v;
+    return;
+  }
+  const float4 h3 = x4[t * s4 + c4];
+  if ((p.flags & 8u) != 0u) {
+    ((device float4 *)raw_out)[t * n4 + c4] = h3;
+  }
+  const float4 h0 = t >= 3u ? x4[(t - 3u) * s4 + c4] : (has_past ? past4[t * n4 + c4] : float4(0.0f));
+  const float4 h1 = t >= 2u ? x4[(t - 2u) * s4 + c4] : (has_past ? past4[(t + 1u) * n4 + c4] : float4(0.0f));
+  const float4 h2 = t >= 1u ? x4[(t - 1u) * s4 + c4] : (has_past ? past4[(t + 2u) * n4 + c4] : float4(0.0f));
+  // weight is [channels, 4]: load 4 channels' 4 taps cleanly.
+  device const float4 *w4 = (device const float4 *)(weight + c * 4u);
+  const float4 wc0 = w4[0];
+  const float4 wc1 = w4[1];
+  const float4 wc2 = w4[2];
+  const float4 wc3 = w4[3];
+  const float4 wt0 = float4(wc0.x, wc1.x, wc2.x, wc3.x);
+  const float4 wt1 = float4(wc0.y, wc1.y, wc2.y, wc3.y);
+  const float4 wt2 = float4(wc0.z, wc1.z, wc2.z, wc3.z);
+  const float4 wt3 = float4(wc0.w, wc1.w, wc2.w, wc3.w);
+  float4 acc = (h3 + wt0 * h0 + wt1 * h1 + wt2 * h2 + wt3 * h3) * p.scale;
+  if ((p.flags & 2u) != 0u) {
+    acc += ((device const float4 *)residual)[t * n4 + c4];
+  }
+  ((device float4 *)out)[t * n4 + c4] = acc;
+}
+
 struct ConvRollbackParams {
   uint kept;
   uint history;
@@ -1101,12 +1926,49 @@ kernel void inkling_gate_combine_norm_t(
   const uint token = row / p.groups;
   const uint fg_row = (p.flags & 1u) != 0 ? group * tokens + token : row;
   const uint out_row = (p.flags & 2u) != 0 ? group * tokens + token : row;
+  const uint m_row = (p.flags & 4u) != 0 ? group * tokens + token : row;
   const uint x_row = p.x_groups == p.groups ? row : token * p.x_groups;
   device const FgT *f = fg + fg_row * 2 * p.hidden;
   device const float *xr = x + x_row * p.hidden;
-  device const float *mr = m + row * p.hidden;
+  device const float *mr = m + m_row * p.hidden;
   device float *o = out + out_row * p.hidden;
   float sumsq = 0.0f;
+  if ((p.hidden & 3u) == 0u && p.hidden <= threads * 12u) {
+    const uint n4 = p.hidden >> 2;
+    device const vec<FgT, 4> *f4 = (device const vec<FgT, 4> *)f;
+    device const float4 *x4 = (device const float4 *)xr;
+    device const float4 *m4 = (device const float4 *)mr;
+    device float4 *o4 = (device float4 *)o;
+    float4 v0 = float4(0.0f);
+    float4 v1 = float4(0.0f);
+    float4 v2 = float4(0.0f);
+    const uint i0 = tid;
+    if (i0 < n4) {
+      v0 = (1.0f - tanh(float4(f4[i0]))) * x4[i0] + tanh(float4(f4[n4 + i0])) * m4[i0];
+      sumsq += dot(v0, v0);
+    }
+    const uint i1 = tid + threads;
+    if (i1 < n4) {
+      v1 = (1.0f - tanh(float4(f4[i1]))) * x4[i1] + tanh(float4(f4[n4 + i1])) * m4[i1];
+      sumsq += dot(v1, v1);
+    }
+    const uint i2 = tid + 2u * threads;
+    if (i2 < n4) {
+      v2 = (1.0f - tanh(float4(f4[i2]))) * x4[i2] + tanh(float4(f4[n4 + i2])) * m4[i2];
+      sumsq += dot(v2, v2);
+    }
+    sumsq = simd_sum(sumsq);
+    if (lane == 0) { partial[sg] = sumsq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < (threads + 31) / 32; ++g) { total += partial[g]; }
+    const float inv = rsqrt(total / float(p.hidden) + p.eps);
+    device const float4 *w4 = (device const float4 *)(weight + (group % p.weight_rows) * p.hidden);
+    if (i0 < n4) { o4[i0] = v0 * inv * w4[i0]; }
+    if (i1 < n4) { o4[i1] = v1 * inv * w4[i1]; }
+    if (i2 < n4) { o4[i2] = v2 * inv * w4[i2]; }
+    return;
+  }
   if ((p.hidden & 3u) == 0u && p.hidden <= threads * 24u) {
     const uint n4 = p.hidden >> 2;
     device const vec<FgT, 4> *f4 = (device const vec<FgT, 4> *)f;
@@ -1370,21 +2232,24 @@ struct Bf16MvManyParams {
   uint in_dim;
   uint out0; uint out1; uint out2;
   uint tiles0; uint tiles01;
+  uint sumsq_len; float rms_eps;
 };
 
 // Up to three single-token BF16 projections of the same input width in one
 // dispatch, eliminating per-projection launch barriers for Q/K/V.
-kernel void inkling_bf16_matvec_many(
+template <bool HAS_RMS>
+kernel void inkling_bf16_matvec_many_t(
     device const bfloat *w0 [[buffer(0)]],
     device const float *x0 [[buffer(1)]],
     device const bfloat *w1 [[buffer(2)]],
     device const float *x1 [[buffer(3)]],
     device const bfloat *w2 [[buffer(4)]],
     device const float *x2 [[buffer(5)]],
-    device float *y0 [[buffer(6)]],
-    device float *y1 [[buffer(7)]],
-    device float *y2 [[buffer(8)]],
-    constant Bf16MvManyParams &p [[buffer(9)]],
+    device const float *part_sumsq [[buffer(6)]],
+    device float *y0 [[buffer(7)]],
+    device float *y1 [[buffer(8)]],
+    device float *y2 [[buffer(9)]],
+    constant Bf16MvManyParams &p [[buffer(10)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -1430,15 +2295,28 @@ kernel void inkling_bf16_matvec_many(
       }
     }
   }
+  float inv_rms = 1.0f;
+  if (HAS_RMS) {
+    const uint proj_idx = group.x < p.tiles0 ? 0u : (group.x < p.tiles01 ? 1u : 2u);
+    device const float *ps = part_sumsq + ulong(proj_idx) * p.sumsq_len;
+    float ss = 0.0f;
+    for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += ps[k]; }
+    inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+  }
   #pragma unroll
   for (uint r = 0; r < R; ++r) {
     const uint o = first + r;
     const float total = simd_sum(sums[r]);
     if (lane == 0 && o < out_dim) {
-      y[o] = total;
+      y[o] = HAS_RMS ? (total * inv_rms) : total;
     }
   }
 }
+
+template [[host_name("inkling_bf16_matvec_many")]]
+kernel decltype(inkling_bf16_matvec_many_t<false>) inkling_bf16_matvec_many_t<false>;
+template [[host_name("inkling_bf16_matvec_many_rms")]]
+kernel decltype(inkling_bf16_matvec_many_t<true>) inkling_bf16_matvec_many_t<true>;
 
 inline float q4_0_half_dot(device const uchar *blk, float sumy, thread const float *yl, uint il) {
   const float d = float(*(device const half *)blk);
@@ -1462,7 +2340,8 @@ inline void q4_0_run_half_sg(
     uint in_dim,
     uint out_dim,
     uint first_row,
-    ushort sub) {
+    ushort sub,
+    float inv_rms) {
   const uint nb = in_dim >> 5;
   const uint ix = sub >> 1;
   const uint il = (sub & 1u) << 3;
@@ -1497,8 +2376,8 @@ inline void q4_0_run_half_sg(
   s1 += simd_shuffle_xor(s1, 2);
   s1 += simd_shuffle_xor(s1, 1);
   if (sub == 0) {
-    if (first_row + 0u < out_dim) { y[first_row + 0u] = s0; }
-    if (first_row + 1u < out_dim) { y[first_row + 1u] = s1; }
+    if (first_row + 0u < out_dim) { y[first_row + 0u] = s0 * inv_rms; }
+    if (first_row + 1u < out_dim) { y[first_row + 1u] = s1 * inv_rms; }
   }
 }
 
@@ -1516,22 +2395,24 @@ kernel void inkling_q4_0_matvec_1(
   const ushort sub = lane & 15u;
   const uint half_sg = lane >> 4;
   const uint first_row = (group.x * 2u + simd) * 4u + half_sg * 2u;
-  q4_0_run_half_sg(w, x, y, p.in_dim, p.out_dim, first_row, sub);
+  q4_0_run_half_sg(w, x, y, p.in_dim, p.out_dim, first_row, sub, 1.0f);
 }
 
 // Up to three single-token Q4_0 projections of the same input width in one
 // dispatch (8 rows/TG, 16 lanes per 2 rows).
-kernel void inkling_q4_0_matvec_many(
+template <bool HAS_RMS>
+kernel void inkling_q4_0_matvec_many_t(
     device const uchar *w0 [[buffer(0)]],
     device const float *x0 [[buffer(1)]],
     device const uchar *w1 [[buffer(2)]],
     device const float *x1 [[buffer(3)]],
     device const uchar *w2 [[buffer(4)]],
     device const float *x2 [[buffer(5)]],
-    device float *y0 [[buffer(6)]],
-    device float *y1 [[buffer(7)]],
-    device float *y2 [[buffer(8)]],
-    constant Bf16MvManyParams &p [[buffer(9)]],
+    device const float *part_sumsq [[buffer(6)]],
+    device float *y0 [[buffer(7)]],
+    device float *y1 [[buffer(8)]],
+    device float *y2 [[buffer(9)]],
+    constant Bf16MvManyParams &p [[buffer(10)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -1547,11 +2428,24 @@ kernel void inkling_q4_0_matvec_many(
   } else {
     w = w2; x = x2; y = y2; out_dim = p.out2; tile = group.x - p.tiles01;
   }
+  float inv_rms = 1.0f;
+  if (HAS_RMS) {
+    const uint proj_idx = group.x < p.tiles0 ? 0u : (group.x < p.tiles01 ? 1u : 2u);
+    device const float *ps = part_sumsq + ulong(proj_idx) * p.sumsq_len;
+    float ss = 0.0f;
+    for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += ps[k]; }
+    inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+  }
   const ushort sub = lane & 15u;
   const uint half_sg = lane >> 4;
   const uint first_row = (tile * 2u + simd) * 4u + half_sg * 2u;
-  q4_0_run_half_sg(w, x, y, p.in_dim, out_dim, first_row, sub);
+  q4_0_run_half_sg(w, x, y, p.in_dim, out_dim, first_row, sub, inv_rms);
 }
+
+template [[host_name("inkling_q4_0_matvec_many")]]
+kernel decltype(inkling_q4_0_matvec_many_t<false>) inkling_q4_0_matvec_many_t<false>;
+template [[host_name("inkling_q4_0_matvec_many_rms")]]
+kernel decltype(inkling_q4_0_matvec_many_t<true>) inkling_q4_0_matvec_many_t<true>;
 
 struct MvPostConv1Params {
   uint in_dim; uint out_dim; uint width; uint has_past; uint has_residual; float conv_scale;
@@ -1640,6 +2534,8 @@ kernel void inkling_q4_0_matvec_post_conv_1(
 }
 
 // Single-token fused BF16 out_proj + static post_conv + optional residual.
+// 2 rows/simdgroup * 2 simdgroups = 4 rows/TG (576 TGs on out_dim=2304 for full
+// 40-core saturation) with hoisted row pointers and 16-weight unroll on in_dim%512==0.
 kernel void inkling_bf16_matvec_post_conv_1(
     device const bfloat *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -1652,42 +2548,63 @@ kernel void inkling_bf16_matvec_post_conv_1(
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr uint R = 4;
+  constexpr uint R = 2;
   constexpr uint NSG = 2;
   const uint first = (group.x * NSG + simd) * R;
-  float sums[R] = {};
-  if ((p.in_dim & 255u) == 0u) {
+  device const bfloat *w0 = first < p.out_dim ? w + ulong(first) * p.in_dim : w;
+  device const bfloat *w1 = first + 1u < p.out_dim ? w + ulong(first + 1u) * p.in_dim : w;
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  if ((p.in_dim & 511u) == 0u) {
+    for (uint i = lane * 16u; i < p.in_dim; i += 512u) {
+      device const float4 *x4 = (device const float4 *)(x + i);
+      const float4 xv0 = x4[0];
+      const float4 xv1 = x4[1];
+      const float4 xv2 = x4[2];
+      const float4 xv3 = x4[3];
+      if (first < p.out_dim) {
+        device const bfloat4 *b0 = (device const bfloat4 *)(w0 + i);
+        s0 += dot(float4(b0[0]), xv0) + dot(float4(b0[1]), xv1)
+            + dot(float4(b0[2]), xv2) + dot(float4(b0[3]), xv3);
+      }
+      if (first + 1u < p.out_dim) {
+        device const bfloat4 *b1 = (device const bfloat4 *)(w1 + i);
+        s1 += dot(float4(b1[0]), xv0) + dot(float4(b1[1]), xv1)
+            + dot(float4(b1[2]), xv2) + dot(float4(b1[3]), xv3);
+      }
+    }
+  } else if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
       const float4 xv0 = *(device const float4 *)(x + i);
       const float4 xv1 = *(device const float4 *)(x + i + 4);
-      #pragma unroll
-      for (uint r = 0; r < R; ++r) {
-        const uint o = first + r;
-        if (o < p.out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          sums[r] += dot(float4(*(device const bfloat4 *)wo), xv0)
-                   + dot(float4(*(device const bfloat4 *)(wo + 4)), xv1);
-        }
+      if (first < p.out_dim) {
+        device const bfloat4 *b0 = (device const bfloat4 *)(w0 + i);
+        s0 += dot(float4(b0[0]), xv0) + dot(float4(b0[1]), xv1);
+      }
+      if (first + 1u < p.out_dim) {
+        device const bfloat4 *b1 = (device const bfloat4 *)(w1 + i);
+        s1 += dot(float4(b1[0]), xv0) + dot(float4(b1[1]), xv1);
       }
     }
   } else {
     for (uint i = lane * 4u; i < p.in_dim; i += 128u) {
       const float4 xv = *(device const float4 *)(x + i);
-      #pragma unroll
-      for (uint r = 0; r < R; ++r) {
-        const uint o = first + r;
-        if (o < p.out_dim) {
-          sums[r] += dot(float4(*(device const bfloat4 *)(w + ulong(o) * p.in_dim + i)), xv);
-        }
+      if (first < p.out_dim) {
+        s0 += dot(float4(*(device const bfloat4 *)(w0 + i)), xv);
+      }
+      if (first + 1u < p.out_dim) {
+        s1 += dot(float4(*(device const bfloat4 *)(w1 + i)), xv);
       }
     }
   }
-  #pragma unroll
-  for (uint r = 0; r < R; ++r) {
-    const uint o = first + r;
-    const float total = simd_sum(sums[r]);
-    if (lane == 0 && o < p.out_dim) {
-      apply_post_conv_1(o, total, past, conv_weight, residual, out, state, p);
+  const float t0 = simd_sum(s0);
+  const float t1 = simd_sum(s1);
+  if (lane == 0u) {
+    if (first < p.out_dim) {
+      apply_post_conv_1(first, t0, past, conv_weight, residual, out, state, p);
+    }
+    if (first + 1u < p.out_dim) {
+      apply_post_conv_1(first + 1u, t1, past, conv_weight, residual, out, state, p);
     }
   }
 }
@@ -1740,6 +2657,133 @@ kernel void inkling_q8_0_matvec_1(
   }
 }
 
+// Up to three single-token Q8_0 projections of the same input width in one
+// dispatch (4 rows/simdgroup, 2 simdgroups/TG = 8 rows/TG).
+template <bool HAS_RMS>
+kernel void inkling_q8_0_matvec_many_t(
+    device const uchar *w0 [[buffer(0)]],
+    device const float *x0 [[buffer(1)]],
+    device const uchar *w1 [[buffer(2)]],
+    device const float *x1 [[buffer(3)]],
+    device const uchar *w2 [[buffer(4)]],
+    device const float *x2 [[buffer(5)]],
+    device const float *part_sumsq [[buffer(6)]],
+    device float *y0 [[buffer(7)]],
+    device float *y1 [[buffer(8)]],
+    device float *y2 [[buffer(9)]],
+    constant Bf16MvManyParams &p [[buffer(10)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint R = 4;
+  device const uchar *w;
+  device const float *x;
+  device float *y;
+  uint out_dim;
+  uint tile;
+  if (group.x < p.tiles0) {
+    w = w0; x = x0; y = y0; out_dim = p.out0; tile = group.x;
+  } else if (group.x < p.tiles01) {
+    w = w1; x = x1; y = y1; out_dim = p.out1; tile = group.x - p.tiles0;
+  } else {
+    w = w2; x = x2; y = y2; out_dim = p.out2; tile = group.x - p.tiles01;
+  }
+  const uint first = (tile * 2u + simd) * R;
+  const uint nb = p.in_dim >> 5;
+  const uint ib0 = lane >> 2;
+  const uint sub = lane & 3u;
+  device const uchar *ptrs[R];
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    ptrs[r] = first + r < out_dim ? w + ulong(first + r) * ulong(nb) * 34ul : w;
+  }
+  float sums[R] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint ib = ib0; ib < nb; ib += 8u) {
+    device const float4 *x4 = (device const float4 *)(x + (ib << 5) + (sub << 3));
+    const float4 xv0 = x4[0];
+    const float4 xv1 = x4[1];
+    const ulong boff = ulong(ib) * 34ul;
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+      if (first + r < out_dim) {
+        device const uchar *blk = ptrs[r] + boff;
+        const float d = float(*(device const half *)blk);
+        device const packed_char4 *qs = (device const packed_char4 *)(blk + 2 + (sub << 3));
+        sums[r] += d * (dot(float4(char4(qs[0])), xv0) + dot(float4(char4(qs[1])), xv1));
+      }
+    }
+  }
+  float inv_rms = 1.0f;
+  if (HAS_RMS) {
+    const uint proj_idx = group.x < p.tiles0 ? 0u : (group.x < p.tiles01 ? 1u : 2u);
+    device const float *ps = part_sumsq + ulong(proj_idx) * p.sumsq_len;
+    float ss = 0.0f;
+    for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += ps[k]; }
+    inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+  }
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    const float total = simd_sum(sums[r]);
+    if (lane == 0 && first + r < out_dim) {
+      y[first + r] = HAS_RMS ? (total * inv_rms) : total;
+    }
+  }
+}
+
+template [[host_name("inkling_q8_0_matvec_many")]]
+kernel decltype(inkling_q8_0_matvec_many_t<false>) inkling_q8_0_matvec_many_t<false>;
+template [[host_name("inkling_q8_0_matvec_many_rms")]]
+kernel decltype(inkling_q8_0_matvec_many_t<true>) inkling_q8_0_matvec_many_t<true>;
+
+// Single-token fused Q8_0 out_proj + static post_conv + optional residual
+// (R=2, NSG=2 -> 576 TGs on out_dim=2304 for full 40-core saturation).
+kernel void inkling_q8_0_matvec_post_conv_1(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *past [[buffer(2)]],
+    device const float *conv_weight [[buffer(3)]],
+    device const float *residual [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    device float *state [[buffer(6)]],
+    constant MvPostConv1Params &p [[buffer(7)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint R = 2;
+  const uint first = (group.x * 2u + simd) * R;
+  const uint nb = p.in_dim >> 5;
+  const uint ib0 = lane >> 2;
+  const uint sub = lane & 3u;
+  device const uchar *ptrs[R];
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    ptrs[r] = first + r < p.out_dim ? w + ulong(first + r) * ulong(nb) * 34ul : w;
+  }
+  float sums[R] = {0.0f, 0.0f};
+  for (uint ib = ib0; ib < nb; ib += 8u) {
+    device const float4 *x4 = (device const float4 *)(x + (ib << 5) + (sub << 3));
+    const float4 xv0 = x4[0];
+    const float4 xv1 = x4[1];
+    const ulong boff = ulong(ib) * 34ul;
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+      if (first + r < p.out_dim) {
+        device const uchar *blk = ptrs[r] + boff;
+        const float d = float(*(device const half *)blk);
+        device const packed_char4 *qs = (device const packed_char4 *)(blk + 2 + (sub << 3));
+        sums[r] += d * (dot(float4(char4(qs[0])), xv0) + dot(float4(char4(qs[1])), xv1));
+      }
+    }
+  }
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    const float total = simd_sum(sums[r]);
+    if (lane == 0 && first + r < p.out_dim) {
+      apply_post_conv_1(first + r, total, past, conv_weight, residual, out, state, p);
+    }
+  }
+}
+
 typedef decltype(inkling_bf16_matvec_rows<1, 4, 2>) inkling_bf16_mv_t;
 template [[host_name("inkling_bf16_matvec_1")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<1, 4, 2>;
 template [[host_name("inkling_bf16_matvec_2")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<2, 4, 2>;
@@ -1750,7 +2794,7 @@ template [[host_name("inkling_bf16_matvec_6")]] kernel inkling_bf16_mv_t inkling
 template [[host_name("inkling_bf16_matvec_7")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<7, 2, 4>;
 template [[host_name("inkling_bf16_matvec_8")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<8, 2, 4>;
 
-struct F32MvParams { uint batch; uint in_dim; uint out_dim; };
+struct F32MvParams { uint batch; uint in_dim; uint out_dim; uint sumsq_len; float rms_eps; };
 
 // Batched y[b, t, o] = sum_k x[b, t, k] * W[b, o, k] for F32/F16 W [B, out, in]
 // and x [B, T, in] (in % 4 == 0). One simdgroup per (o, b) reads W once for
@@ -1796,8 +2840,9 @@ template <typename WT>
 kernel void inkling_f32_matvec_t_1_splitk(
     device const WT *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
-    device float *y [[buffer(2)]],
-    constant F32MvParams &p [[buffer(3)]],
+    device const float *part_sumsq [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant F32MvParams &p [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
@@ -1821,8 +2866,15 @@ kernel void inkling_f32_matvec_t_1_splitk(
   if (sg == 0) {
     float v = lane < NSG ? partial[lane] : 0.0f;
     v = simd_sum(v);
+    float inv_rms = 1.0f;
+    if (p.sumsq_len != 0u) {
+      device const float *ps = part_sumsq + ulong(b) * p.sumsq_len;
+      float ss = 0.0f;
+      for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += ps[k]; }
+      inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+    }
     if (lane == 0) {
-      y[ulong(b) * p.out_dim + o] = v;
+      y[ulong(b) * p.out_dim + o] = v * inv_rms;
     }
   }
 }
@@ -1954,6 +3006,78 @@ template [[host_name("inkling_f16_mv_nt_5")]] kernel inkling_f16_mv_nt_fn inklin
 template [[host_name("inkling_f16_mv_nt_6")]] kernel inkling_f16_mv_nt_fn inkling_f32_matvec_nt_rows<6, half>;
 template [[host_name("inkling_f16_mv_nt_7")]] kernel inkling_f16_mv_nt_fn inkling_f32_matvec_nt_rows<7, half>;
 template [[host_name("inkling_f16_mv_nt_8")]] kernel inkling_f16_mv_nt_fn inkling_f32_matvec_nt_rows<8, half>;
+
+struct MvNtGateCombine1Params {
+  uint batch; uint in_dim; uint hidden; uint x_groups; uint weight_rows; uint ntg;
+};
+
+// Single-token fused forget_gain matvec + gate_combine + norm_weight multiply
+// + per-TG deterministic sum-of-squares emission (64 channels/TG -> 36 TGs FFN,
+// 108 TGs QKV; eliminates gate_combine_norm dispatch and intermediate fg buffer).
+template <typename WT>
+kernel void inkling_mv_nt_gate_combine_1(
+    device const WT *w [[buffer(0)]],
+    device const float *reduced [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const float *m [[buffer(3)]],
+    device const float *norm_w [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    device float *part_sumsq [[buffer(6)]],
+    constant MvNtGateCombine1Params &p [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint NSG = 4;
+  threadgroup float sx[64];
+  threadgroup float4 partial[NSG][32];
+  const uint b = group.y;
+  device const float *xb = reduced + ulong(b) * p.in_dim;
+  if (tid < p.in_dim) { sx[tid] = xb[tid]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint col = lane & 15u;
+  const uint is_gain = lane >> 4;
+  const uint o4 = (group.x * 16u + col) * 4u;
+  float4 sum = float4(0.0f);
+  if (o4 < p.hidden) {
+    const uint stride = p.hidden * 2u;
+    device const WT *wb = w + ulong(b) * p.in_dim * stride + is_gain * p.hidden + o4;
+    for (uint k = sg; k < p.in_dim; k += NSG) {
+      const float4 wv = float4(*(device const vec<WT, 4> *)(wb + ulong(k) * stride));
+      sum += sx[k] * wv;
+    }
+  }
+  partial[sg][lane] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float ss = 0.0f;
+    if (lane < 16u && o4 < p.hidden) {
+      const float4 f4 = (partial[0][lane] + partial[1][lane])
+                      + (partial[2][lane] + partial[3][lane]);
+      const float4 g4 = (partial[0][lane + 16u] + partial[1][lane + 16u])
+                      + (partial[2][lane + 16u] + partial[3][lane + 16u]);
+      const float4 tf = tanh(clamp(f4, -20.0f, 20.0f));
+      const float4 tg = tanh(clamp(g4, -20.0f, 20.0f));
+      const uint xg = p.x_groups == 1u ? 0u : b;
+      const float4 xv = *(device const float4 *)(x + ulong(xg) * p.hidden + o4);
+      const float4 mv = *(device const float4 *)(m + ulong(b) * p.hidden + o4);
+      const float4 val = (1.0f - tf) * xv + tg * mv;
+      const uint wr = b % p.weight_rows;
+      const float4 nw = *(device const float4 *)(norm_w + ulong(wr) * p.hidden + o4);
+      *(device float4 *)(out + ulong(b) * p.hidden + o4) = val * nw;
+      ss = dot(val, val);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+      part_sumsq[b * p.ntg + group.x] = ss;
+    }
+  }
+}
+
+template [[host_name("inkling_f16_mv_nt_gate_combine_1")]]
+kernel decltype(inkling_mv_nt_gate_combine_1<half>) inkling_mv_nt_gate_combine_1<half>;
+template [[host_name("inkling_f32_mv_nt_gate_combine_1")]]
+kernel decltype(inkling_mv_nt_gate_combine_1<float>) inkling_mv_nt_gate_combine_1<float>;
 
 "#;
 
@@ -2095,6 +3219,207 @@ struct RowParams {
 
 /// `RowParams` flag: the output is group-major.
 const OUTPUT_GROUP_MAJOR: u32 = 2;
+/// `RowParams` flag: `m` input is group-major `[groups, tokens, hidden]`.
+const INPUT_M_GROUP_MAJOR: u32 = 4;
+
+#[repr(C)]
+struct LoopAttnPrep1Params {
+    hidden: u32,
+    s_m: u32,
+    mix_eps: f32,
+    mix_scale: f32,
+    norm_eps: f32,
+}
+
+/// Single-token fused loop attention prep: computes `mixed` (`[1, q_x, hidden]`),
+/// `messages` (`[1, 4, hidden]`), and `qkv_joined` (`[3, 1, 2 * hidden]`) in
+/// one 2-TG launch (TG 0 = `mixed` + left half, TG 1 = `messages` + right half).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loop_attn_prep_1(
+    blocks: &[Tensor],
+    hidden: &Tensor,
+    attn_query: &Tensor,
+    last_blocks: &[Tensor],
+    last_hidden: &Tensor,
+    msg_query: &Tensor,
+    mix_eps: f32,
+    norm_eps: f32,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let device = metal_device(hidden)?;
+    let (tokens, width) = hidden.dims2()?;
+    let (q_x, q_width) = attn_query.dims2()?;
+    let (q_m, m_width) = msg_query.dims2()?;
+    let s_x = blocks.len() + 1;
+    let s_m = last_blocks.len() + 1;
+    if tokens != 1
+        || width == 0
+        || !width.is_multiple_of(4)
+        || width > 256 * 12
+        || !(1..=DEPTH_MIX_MAX_BLOCKS).contains(&blocks.len())
+        || !(1..=3).contains(&last_blocks.len())
+        || !(q_x == 1 || q_x == 3)
+        || q_width != width
+        || q_m != 4
+        || m_width != width
+        || last_hidden.dims() != [1, width]
+    {
+        candle_core::bail!("Inkling 2 loop_attn_prep_1 geometry differs")
+    }
+    let mut kept = Vec::with_capacity(s_x + s_m + 2);
+    for b in blocks {
+        kept.push(held(b)?);
+    }
+    kept.push(held(hidden)?);
+    let q_attn_idx = kept.len();
+    kept.push(held(attn_query)?);
+    let last_start = kept.len();
+    for b in last_blocks {
+        kept.push(held(b)?);
+    }
+    kept.push(held(last_hidden)?);
+    let q_msg_idx = kept.len();
+    kept.push(held(msg_query)?);
+
+    let bufs: Vec<(Buffer, usize)> = kept
+        .iter()
+        .map(|t| tensor_buffer(t, "loop_attn_prep_1 input"))
+        .collect::<Result<_>>()?;
+    let mut inputs: Vec<(&Buffer, usize)> = Vec::with_capacity(14);
+    for s in 0..8 {
+        let idx = s.min(s_x - 1);
+        inputs.push((&bufs[idx].0, bufs[idx].1));
+    }
+    inputs.push((&bufs[q_attn_idx].0, bufs[q_attn_idx].1));
+    for s in 0..4 {
+        let idx = last_start + s.min(s_m - 1);
+        inputs.push((&bufs[idx].0, bufs[idx].1));
+    }
+    inputs.push((&bufs[q_msg_idx].0, bufs[q_msg_idx].1));
+
+    let params = LoopAttnPrep1Params {
+        hidden: to_u32(width, "hidden")?,
+        s_m: to_u32(s_m, "s_m")?,
+        mix_eps,
+        mix_scale: 1.0 / (width as f32).sqrt(),
+        norm_eps,
+    };
+    let kernel = match (s_x, q_x) {
+        (2, 1) => "inkling_loop_attn_prep_1_2_1",
+        (2, 3) => "inkling_loop_attn_prep_1_2_3",
+        (3, 1) => "inkling_loop_attn_prep_1_3_1",
+        (3, 3) => "inkling_loop_attn_prep_1_3_3",
+        (4, 1) => "inkling_loop_attn_prep_1_4_1",
+        (4, 3) => "inkling_loop_attn_prep_1_4_3",
+        (5, 1) => "inkling_loop_attn_prep_1_5_1",
+        (5, 3) => "inkling_loop_attn_prep_1_5_3",
+        (6, 1) => "inkling_loop_attn_prep_1_6_1",
+        (6, 3) => "inkling_loop_attn_prep_1_6_3",
+        (7, 1) => "inkling_loop_attn_prep_1_7_1",
+        (7, 3) => "inkling_loop_attn_prep_1_7_3",
+        (8, 1) => "inkling_loop_attn_prep_1_8_1",
+        (8, 3) => "inkling_loop_attn_prep_1_8_3",
+        _ => candle_core::bail!("Inkling 2 loop_attn_prep_1 unsupported ({s_x}, {q_x})"),
+    };
+    let mixed_out = new_output(&device, q_x * width, "inkling_loop_attn_prep_mixed")?;
+    let msg_out = new_output(&device, 4 * width, "inkling_loop_attn_prep_msg")?;
+    let qkv_joined = new_output(&device, 3 * 2 * width, "inkling_loop_attn_prep_joined")?;
+    encode(
+        &device,
+        kernel,
+        &inputs,
+        &[(&mixed_out, 0), (&msg_out, 0), (&qkv_joined, 0)],
+        &params,
+        (2, 1, 1),
+        256,
+    )?;
+    Ok((
+        wrap_output(&device, mixed_out, DType::F32, (1, q_x, width)),
+        wrap_output(&device, msg_out, DType::F32, (1, 4, width)),
+        wrap_output(&device, qkv_joined, DType::F32, (3, 1, 2 * width)),
+    ))
+}
+
+#[repr(C)]
+struct DepthMixRmsPair1Params {
+    hidden: u32,
+    mix_eps: f32,
+    mix_scale: f32,
+    norm_eps: f32,
+}
+
+/// Single-token fused `depth_mix_one(Q=1)` + `rms_pair(mixed, msg)` for gated
+/// MoE input. Returns `(mixed [1, hidden], joined [1, 2 * hidden])`.
+pub(super) fn depth_mix_rms_pair_1(
+    blocks: &[Tensor],
+    current: &Tensor,
+    query: &Tensor,
+    msg: &Tensor,
+    mix_eps: f32,
+    norm_eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let device = metal_device(current)?;
+    let (tokens, width) = current.dims2()?;
+    let s_x = blocks.len() + 1;
+    if tokens != 1
+        || width == 0
+        || !width.is_multiple_of(4)
+        || width > 256 * 12
+        || !(1..=DEPTH_MIX_MAX_BLOCKS).contains(&blocks.len())
+        || query.dims() != [1, width]
+        || msg.dims() != [1, width]
+    {
+        candle_core::bail!("Inkling 2 depth_mix_rms_pair_1 geometry differs")
+    }
+    let mut kept = Vec::with_capacity(s_x + 2);
+    for b in blocks {
+        kept.push(held(b)?);
+    }
+    kept.push(held(current)?);
+    kept.push(held(query)?);
+    kept.push(held(msg)?);
+    let bufs: Vec<(Buffer, usize)> = kept
+        .iter()
+        .map(|t| tensor_buffer(t, "depth_mix_rms_pair_1 input"))
+        .collect::<Result<_>>()?;
+    let mut inputs: Vec<(&Buffer, usize)> = Vec::with_capacity(10);
+    for s in 0..8 {
+        let idx = s.min(s_x - 1);
+        inputs.push((&bufs[idx].0, bufs[idx].1));
+    }
+    inputs.push((&bufs[s_x].0, bufs[s_x].1));
+    inputs.push((&bufs[s_x + 1].0, bufs[s_x + 1].1));
+    let params = DepthMixRmsPair1Params {
+        hidden: to_u32(width, "hidden")?,
+        mix_eps,
+        mix_scale: 1.0 / (width as f32).sqrt(),
+        norm_eps,
+    };
+    let kernel = match s_x {
+        2 => "inkling_depth_mix_rms_pair_1_2",
+        3 => "inkling_depth_mix_rms_pair_1_3",
+        4 => "inkling_depth_mix_rms_pair_1_4",
+        5 => "inkling_depth_mix_rms_pair_1_5",
+        6 => "inkling_depth_mix_rms_pair_1_6",
+        7 => "inkling_depth_mix_rms_pair_1_7",
+        8 => "inkling_depth_mix_rms_pair_1_8",
+        _ => candle_core::bail!("Inkling 2 depth_mix_rms_pair_1 unsupported s_x={s_x}"),
+    };
+    let mixed_out = new_output(&device, width, "inkling_dm_rp_mixed")?;
+    let joined_out = new_output(&device, 2 * width, "inkling_dm_rp_joined")?;
+    encode(
+        &device,
+        kernel,
+        &inputs,
+        &[(&mixed_out, 0), (&joined_out, 0)],
+        &params,
+        (1, 1, 1),
+        256,
+    )?;
+    Ok((
+        wrap_output(&device, mixed_out, DType::F32, (1, width)),
+        wrap_output(&device, joined_out, DType::F32, (1, 2 * width)),
+    ))
+}
 
 /// Rows per token and shared `x` rows per token; see `RowParams` in the MSL.
 #[derive(Clone, Copy)]
@@ -2246,22 +3571,91 @@ pub(super) fn message_gates(
     eps: f32,
     norm: &Tensor,
 ) -> Result<Tensor> {
+    message_gates_inner(
+        x,
+        messages,
+        down,
+        forget_gain,
+        down_f16,
+        forget_gain_f16,
+        eps,
+        norm,
+        false,
+    )
+}
+
+/// [`message_gates`] where `messages` is already group-major `[3, tokens, hidden]`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn message_gates_group_major(
+    x: &Tensor,
+    messages: &Tensor,
+    down: &Tensor,
+    forget_gain: &Tensor,
+    down_f16: Option<&Tensor>,
+    forget_gain_f16: Option<&Tensor>,
+    eps: f32,
+    norm: &Tensor,
+) -> Result<Tensor> {
+    message_gates_inner(
+        x,
+        messages,
+        down,
+        forget_gain,
+        down_f16,
+        forget_gain_f16,
+        eps,
+        norm,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn message_gates_inner(
+    x: &Tensor,
+    messages: &Tensor,
+    down: &Tensor,
+    forget_gain: &Tensor,
+    down_f16: Option<&Tensor>,
+    forget_gain_f16: Option<&Tensor>,
+    eps: f32,
+    norm: &Tensor,
+    m_group_major: bool,
+) -> Result<Tensor> {
     let (tokens, x_groups, hidden) = x.dims3()?;
     let groups = Groups {
         groups: 3,
         x_groups,
     };
+    let rp_flags = OUTPUT_GROUP_MAJOR
+        | if m_group_major {
+            INPUT_M_GROUP_MAJOR
+        } else {
+            0
+        };
     if tokens > 8
         && let (Some(down_h), Some(fg_h)) = (down_f16, forget_gain_f16)
     {
-        let joined = rms_pair_half_grouped(x, messages, eps, groups, OUTPUT_GROUP_MAJOR)?
-            .reshape((3, tokens, 2 * hidden))?;
+        let joined = rms_pair_half_grouped(x, messages, eps, groups, rp_flags)?.reshape((
+            3,
+            tokens,
+            2 * hidden,
+        ))?;
         if let Some(reduced) =
             super::inkling2_tensor_metal::try_f16_rows_times_transposed(&joined, down_h)?
             && let Some(projected) =
                 super::inkling2_tensor_metal::try_f16_rows_times_nt(&reduced, fg_h)?
         {
-            return gate_combine_norm(&projected, x, messages, norm, 3, eps, true, true);
+            return gate_combine_norm_inner(
+                &projected,
+                x,
+                messages,
+                norm,
+                3,
+                eps,
+                true,
+                true,
+                m_group_major,
+            );
         }
     }
     // Group-major throughout, so each gate's rows are one batch.
@@ -2271,7 +3665,7 @@ pub(super) fn message_gates(
             &RmsPair {
                 eps,
                 groups,
-                flags: OUTPUT_GROUP_MAJOR,
+                flags: rp_flags,
             },
         )?
         .reshape((3, tokens, 2 * hidden))?;
@@ -2310,7 +3704,17 @@ pub(super) fn message_gates(
     } else {
         reduced.matmul(forget_gain)?
     };
-    gate_combine_norm(&projected, x, messages, norm, 3, eps, true, true)
+    gate_combine_norm_inner(
+        &projected,
+        x,
+        messages,
+        norm,
+        3,
+        eps,
+        true,
+        true,
+        m_group_major,
+    )
 }
 
 #[repr(C)]
@@ -2896,9 +4300,10 @@ fn encode<P>(
     Ok(())
 }
 
-/// Threads per depth-mix threadgroup: decode measured faster with 512 than
-/// with 256 or 1,024 (fewer partial sums to merge, enough loads in flight).
-const DEPTH_MIX_THREADS: usize = 512;
+/// Threads per depth-mix threadgroup: 256 threads keeps the 2304-wide float4
+/// path within 3 unrolled register slots per thread (zero AGX stack spills)
+/// and halves the simdgroup reduction width (8 vs 16).
+const DEPTH_MIX_THREADS: usize = 256;
 
 /// `inkling_depth_mix_one<sources, queries>` by `[blocks - 1][queries - 1]`.
 const DEPTH_MIX_ONE_KERNELS: [[&str; 4]; 7] = [
@@ -3330,72 +4735,6 @@ pub(super) fn query_prep_from(
     q_post: f32,
     first_position: usize,
 ) -> Result<(Tensor, Tensor)> {
-    query_prep_from_inner(
-        x,
-        columns,
-        heads,
-        dim,
-        q_scale,
-        rel_scale,
-        token_scale,
-        basis,
-        q_clip,
-        rel_clip,
-        q_post,
-        first_position,
-        false,
-    )
-}
-
-/// [`query_prep_from`] writing both queries and attention bias in F16.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn query_prep_from_f16(
-    x: &Tensor,
-    columns: &QuerySide,
-    heads: usize,
-    dim: usize,
-    q_scale: &Tensor,
-    rel_scale: &Tensor,
-    token_scale: Option<&Tensor>,
-    basis: &Tensor,
-    q_clip: f32,
-    rel_clip: f32,
-    q_post: f32,
-    first_position: usize,
-) -> Result<(Tensor, Tensor)> {
-    query_prep_from_inner(
-        x,
-        columns,
-        heads,
-        dim,
-        q_scale,
-        rel_scale,
-        token_scale,
-        basis,
-        q_clip,
-        rel_clip,
-        q_post,
-        first_position,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn query_prep_from_inner(
-    x: &Tensor,
-    columns: &QuerySide,
-    heads: usize,
-    dim: usize,
-    q_scale: &Tensor,
-    rel_scale: &Tensor,
-    token_scale: Option<&Tensor>,
-    basis: &Tensor,
-    q_clip: f32,
-    rel_clip: f32,
-    q_post: f32,
-    first_position: usize,
-    output_f16: bool,
-) -> Result<(Tensor, Tensor)> {
     let device = metal_device(x)?;
     let (tokens, width) = x.dims2()?;
     let (rel, columns_plus) = basis.dims2()?;
@@ -3443,17 +4782,15 @@ fn query_prep_from_inner(
     let threads = 32 * QUERY_PREP_TOKENS;
     // The last token reaches the furthest column.
     let columns_written = extent.min(first_position.saturating_add(tokens - 1)) + 1;
-    let name = match (rel <= 16, output_f16) {
-        (true, false) => "inkling_query_prep_16",
-        (false, false) => "inkling_query_prep_32",
-        (true, true) => "inkling_query_prep_16_f16",
-        (false, true) => "inkling_query_prep_32_f16",
+    let name = if rel <= 16 {
+        "inkling_query_prep_16"
+    } else {
+        "inkling_query_prep_32"
     };
-    let out_dtype = if output_f16 { DType::F16 } else { DType::F32 };
-    let q_out = alloc_scratch_buffer(&device, tokens * heads * dim * out_dtype.size_in_bytes())?;
+    let q_out = alloc_scratch_buffer(&device, tokens * heads * dim * DType::F32.size_in_bytes())?;
     let bias = alloc_scratch_buffer(
         &device,
-        tokens * heads * (extent + 2) * out_dtype.size_in_bytes(),
+        tokens * heads * (extent + 2) * DType::F32.size_in_bytes(),
     )?;
     let token_scale = token_scale
         .as_ref()
@@ -3478,8 +4815,330 @@ fn query_prep_from_inner(
         threads,
     )?;
     Ok((
-        wrap_output(&device, q_out, out_dtype, (tokens, heads, dim)),
-        wrap_output(&device, bias, out_dtype, (tokens, heads, extent + 2)),
+        wrap_output(&device, q_out, DType::F32, (tokens, heads, dim)),
+        wrap_output(&device, bias, DType::F32, (tokens, heads, extent + 2)),
+    ))
+}
+
+#[repr(C)]
+struct QueryPrepRelParams {
+    tokens: u32,
+    heads: u32,
+    dim: u32,
+    rel: u32,
+    x_stride: u32,
+    q_offset: u32,
+    rel_offset: u32,
+    sink_offset: u32,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+    flags: u32,
+}
+
+/// Prompt query prep emitting `(q_f16, rel_f32, sinks_f32)` without
+/// materializing the `[tokens, heads, extent + 2]` bias table.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn query_prep_rel_f16(
+    x: &Tensor,
+    columns: &QuerySide,
+    heads: usize,
+    dim: usize,
+    rel: usize,
+    q_scale: &Tensor,
+    rel_scale: &Tensor,
+    token_scale: Option<&Tensor>,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let device = metal_device(x)?;
+    let (tokens, width) = x.dims2()?;
+    if rel == 0
+        || rel > 32
+        || dim > 1024
+        || q_scale.dims() != [heads, dim]
+        || rel_scale.dims() != [heads, rel]
+        || token_scale.is_some_and(|t| t.elem_count() != tokens)
+        || columns.q + heads * dim > width
+        || columns.rel + heads * rel > width
+        || columns.sink + heads > width
+    {
+        candle_core::bail!("Inkling 2 relative query preparation geometry differs")
+    }
+    let rows = row_view(x, "query-side rows")?;
+    let kept = (held(q_scale)?, held(rel_scale)?);
+    let token_held = token_scale.map(held).transpose()?;
+    let q_scale = tensor_buffer(&kept.0, "query scale")?;
+    let rel_scale = tensor_buffer(&kept.1, "relative scale")?;
+    let token_scale = token_held
+        .as_ref()
+        .map(|t| tensor_buffer(t, "token scale"))
+        .transpose()?;
+    let rel_padded = if rel <= 16 { 16 } else { 32 };
+    let params = QueryPrepRelParams {
+        tokens: to_u32(tokens, "query tokens")?,
+        heads: to_u32(heads, "query heads")?,
+        dim: to_u32(dim, "query head width")?,
+        rel: to_u32(rel, "relative width")?,
+        x_stride: to_u32(rows.2, "query-side stride")?,
+        q_offset: to_u32(columns.q, "query column")?,
+        rel_offset: to_u32(columns.rel, "relative column")?,
+        sink_offset: to_u32(columns.sink, "sink column")?,
+        q_clip,
+        rel_clip,
+        q_post,
+        flags: u32::from(token_scale.is_some()),
+    };
+    let threads = 32 * QUERY_PREP_TOKENS;
+    let name = if rel <= 16 {
+        "inkling_query_prep_rel_16_f16"
+    } else {
+        "inkling_query_prep_rel_32_f16"
+    };
+    let q_out = alloc_scratch_buffer(&device, tokens * heads * dim * DType::F16.size_in_bytes())?;
+    let rel_out = alloc_scratch_buffer(
+        &device,
+        tokens * heads * rel_padded * DType::F16.size_in_bytes(),
+    )?;
+    let sinks_out = alloc_scratch_buffer(&device, tokens * heads * DType::F32.size_in_bytes())?;
+    let token_scale = token_scale
+        .as_ref()
+        .map_or((&rows.0, rows.1), |t| (&t.0, t.1));
+    encode(
+        &device,
+        name,
+        &[
+            (&rows.0, rows.1),
+            (&q_scale.0, q_scale.1),
+            (&rel_scale.0, rel_scale.1),
+            token_scale,
+        ],
+        &[(&q_out, 0), (&rel_out, 0), (&sinks_out, 0)],
+        &params,
+        (heads, tokens.div_ceil(QUERY_PREP_TOKENS), 1),
+        threads,
+    )?;
+    Ok((
+        wrap_output(&device, q_out, DType::F16, (tokens, heads, dim)),
+        wrap_output(&device, rel_out, DType::F16, (tokens, heads, rel_padded)),
+        wrap_output(&device, sinks_out, DType::F32, (tokens, heads)),
+    ))
+}
+
+#[repr(C)]
+struct QkvPrep1Params {
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    rel: u32,
+    extent: u32,
+    q_offset: u32,
+    rel_offset: u32,
+    sink_offset: u32,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+    q_flags: u32,
+    first_position: u32,
+    bias_slices: u32,
+    width: u32,
+    kv_scale: f32,
+    kv_clip: f32,
+    kv_eps: f32,
+    kv_flags: u32,
+    capacity: u32,
+    cache_row: u32,
+}
+
+/// Single-token fused `query_prep_from` + `kv_finish` (into an F16 KV cache)
+/// in one `(heads + 2 * kv_heads)`-TG launch. Returns `(q, bias, k_state, v_state)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qkv_prep_1(
+    x: &Tensor,
+    columns: &QuerySide,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    q_scale: &Tensor,
+    rel_scale: &Tensor,
+    token_scale: Option<&Tensor>,
+    basis: &Tensor,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+    first_position: usize,
+    k_lin: &Tensor,
+    v_lin: &Tensor,
+    past: Option<(&Tensor, &Tensor)>,
+    k_weight: &Tensor,
+    v_weight: &Tensor,
+    taps: Option<(&Tensor, &Tensor)>,
+    kv_clip: f32,
+    kv_eps: f32,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    cache_row: usize,
+) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+    let device = metal_device(x)?;
+    let (tokens, width) = x.dims2()?;
+    let (rel, columns_plus) = basis.dims2()?;
+    let extent = columns_plus.saturating_sub(1);
+    let (channels, conv_width) = k_weight.dims2()?;
+    let (batch, cache_heads, capacity, cache_dim) = k_cache.dims4()?;
+    if tokens != 1
+        || columns_plus == 0
+        || rel == 0
+        || rel > 32
+        || dim == 0
+        || dim > 256
+        || conv_width < 2
+        || channels != kv_heads * dim
+        || k_lin.dims() != [1, channels]
+        || v_lin.dims() != [1, channels]
+        || v_weight.dims() != [channels, conv_width]
+        || past.is_some_and(|(k, v)| {
+            k.dims() != [conv_width - 1, channels] || v.dims() != [conv_width - 1, channels]
+        })
+        || taps.is_some_and(|(k, v)| {
+            k.dims() != [1, kv_heads * conv_width] || v.dims() != [1, kv_heads * conv_width]
+        })
+        || q_scale.dims() != [heads, dim]
+        || rel_scale.dims() != [heads, rel]
+        || token_scale.is_some_and(|t| t.elem_count() != 1)
+        || columns.q + heads * dim > width
+        || columns.rel + heads * rel > width
+        || columns.sink + heads > width
+        || batch != 1
+        || (cache_heads, cache_dim) != (kv_heads, dim)
+        || v_cache.dims() != k_cache.dims()
+        || k_cache.dtype() != DType::F16
+        || v_cache.dtype() != DType::F16
+        || !k_cache.is_contiguous()
+        || !v_cache.is_contiguous()
+        || cache_row + 1 > capacity
+    {
+        candle_core::bail!("Inkling 2 qkv_prep_1 geometry differs")
+    }
+    let rows = row_view(x, "query-side rows")?;
+    let k_in = row_view(k_lin, "key input")?;
+    let v_in = row_view(v_lin, "value input")?;
+    let kept = (
+        held(q_scale)?,
+        held(rel_scale)?,
+        held(basis)?,
+        held(k_weight)?,
+        held(v_weight)?,
+    );
+    let token_held = token_scale.map(held).transpose()?;
+    let past_held = past
+        .map(|(k, v)| Ok::<_, candle_core::Error>((held(k)?, held(v)?)))
+        .transpose()?;
+    let q_scale_b = tensor_buffer(&kept.0, "query scale")?;
+    let rel_scale_b = tensor_buffer(&kept.1, "relative scale")?;
+    let basis_b = tensor_buffer(&kept.2, "relative basis")?;
+    let kw_b = tensor_buffer(&kept.3, "key conv weight")?;
+    let vw_b = tensor_buffer(&kept.4, "value conv weight")?;
+    let token_b = token_held
+        .as_ref()
+        .map(|t| tensor_buffer(t, "token scale"))
+        .transpose()?;
+    let past_b = past_held
+        .as_ref()
+        .map(|(k, v)| {
+            Ok::<_, candle_core::Error>((
+                tensor_buffer(k, "key state")?,
+                tensor_buffer(v, "value state")?,
+            ))
+        })
+        .transpose()?;
+    let taps_b = taps
+        .map(|(k, v)| {
+            Ok::<_, candle_core::Error>((row_view(k, "key taps")?, row_view(v, "value taps")?))
+        })
+        .transpose()?;
+    let kc_b = f16_buffer(k_cache, "key cache")?;
+    let vc_b = f16_buffer(v_cache, "value cache")?;
+
+    let terms = conv_width + if taps_b.is_some() { conv_width } else { 0 };
+    let history = conv_width - 1;
+    let max_e = extent.min(first_position);
+    let bias_slices = (max_e + 1).div_ceil(256);
+    let params = QkvPrep1Params {
+        heads: to_u32(heads, "query heads")?,
+        kv_heads: to_u32(kv_heads, "kv heads")?,
+        dim: to_u32(dim, "head width")?,
+        rel: to_u32(rel, "relative width")?,
+        extent: to_u32(extent, "relative extent")?,
+        q_offset: to_u32(columns.q, "query column")?,
+        rel_offset: to_u32(columns.rel, "relative column")?,
+        sink_offset: to_u32(columns.sink, "sink column")?,
+        q_clip,
+        rel_clip,
+        q_post,
+        q_flags: u32::from(token_b.is_some()),
+        first_position: u32::try_from(max_e).unwrap_or(u32::MAX),
+        bias_slices: to_u32(bias_slices, "bias slices")?,
+        width: to_u32(conv_width, "conv width")?,
+        kv_scale: 1.0 / ((terms + 1) as f32).sqrt(),
+        kv_clip,
+        kv_eps,
+        kv_flags: u32::from(taps_b.is_some()) | (u32::from(past_b.is_some()) << 1),
+        capacity: to_u32(capacity, "cache capacity")?,
+        cache_row: to_u32(cache_row, "cache row")?,
+    };
+    let name = if rel <= 16 {
+        "inkling_qkv_prep_1_16"
+    } else {
+        "inkling_qkv_prep_1_32"
+    };
+    let q_out = new_output(&device, heads * dim, "inkling_qkv_prep_1_q")?;
+    let bias = new_output(&device, heads * (extent + 2), "inkling_qkv_prep_1_bias")?;
+    let state = new_output(&device, 2 * history * channels, "inkling_qkv_prep_1_state")?;
+    let token_in = token_b.as_ref().map_or((&rows.0, rows.1), |t| (&t.0, t.1));
+    let (k_past_in, v_past_in) = match &past_b {
+        Some((k, v)) => ((&k.0, k.1), (&v.0, v.1)),
+        None => ((&k_in.0, k_in.1), (&v_in.0, v_in.1)),
+    };
+    let (k_taps_in, v_taps_in) = match &taps_b {
+        Some((k, v)) => ((&k.0, k.1), (&v.0, v.1)),
+        None => ((&k_in.0, k_in.1), (&v_in.0, v_in.1)),
+    };
+    encode(
+        &device,
+        name,
+        &[
+            (&rows.0, rows.1),
+            (&q_scale_b.0, q_scale_b.1),
+            (&rel_scale_b.0, rel_scale_b.1),
+            token_in,
+            (&basis_b.0, basis_b.1),
+            (&k_in.0, k_in.1),
+            (&v_in.0, v_in.1),
+            k_past_in,
+            v_past_in,
+            (&kw_b.0, kw_b.1),
+            (&vw_b.0, vw_b.1),
+            k_taps_in,
+            v_taps_in,
+        ],
+        &[
+            (&q_out, 0),
+            (&bias, 0),
+            (&state, 0),
+            (&kc_b.0, kc_b.1),
+            (&vc_b.0, vc_b.1),
+        ],
+        &params,
+        (heads * bias_slices + 2 * kv_heads, 1, 1),
+        256,
+    )?;
+    let state = wrap_output(&device, state, DType::F32, (2, history, channels));
+    Ok((
+        wrap_output(&device, q_out, DType::F32, (1, heads, dim)),
+        wrap_output(&device, bias, DType::F32, (1, heads, extent + 2)),
+        state.get(0)?,
+        state.get(1)?,
     ))
 }
 
@@ -3643,10 +5302,22 @@ fn post_conv_inner(
         None
     };
     let dummy = (&x.0, x.1);
-    let elements = (tokens + history) * channels;
+    let use_v4 = route_weights.is_none()
+        && width == 4
+        && channels.is_multiple_of(4)
+        && x_stride.is_multiple_of(4)
+        && x.1.is_multiple_of(16)
+        && weight.1.is_multiple_of(16)
+        && past.as_ref().is_none_or(|p| p.1.is_multiple_of(16))
+        && residual.as_ref().is_none_or(|r| r.1.is_multiple_of(16));
+    let (kernel_name, work_items) = if use_v4 {
+        ("inkling_post_conv_v4", (tokens + history) * (channels / 4))
+    } else {
+        ("inkling_post_conv", (tokens + history) * channels)
+    };
     encode(
         &device,
-        "inkling_post_conv",
+        kernel_name,
         &[
             (&x.0, x.1),
             route_weights.as_ref().map_or(dummy, |w| (&w.0, w.1)),
@@ -3660,7 +5331,7 @@ fn post_conv_inner(
             raw_out.as_ref().map_or((&state, 0), |raw| (raw, 0)),
         ],
         &params,
-        (elements.div_ceil(256), 1, 1),
+        (work_items.div_ceil(256), 1, 1),
         256,
     )?;
     let raw = raw_out.map(|buf| wrap_output(&device, buf, DType::F32, (tokens, channels)));
@@ -3848,12 +5519,42 @@ pub(super) fn gate_combine_norm(
     forget_gain_group_major: bool,
     group_major_out: bool,
 ) -> Result<Tensor> {
+    gate_combine_norm_inner(
+        forget_gain,
+        x,
+        message,
+        weight,
+        groups,
+        eps,
+        forget_gain_group_major,
+        group_major_out,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_combine_norm_inner(
+    forget_gain: &Tensor,
+    x: &Tensor,
+    message: &Tensor,
+    weight: &Tensor,
+    groups: usize,
+    eps: f32,
+    forget_gain_group_major: bool,
+    group_major_out: bool,
+    m_group_major: bool,
+) -> Result<Tensor> {
     let device = metal_device(x)?;
     let (tokens, x_groups, hidden) = x.dims3()?;
     let (weight_rows, weight_hidden) = weight.dims2()?;
+    let expected_m_dims = if m_group_major {
+        [groups, tokens, hidden]
+    } else {
+        [tokens, groups, hidden]
+    };
     if groups == 0
         || (x_groups != 1 && x_groups != groups)
-        || message.dims() != [tokens, groups, hidden]
+        || message.dims() != expected_m_dims
         || forget_gain.elem_count() != tokens * groups * 2 * hidden
         || weight_hidden != hidden
         || weight_rows == 0
@@ -3880,7 +5581,9 @@ pub(super) fn gate_combine_norm(
         eps,
         groups: to_u32(groups, "gate groups")?,
         x_groups: to_u32(x_groups, "gate inputs")?,
-        flags: u32::from(forget_gain_group_major) | (u32::from(group_major_out) << 1),
+        flags: u32::from(forget_gain_group_major)
+            | (u32::from(group_major_out) << 1)
+            | (u32::from(m_group_major) << 2),
         weight_rows: to_u32(weight_rows, "gate norm rows")?,
     };
     let name = if fg_is_f16 {
@@ -4103,17 +5806,26 @@ struct Bf16MvManyParams {
     out2: u32,
     tiles0: u32,
     tiles01: u32,
+    sumsq_len: u32,
+    rms_eps: f32,
 }
 
 /// Up to three single-token BF16 projections `(x, weight)` of the same input
-/// width in one Metal launch.
-pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tensor>> {
+/// width in one Metal launch, with optional deferred per-projection RMS
+/// normalization (`part_sumsq` `[pairs.len(), sumsq_len]`, `eps`).
+pub(super) fn bf16_matvec_many_rms(
+    pairs: &[(&Tensor, &Tensor)],
+    rms: Option<(&Tensor, f32)>,
+) -> Result<Vec<Tensor>> {
     if !(2..=3).contains(&pairs.len()) {
         candle_core::bail!("Inkling 2 bf16_matvec_many expects 2 or 3 projections")
     }
     let device = metal_device(pairs[0].1)?;
     let (_, in_dim) = pairs[0].1.dims2()?;
     if !in_dim.is_multiple_of(4) {
+        if rms.is_some() {
+            candle_core::bail!("Inkling 2 bf16_matvec_many_rms requires in_dim % 4 == 0")
+        }
         return pairs.iter().map(|(x, w)| bf16_matvec(x, w)).collect();
     }
     let mut xs = Vec::with_capacity(pairs.len());
@@ -4130,6 +5842,9 @@ pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tenso
             || weight.dtype() != DType::BF16
             || !weight.is_contiguous()
         {
+            if rms.is_some() {
+                candle_core::bail!("Inkling 2 bf16_matvec_many_rms operand mismatch")
+            }
             return pairs.iter().map(|(x, w)| bf16_matvec(x, w)).collect();
         }
         let xh = held(x)?;
@@ -4140,6 +5855,9 @@ pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tenso
         };
         let woff = w_layout.start_offset() * 2;
         if !xoff.is_multiple_of(16) || !woff.is_multiple_of(8) {
+            if rms.is_some() {
+                candle_core::bail!("Inkling 2 bf16_matvec_many_rms operands misaligned")
+            }
             return pairs.iter().map(|(x, w)| bf16_matvec(x, w)).collect();
         }
         xs.push(xh);
@@ -4149,6 +5867,19 @@ pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tenso
         y_bufs.push(new_output(&device, out, "inkling_bf16_matvec_many")?);
     }
     let _keep_xs = xs;
+    let rms_held = rms
+        .map(|(t, eps)| Ok::<_, candle_core::Error>((held(t)?, eps)))
+        .transpose()?;
+    let rms_buf = match &rms_held {
+        Some((t, eps)) => {
+            let (b, len) = t.dims2()?;
+            if b != pairs.len() || len == 0 {
+                candle_core::bail!("Inkling 2 bf16_matvec_many_rms sumsq shape mismatch")
+            }
+            Some((tensor_buffer(t, "BF16 projection sumsq")?, len, *eps))
+        }
+        None => None,
+    };
     let tiles0 = outs[0].div_ceil(8);
     let tiles1 = outs[1].div_ceil(8);
     let tiles2 = outs.get(2).map_or(0, |o| o.div_ceil(8));
@@ -4160,13 +5891,23 @@ pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tenso
         out2: to_u32(*outs.get(2).unwrap_or(&0), "BF16 projection rows")?,
         tiles0: to_u32(tiles0, "BF16 projection tiles")?,
         tiles01: to_u32(tiles0 + tiles1, "BF16 projection tiles")?,
+        sumsq_len: to_u32(rms_buf.as_ref().map_or(0, |v| v.1), "BF16 sumsq len")?,
+        rms_eps: rms_buf.as_ref().map_or(0.0, |v| v.2),
     };
     let (w2_b, w2_o) = w_bufs.get(2).unwrap_or(&w_bufs[1]);
     let (x2_b, x2_o) = x_bufs.get(2).unwrap_or(&x_bufs[1]);
     let y2_b = y_bufs.get(2).unwrap_or(&y_bufs[1]);
+    let sumsq_in = rms_buf
+        .as_ref()
+        .map_or((&x_bufs[0].0, x_bufs[0].1), |((b, o), _, _)| (b, *o));
+    let kernel = if rms_buf.is_some() {
+        "inkling_bf16_matvec_many_rms"
+    } else {
+        "inkling_bf16_matvec_many"
+    };
     encode(
         &device,
-        "inkling_bf16_matvec_many",
+        kernel,
         &[
             (&w_bufs[0].0, w_bufs[0].1),
             (&x_bufs[0].0, x_bufs[0].1),
@@ -4174,6 +5915,7 @@ pub(super) fn bf16_matvec_many(pairs: &[(&Tensor, &Tensor)]) -> Result<Vec<Tenso
             (&x_bufs[1].0, x_bufs[1].1),
             (w2_b, *w2_o),
             (x2_b, *x2_o),
+            sumsq_in,
         ],
         &[(&y_bufs[0], 0), (&y_bufs[1], 0), (y2_b, 0)],
         &params,
@@ -4395,7 +6137,7 @@ pub(super) fn bf16_matvec_post_conv_1(
         ],
         &[(&out, 0), (&state, 0)],
         &params,
-        (out_dim.div_ceil(8), 1, 1),
+        (out_dim.div_ceil(4), 1, 1),
         64,
     )?;
     Ok((
@@ -4446,11 +6188,169 @@ pub(super) fn q8_0_matvec_with_softcap(
     Ok(wrap_output(&device, y, DType::F32, (1, out)))
 }
 
-/// Up to three single-token Q4_0 projections `(x, weights_u8, out_dim)` of the
-/// same `in_dim` in one Metal launch.
-pub(super) fn q4_0_matvec_many(
+/// Up to three single-token Q8_0 projections `(x, weights_u8, out_dim)` of the
+/// same `in_dim` in one Metal launch, with optional deferred RMS normalization.
+pub(super) fn q8_0_matvec_many_rms(
     pairs: &[(&Tensor, &Tensor, usize)],
     in_dim: usize,
+    rms: Option<(&Tensor, f32)>,
+) -> Result<Vec<Tensor>> {
+    if !(2..=3).contains(&pairs.len()) || !in_dim.is_multiple_of(32) {
+        candle_core::bail!("Inkling 2 q8_0_matvec_many geometry differs")
+    }
+    let device = metal_device(pairs[0].1)?;
+    let mut xs = Vec::with_capacity(pairs.len());
+    let mut x_bufs = Vec::with_capacity(pairs.len());
+    let mut w_bufs = Vec::with_capacity(pairs.len());
+    let mut outs = Vec::with_capacity(pairs.len());
+    let mut y_bufs = Vec::with_capacity(pairs.len());
+    for &(x, weights_u8, out) in pairs {
+        let xh = held(x)?;
+        let (xb, xoff) = tensor_buffer(&xh, "Q8_0 matvec input")?;
+        let (w_storage, w_layout) = weights_u8.storage_and_layout();
+        let candle_core::Storage::Metal(w_storage) = &*w_storage else {
+            return metal_only();
+        };
+        xs.push(xh);
+        x_bufs.push((xb, xoff));
+        w_bufs.push((w_storage.buffer().clone(), w_layout.start_offset()));
+        outs.push(out);
+        y_bufs.push(new_output(&device, out, "inkling_q8_0_matvec_many")?);
+    }
+    let _keep_xs = xs;
+    let rms_held = rms
+        .map(|(t, eps)| Ok::<_, candle_core::Error>((held(t)?, eps)))
+        .transpose()?;
+    let rms_buf = match &rms_held {
+        Some((t, eps)) => {
+            let (b, len) = t.dims2()?;
+            if b != pairs.len() || len == 0 {
+                candle_core::bail!("Inkling 2 q8_0_matvec_many_rms sumsq shape mismatch")
+            }
+            Some((tensor_buffer(t, "Q8_0 sumsq")?, len, *eps))
+        }
+        None => None,
+    };
+    let tiles0 = outs[0].div_ceil(8);
+    let tiles1 = outs[1].div_ceil(8);
+    let tiles2 = outs.get(2).map_or(0, |o| o.div_ceil(8));
+    let total_tiles = tiles0 + tiles1 + tiles2;
+    let params = Bf16MvManyParams {
+        in_dim: to_u32(in_dim, "Q8_0 width")?,
+        out0: to_u32(outs[0], "Q8_0 rows")?,
+        out1: to_u32(outs[1], "Q8_0 rows")?,
+        out2: to_u32(*outs.get(2).unwrap_or(&0), "Q8_0 rows")?,
+        tiles0: to_u32(tiles0, "Q8_0 tiles")?,
+        tiles01: to_u32(tiles0 + tiles1, "Q8_0 tiles")?,
+        sumsq_len: to_u32(rms_buf.as_ref().map_or(0, |v| v.1), "Q8_0 sumsq len")?,
+        rms_eps: rms_buf.as_ref().map_or(0.0, |v| v.2),
+    };
+    let (w2_b, w2_o) = w_bufs.get(2).unwrap_or(&w_bufs[1]);
+    let (x2_b, x2_o) = x_bufs.get(2).unwrap_or(&x_bufs[1]);
+    let y2_b = y_bufs.get(2).unwrap_or(&y_bufs[1]);
+    let sumsq_in = rms_buf
+        .as_ref()
+        .map_or((&x_bufs[0].0, x_bufs[0].1), |((b, o), _, _)| (b, *o));
+    let kernel = if rms_buf.is_some() {
+        "inkling_q8_0_matvec_many_rms"
+    } else {
+        "inkling_q8_0_matvec_many"
+    };
+    encode(
+        &device,
+        kernel,
+        &[
+            (&w_bufs[0].0, w_bufs[0].1),
+            (&x_bufs[0].0, x_bufs[0].1),
+            (&w_bufs[1].0, w_bufs[1].1),
+            (&x_bufs[1].0, x_bufs[1].1),
+            (w2_b, *w2_o),
+            (x2_b, *x2_o),
+            sumsq_in,
+        ],
+        &[(&y_bufs[0], 0), (&y_bufs[1], 0), (y2_b, 0)],
+        &params,
+        (total_tiles, 1, 1),
+        64,
+    )?;
+    Ok(y_bufs
+        .into_iter()
+        .zip(outs)
+        .map(|(y, out)| wrap_output(&device, y, DType::F32, (1, out)))
+        .collect())
+}
+
+/// Single-token fused Q8_0 projection + static `post_conv` + optional `residual`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn q8_0_matvec_post_conv_1(
+    x: &Tensor,
+    weights_u8: &Tensor,
+    out_dim: usize,
+    in_dim: usize,
+    past: Option<&Tensor>,
+    conv_weight: &Tensor,
+    residual: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
+    let device = metal_device(weights_u8)?;
+    let (_, conv_width) = conv_weight.dims2()?;
+    let history = conv_width - 1;
+    let xh = held(x)?;
+    let (x_buf, x_off) = tensor_buffer(&xh, "Q8_0 matvec input")?;
+    let (w_storage, w_layout) = weights_u8.storage_and_layout();
+    let candle_core::Storage::Metal(w_storage) = &*w_storage else {
+        return metal_only();
+    };
+    let past_h = past.map(held).transpose()?;
+    let past_b = past_h
+        .as_ref()
+        .map(|p| tensor_buffer(p, "post_conv past"))
+        .transpose()?;
+    let cw_h = held(conv_weight)?;
+    let (cw_buf, cw_off) = tensor_buffer(&cw_h, "post_conv weight")?;
+    let res_h = residual.map(held).transpose()?;
+    let res_b = res_h
+        .as_ref()
+        .map(|r| tensor_buffer(r, "post_conv residual"))
+        .transpose()?;
+    let params = MvPostConv1Params {
+        in_dim: to_u32(in_dim, "Q8_0 width")?,
+        out_dim: to_u32(out_dim, "Q8_0 rows")?,
+        width: to_u32(conv_width, "conv width")?,
+        has_past: u32::from(past_b.is_some()),
+        has_residual: u32::from(res_b.is_some()),
+        conv_scale: 1.0 / ((conv_width + 1) as f32).sqrt(),
+    };
+    let out = new_output(&device, out_dim, "inkling_q8_0_mv_pc_out")?;
+    let state = new_output(&device, history * out_dim, "inkling_q8_0_mv_pc_state")?;
+    let past_in = past_b.as_ref().map_or((&x_buf, x_off), |b| (&b.0, b.1));
+    let res_in = res_b.as_ref().map_or((&x_buf, x_off), |b| (&b.0, b.1));
+    encode(
+        &device,
+        "inkling_q8_0_matvec_post_conv_1",
+        &[
+            (w_storage.buffer(), w_layout.start_offset()),
+            (&x_buf, x_off),
+            past_in,
+            (&cw_buf, cw_off),
+            res_in,
+        ],
+        &[(&out, 0), (&state, 0)],
+        &params,
+        (out_dim.div_ceil(4), 1, 1),
+        64,
+    )?;
+    Ok((
+        wrap_output(&device, out, DType::F32, (1, out_dim)),
+        wrap_output(&device, state, DType::F32, (history, out_dim)),
+    ))
+}
+
+/// Up to three single-token Q4_0 projections `(x, weights_u8, out_dim)` of the
+/// same `in_dim` in one Metal launch, with optional deferred RMS normalization.
+pub(super) fn q4_0_matvec_many_rms(
+    pairs: &[(&Tensor, &Tensor, usize)],
+    in_dim: usize,
+    rms: Option<(&Tensor, f32)>,
 ) -> Result<Vec<Tensor>> {
     if !(2..=3).contains(&pairs.len()) || !in_dim.is_multiple_of(32) {
         candle_core::bail!("Inkling 2 q4_0_matvec_many geometry differs")
@@ -4475,6 +6375,19 @@ pub(super) fn q4_0_matvec_many(
         y_bufs.push(new_output(&device, out, "inkling_q4_0_matvec_many")?);
     }
     let _keep_xs = xs;
+    let rms_held = rms
+        .map(|(t, eps)| Ok::<_, candle_core::Error>((held(t)?, eps)))
+        .transpose()?;
+    let rms_buf = match &rms_held {
+        Some((t, eps)) => {
+            let (b, len) = t.dims2()?;
+            if b != pairs.len() || len == 0 {
+                candle_core::bail!("Inkling 2 q4_0_matvec_many_rms sumsq shape mismatch")
+            }
+            Some((tensor_buffer(t, "Q4_0 sumsq")?, len, *eps))
+        }
+        None => None,
+    };
     let tiles0 = outs[0].div_ceil(8);
     let tiles1 = outs[1].div_ceil(8);
     let tiles2 = outs.get(2).map_or(0, |o| o.div_ceil(8));
@@ -4486,13 +6399,23 @@ pub(super) fn q4_0_matvec_many(
         out2: to_u32(*outs.get(2).unwrap_or(&0), "Q4_0 rows")?,
         tiles0: to_u32(tiles0, "Q4_0 tiles")?,
         tiles01: to_u32(tiles0 + tiles1, "Q4_0 tiles")?,
+        sumsq_len: to_u32(rms_buf.as_ref().map_or(0, |v| v.1), "Q4_0 sumsq len")?,
+        rms_eps: rms_buf.as_ref().map_or(0.0, |v| v.2),
     };
     let (w2_b, w2_o) = w_bufs.get(2).unwrap_or(&w_bufs[1]);
     let (x2_b, x2_o) = x_bufs.get(2).unwrap_or(&x_bufs[1]);
     let y2_b = y_bufs.get(2).unwrap_or(&y_bufs[1]);
+    let sumsq_in = rms_buf
+        .as_ref()
+        .map_or((&x_bufs[0].0, x_bufs[0].1), |((b, o), _, _)| (b, *o));
+    let kernel = if rms_buf.is_some() {
+        "inkling_q4_0_matvec_many_rms"
+    } else {
+        "inkling_q4_0_matvec_many"
+    };
     encode(
         &device,
-        "inkling_q4_0_matvec_many",
+        kernel,
         &[
             (&w_bufs[0].0, w_bufs[0].1),
             (&x_bufs[0].0, x_bufs[0].1),
@@ -4500,6 +6423,7 @@ pub(super) fn q4_0_matvec_many(
             (&x_bufs[1].0, x_bufs[1].1),
             (w2_b, *w2_o),
             (x2_b, *x2_o),
+            sumsq_in,
         ],
         &[(&y_bufs[0], 0), (&y_bufs[1], 0), (y2_b, 0)],
         &params,
@@ -4518,6 +6442,8 @@ struct F32MvParams {
     batch: u32,
     in_dim: u32,
     out_dim: u32,
+    sumsq_len: u32,
+    rms_eps: f32,
 }
 
 const F32_MV_T_KERNELS: [&str; 8] = [
@@ -4568,6 +6494,16 @@ const F16_MV_NT_KERNELS: [&str; 8] = [
 /// reading F32 or F16 `weight` once across `1 <= T <= 8` rows. Returns `None` if
 /// shape or alignment falls outside the fast path.
 pub(super) fn try_f32_matvec_t_rows(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
+    try_f32_matvec_t_rows_rms(x, weight, None)
+}
+
+/// [`try_f32_matvec_t_rows`] with optional deferred single-token RMS
+/// normalization (`part_sumsq` `[batch, sumsq_len]`, `eps`).
+pub(super) fn try_f32_matvec_t_rows_rms(
+    x: &Tensor,
+    weight: &Tensor,
+    rms: Option<(&Tensor, f32)>,
+) -> Result<Option<Tensor>> {
     let w_f16 = weight.dtype() == DType::F16;
     if !x.device().is_metal() || x.dtype() != DType::F32 || (!w_f16 && weight.dtype() != DType::F32)
     {
@@ -4579,6 +6515,9 @@ pub(super) fn try_f32_matvec_t_rows(x: &Tensor, weight: &Tensor) -> Result<Optio
         _ => return Ok(None),
     };
     if !(1..=8).contains(&tokens) || in_dim == 0 || out_dim == 0 || !in_dim.is_multiple_of(4) {
+        return Ok(None);
+    }
+    if rms.is_some() && tokens != 1 {
         return Ok(None);
     }
     let x = held(x)?;
@@ -4593,11 +6532,26 @@ pub(super) fn try_f32_matvec_t_rows(x: &Tensor, weight: &Tensor) -> Result<Optio
     if !x_off.is_multiple_of(16) || !w_off.is_multiple_of(w_align) {
         return Ok(None);
     }
+    let rms_held = rms
+        .map(|(t, eps)| Ok::<_, candle_core::Error>((held(t)?, eps)))
+        .transpose()?;
+    let rms_buf = match &rms_held {
+        Some((t, eps)) => {
+            let (b, len) = t.dims2()?;
+            if b != batch || len == 0 {
+                return Ok(None);
+            }
+            Some((tensor_buffer(t, "F32 mv_t sumsq")?, len, *eps))
+        }
+        None => None,
+    };
     let device = metal_device(&x)?;
     let params = F32MvParams {
         batch: to_u32(batch, "F32 mv_t batch")?,
         in_dim: to_u32(in_dim, "F32 mv_t in_dim")?,
         out_dim: to_u32(out_dim, "F32 mv_t out_dim")?,
+        sumsq_len: to_u32(rms_buf.as_ref().map_or(0, |v| v.1), "F32 mv_t sumsq")?,
+        rms_eps: rms_buf.as_ref().map_or(0.0, |v| v.2),
     };
     let kernel = if w_f16 {
         F16_MV_T_KERNELS[tokens - 1]
@@ -4606,21 +6560,149 @@ pub(super) fn try_f32_matvec_t_rows(x: &Tensor, weight: &Tensor) -> Result<Optio
     };
     let threads = if tokens == 1 { 192 } else { 32 };
     let y = new_output(&device, batch * tokens * out_dim, kernel)?;
-    encode(
-        &device,
-        kernel,
-        &[(&w_buf, w_off), (&x_buf, x_off)],
-        &[(&y, 0)],
-        &params,
-        (out_dim, batch, 1),
-        threads,
-    )?;
+    if tokens == 1 {
+        let sumsq_in = rms_buf
+            .as_ref()
+            .map_or((&x_buf, x_off), |((b, o), _, _)| (b, *o));
+        encode(
+            &device,
+            kernel,
+            &[(&w_buf, w_off), (&x_buf, x_off), sumsq_in],
+            &[(&y, 0)],
+            &params,
+            (out_dim, batch, 1),
+            threads,
+        )?;
+    } else {
+        encode(
+            &device,
+            kernel,
+            &[(&w_buf, w_off), (&x_buf, x_off)],
+            &[(&y, 0)],
+            &params,
+            (out_dim, batch, 1),
+            threads,
+        )?;
+    }
     let shape = if rank2 {
         Shape::from((tokens, out_dim))
     } else {
         Shape::from((batch, tokens, out_dim))
     };
     Ok(Some(wrap_output(&device, y, DType::F32, shape)))
+}
+
+#[repr(C)]
+struct MvNtGateCombine1Params {
+    batch: u32,
+    in_dim: u32,
+    hidden: u32,
+    x_groups: u32,
+    weight_rows: u32,
+    ntg: u32,
+}
+
+/// Single-token fused `reduced @ forget_gain` + `gate_combine` + `norm_weight`
+/// multiply, returning `(weighted_out, part_sumsq)` where `weighted_out` is
+/// `[batch, 1, hidden]` (or `[1, hidden]` for `batch == 1` when `rank2_out`)
+/// and `part_sumsq` is `[batch, ntg]` for deterministic deferred RMS scaling
+/// inside the downstream linear consumer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mv_nt_gate_combine_1(
+    reduced: &Tensor,
+    forget_gain: &Tensor,
+    x: &Tensor,
+    message: &Tensor,
+    norm_weight: &Tensor,
+    rank2_out: bool,
+) -> Result<(Tensor, Tensor)> {
+    let w_f16 = forget_gain.dtype() == DType::F16;
+    if !reduced.device().is_metal()
+        || reduced.dtype() != DType::F32
+        || (!w_f16 && forget_gain.dtype() != DType::F32)
+    {
+        candle_core::bail!("Inkling 2 mv_nt_gate_combine_1 requires Metal F32/F16 tensors")
+    }
+    let (batch, k_dim, out_2h) = match (reduced.dims(), forget_gain.dims()) {
+        ([1, k], [wk, o]) if k == wk => (1, *k, *o),
+        ([b, 1, k], [wb, wk, o]) if b == wb && k == wk => (*b, *k, *o),
+        _ => candle_core::bail!("Inkling 2 mv_nt_gate_combine_1 shape mismatch"),
+    };
+    let hidden = out_2h / 2;
+    let (x_tokens, x_groups, x_hidden) = match x.dims() {
+        [1, h] => (1, 1, *h),
+        [1, xg, h] => (1, *xg, *h),
+        _ => candle_core::bail!("Inkling 2 mv_nt_gate_combine_1 x shape mismatch"),
+    };
+    let (weight_rows, w_hidden) = norm_weight.dims2()?;
+    if x_tokens != 1
+        || out_2h != hidden * 2
+        || hidden == 0
+        || !hidden.is_multiple_of(4)
+        || x_hidden != hidden
+        || w_hidden != hidden
+        || !(x_groups == 1 || x_groups == batch)
+        || message.elem_count() != batch * hidden
+        || !(1..=64).contains(&k_dim)
+        || weight_rows == 0
+    {
+        candle_core::bail!("Inkling 2 mv_nt_gate_combine_1 geometry differs")
+    }
+    let device = metal_device(reduced)?;
+    let r_h = held(reduced)?;
+    let fg_h = held(forget_gain)?;
+    let x_h = held(x)?;
+    let m_h = held(message)?;
+    let nw_h = held(norm_weight)?;
+    let (r_buf, r_off) = tensor_buffer(&r_h, "mv_nt_gc reduced")?;
+    let (fg_buf, fg_off) = if w_f16 {
+        f16_buffer(&fg_h, "mv_nt_gc fg")?
+    } else {
+        tensor_buffer(&fg_h, "mv_nt_gc fg")?
+    };
+    let (x_buf, x_off) = tensor_buffer(&x_h, "mv_nt_gc x")?;
+    let (m_buf, m_off) = tensor_buffer(&m_h, "mv_nt_gc m")?;
+    let (nw_buf, nw_off) = tensor_buffer(&nw_h, "mv_nt_gc norm")?;
+    let ntg = hidden.div_ceil(64);
+    let params = MvNtGateCombine1Params {
+        batch: to_u32(batch, "mv_nt_gc batch")?,
+        in_dim: to_u32(k_dim, "mv_nt_gc k")?,
+        hidden: to_u32(hidden, "mv_nt_gc hidden")?,
+        x_groups: to_u32(x_groups, "mv_nt_gc x_groups")?,
+        weight_rows: to_u32(weight_rows, "mv_nt_gc weight_rows")?,
+        ntg: to_u32(ntg, "mv_nt_gc ntg")?,
+    };
+    let kernel = if w_f16 {
+        "inkling_f16_mv_nt_gate_combine_1"
+    } else {
+        "inkling_f32_mv_nt_gate_combine_1"
+    };
+    let out = new_output(&device, batch * hidden, kernel)?;
+    let part_sumsq = new_output(&device, batch * ntg, "inkling_mv_nt_gc_sumsq")?;
+    encode(
+        &device,
+        kernel,
+        &[
+            (&fg_buf, fg_off),
+            (&r_buf, r_off),
+            (&x_buf, x_off),
+            (&m_buf, m_off),
+            (&nw_buf, nw_off),
+        ],
+        &[(&out, 0), (&part_sumsq, 0)],
+        &params,
+        (ntg, batch, 1),
+        128,
+    )?;
+    let out_shape = if rank2_out {
+        Shape::from((1, hidden))
+    } else {
+        Shape::from((batch, 1, hidden))
+    };
+    Ok((
+        wrap_output(&device, out, DType::F32, out_shape),
+        wrap_output(&device, part_sumsq, DType::F32, (batch, ntg)),
+    ))
 }
 
 /// Batched `[B, T, K] @ [B, K, out]` (or 2-D `[T, K] @ [K, out]`) reading F32
@@ -4652,6 +6734,8 @@ pub(super) fn try_f32_matvec_nt_rows(x: &Tensor, weight: &Tensor) -> Result<Opti
         batch: to_u32(batch, "F32 mv_nt batch")?,
         in_dim: to_u32(k_dim, "F32 mv_nt k_dim")?,
         out_dim: to_u32(out_dim, "F32 mv_nt out_dim")?,
+        sumsq_len: 0,
+        rms_eps: 0.0,
     };
     let w_align = if w_f16 { 8 } else { 16 };
     let use_v4 = tokens == 1 && out_dim.is_multiple_of(4) && w_off.is_multiple_of(w_align);

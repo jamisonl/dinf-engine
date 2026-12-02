@@ -55,24 +55,26 @@ kernel void dinf_deepseek_mla_layout_rope_f32(
   index /= seq_len;
   const uint head = index % num_heads;
   const uint lane = index / num_heads;
-  const uint token_row = lane * seq_len + token;
+  const ulong token_row = ulong(lane) * ulong(seq_len) + ulong(token);
 
   if (output_kind == 2) {
-    const uint kv_source_dim = num_heads * (nope_dim + value_dim);
-    const uint source = token_row * kv_source_dim
-        + head * (nope_dim + value_dim) + nope_dim + column;
+    const ulong kv_head_dim = ulong(nope_dim) + ulong(value_dim);
+    const ulong kv_source_dim = ulong(num_heads) * kv_head_dim;
+    const ulong source = token_row * kv_source_dim
+        + ulong(head) * kv_head_dim + ulong(nope_dim) + ulong(column);
     output[gid] = kv_input[source];
     return;
   }
 
   if (column < nope_dim) {
     if (output_kind == 0) {
-      const uint source = token_row * num_heads * qk_dim + head * qk_dim + column;
+      const ulong source = token_row * ulong(num_heads) * ulong(qk_dim)
+          + ulong(head) * ulong(qk_dim) + ulong(column);
       output[gid] = q_input[source];
     } else {
-      const uint kv_head_dim = nope_dim + value_dim;
-      const uint source = token_row * num_heads * kv_head_dim
-          + head * kv_head_dim + column;
+      const ulong kv_head_dim = ulong(nope_dim) + ulong(value_dim);
+      const ulong source = token_row * ulong(num_heads) * kv_head_dim
+          + ulong(head) * kv_head_dim + ulong(column);
       output[gid] = kv_input[source];
     }
     return;
@@ -81,13 +83,13 @@ kernel void dinf_deepseek_mla_layout_rope_f32(
   const uint rotary_column = column - nope_dim;
   const uint pair = rotary_column / 2;
   const uint first_column = pair * 2;
-  const uint source_base = output_kind == 0
-      ? token_row * num_heads * qk_dim + head * qk_dim + nope_dim
-      : token_row * (kv_rank + rope_dim) + kv_rank;
+  const ulong source_base = output_kind == 0
+      ? token_row * ulong(num_heads) * ulong(qk_dim) + ulong(head) * ulong(qk_dim) + ulong(nope_dim)
+      : token_row * (ulong(kv_rank) + ulong(rope_dim)) + ulong(kv_rank);
   device const float *source_buffer = output_kind == 0 ? q_input : kv_mixed;
-  const float first = source_buffer[source_base + first_column];
-  const float second = source_buffer[source_base + first_column + 1];
-  const uint rope_index = (start_pos + token) * (rope_dim / 2) + pair;
+  const float first = source_buffer[source_base + ulong(first_column)];
+  const float second = source_buffer[source_base + ulong(first_column) + 1];
+  const ulong rope_index = (ulong(start_pos) + ulong(token)) * ulong(rope_dim / 2) + ulong(pair);
   const float c = cos[rope_index];
   const float s = sin[rope_index];
   if (rotary_column % 2 == 0) {
@@ -213,9 +215,40 @@ impl CustomOp3 for DeepseekMlaLayout<'_> {
             candle_core::bail!("fused DeepSeek MLA tensors are on different Metal devices")
         }
 
-        let qk_elements = self.batch * self.num_heads * self.seq_len * qk_dim;
-        let value_elements = self.batch * self.num_heads * self.seq_len * self.value_dim;
-        let elements = qk_elements * 2 + value_elements;
+        let qk_elements = self
+            .batch
+            .checked_mul(self.num_heads)
+            .and_then(|n| n.checked_mul(self.seq_len))
+            .and_then(|n| n.checked_mul(qk_dim))
+            .ok_or_else(|| candle_core::Error::Msg("fused DeepSeek MLA QK size overflow".into()))?;
+        let value_elements = self
+            .batch
+            .checked_mul(self.num_heads)
+            .and_then(|n| n.checked_mul(self.seq_len))
+            .and_then(|n| n.checked_mul(self.value_dim))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("fused DeepSeek MLA value size overflow".into())
+            })?;
+        let elements = qk_elements
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(value_elements))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("fused DeepSeek MLA output size overflow".into())
+            })?;
+        let mixed_elements = self
+            .batch
+            .checked_mul(self.seq_len)
+            .and_then(|n| n.checked_mul(self.kv_rank.checked_add(self.rope_dim)?))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("fused DeepSeek MLA mixed size overflow".into())
+            })?;
+        let max_rope_index = self
+            .start_pos
+            .checked_add(self.seq_len)
+            .and_then(|end| end.checked_mul(half_dim))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("fused DeepSeek MLA RoPE index overflow".into())
+            })?;
         if elements == 0
             || self.batch > u32::MAX as usize
             || self.seq_len > u32::MAX as usize
@@ -225,7 +258,10 @@ impl CustomOp3 for DeepseekMlaLayout<'_> {
             || self.value_dim > u32::MAX as usize
             || self.kv_rank > u32::MAX as usize
             || self.start_pos > u32::MAX as usize
+            || qk_dim > u32::MAX as usize
             || elements > u32::MAX as usize
+            || mixed_elements > u32::MAX as usize
+            || max_rope_index > u32::MAX as usize
         {
             candle_core::bail!("fused DeepSeek MLA geometry is unsupported")
         }
@@ -292,6 +328,54 @@ impl CustomOp3 for DeepseekMlaLayout<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn checked_mla_layout_elements(
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    nope_dim: usize,
+    rope_dim: usize,
+    value_dim: usize,
+    kv_rank: usize,
+    start_pos: usize,
+) -> Option<(usize, usize, usize)> {
+    if rope_dim == 0 || !rope_dim.is_multiple_of(2) {
+        return None;
+    }
+    let qk_dim = nope_dim.checked_add(rope_dim)?;
+    let half_dim = rope_dim / 2;
+    let qk_elements = batch
+        .checked_mul(num_heads)?
+        .checked_mul(seq_len)?
+        .checked_mul(qk_dim)?;
+    let value_elements = batch
+        .checked_mul(num_heads)?
+        .checked_mul(seq_len)?
+        .checked_mul(value_dim)?;
+    let elements = qk_elements.checked_mul(2)?.checked_add(value_elements)?;
+    let mixed_elements = batch
+        .checked_mul(seq_len)?
+        .checked_mul(kv_rank.checked_add(rope_dim)?)?;
+    let max_rope_index = start_pos.checked_add(seq_len)?.checked_mul(half_dim)?;
+    if elements == 0
+        || batch > u32::MAX as usize
+        || seq_len > u32::MAX as usize
+        || num_heads > u32::MAX as usize
+        || nope_dim > u32::MAX as usize
+        || rope_dim > u32::MAX as usize
+        || value_dim > u32::MAX as usize
+        || kv_rank > u32::MAX as usize
+        || start_pos > u32::MAX as usize
+        || qk_dim > u32::MAX as usize
+        || elements > u32::MAX as usize
+        || mixed_elements > u32::MAX as usize
+        || max_rope_index > u32::MAX as usize
+    {
+        return None;
+    }
+    Some((qk_elements, value_elements, elements))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_fused_mla_layout(
     q: &Tensor,
     kv: &Tensor,
@@ -307,6 +391,11 @@ pub(super) fn try_fused_mla_layout(
     kv_rank: usize,
     start_pos: usize,
 ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let Some((qk_elements, value_elements, _)) = checked_mla_layout_elements(
+        batch, seq_len, num_heads, nope_dim, rope_dim, value_dim, kv_rank, start_pos,
+    ) else {
+        return Ok(None);
+    };
     if !q.device().is_metal()
         || q.dtype() != DType::F32
         || kv.dtype() != DType::F32
@@ -334,8 +423,6 @@ pub(super) fn try_fused_mla_layout(
         },
     )?;
     let qk_dim = nope_dim + rope_dim;
-    let qk_elements = batch * num_heads * seq_len * qk_dim;
-    let value_elements = batch * num_heads * seq_len * value_dim;
     let q = packed
         .narrow(0, 0, qk_elements)?
         .reshape((batch, num_heads, seq_len, qk_dim))?;
@@ -454,5 +541,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn checked_mla_layout_elements_rejects_invalid_and_overflowing_geometries() {
+        use super::{MLA_LAYOUT_MSL, checked_mla_layout_elements};
+
+        // Valid geometry computes exact element counts.
+        assert_eq!(
+            checked_mla_layout_elements(2, 16, 4, 64, 32, 64, 128, 1024),
+            Some((2 * 4 * 16 * 96, 2 * 4 * 16 * 64, 2 * 4 * 16 * (96 * 2 + 64)))
+        );
+        // Zero / odd rope_dim or zero batch/seq/heads rejected cleanly.
+        assert!(checked_mla_layout_elements(1, 8, 4, 64, 0, 64, 128, 0).is_none());
+        assert!(checked_mla_layout_elements(1, 8, 4, 64, 31, 64, 128, 0).is_none());
+        assert!(checked_mla_layout_elements(0, 8, 4, 64, 32, 64, 128, 0).is_none());
+        // Overflowing output elements, mixed_elements, or rope_index rejected.
+        assert!(checked_mla_layout_elements(1, 1 << 20, 64, 128, 64, 128, 512, 0).is_none());
+        assert!(checked_mla_layout_elements(1, 1 << 20, 1, 2, 2, 2, 1 << 20, 0).is_none());
+        assert!(
+            checked_mla_layout_elements(1, 1, 1, 2, 128, 2, 16, (u32::MAX as usize) / 32).is_none()
+        );
+        // MSL uses 64-bit ulong index math for rope_index and source offsets.
+        assert!(MLA_LAYOUT_MSL.contains("const ulong rope_index = (ulong(start_pos)"));
+        assert!(MLA_LAYOUT_MSL.contains("const ulong token_row = ulong(lane)"));
     }
 }

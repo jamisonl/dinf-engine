@@ -23,11 +23,6 @@ impl PipelineStage {
     ) -> std::result::Result<Vec<SpeculativeVerification>, DecodeBatchStepError> {
         self.preflight_speculative_batch(states, anchors, block_size)
             .map_err(RetryScalar)?;
-        let mut checkpoints = states
-            .iter()
-            .map(|s| self.checkpoint_session_state(s))
-            .collect::<Result<Vec<_>>>()
-            .map_err(RetryScalar)?;
         let draft = self.speculative.as_ref().unwrap();
         let layer_ids = draft.target_layers().to_vec();
         let mut inputs = Vec::with_capacity(states.len());
@@ -42,65 +37,89 @@ impl PipelineStage {
                     block_size,
                     self.arch.as_ref(),
                 )
-                .map_err(Terminal)?;
+                .map_err(RetryScalar)?;
             draft_times.push(started.elapsed());
             if proposed.len() + 1 != block_size {
-                return Err(Terminal(anyhow::anyhow!(
+                return Err(RetryScalar(anyhow::anyhow!(
                     "DFlash draft block length changed"
                 )));
             }
             inputs.push(std::iter::once(anchor).chain(proposed).collect::<Vec<_>>());
         }
+        // Pre-grow preallocated F16 and packed Q8 attention buffers before taking
+        // checkpoints so checkpoints share already-grown storage and never pin
+        // old Metal buffers across all layers during verification growth.
+        for state in states.iter_mut() {
+            self.pregrow_preallocated_attention(state, block_size)
+                .map_err(RetryScalar)?;
+        }
+        let mut checkpoints = states
+            .iter()
+            .map(|s| self.checkpoint_session_state(s))
+            .collect::<Result<Vec<_>>>()
+            .map_err(RetryScalar)?;
         for state in states.iter_mut() {
             self.detach_decode_batch(state);
         }
         let positions = states.iter().map(|s| s.next_position).collect::<Vec<_>>();
         let target_started = Instant::now();
-        let result = (|| -> Result<_> {
-            let outputs = self.arch.forward_speculative_batch(
-                &inputs,
-                &mut states
-                    .iter_mut()
-                    .map(|s| s.cache.as_mut_slice())
-                    .collect::<Vec<_>>(),
-                &positions,
-                &layer_ids,
-            )?;
-            anyhow::ensure!(
-                outputs.len() == states.len(),
-                "draft batch output count mismatch"
-            );
+        let result = (|| -> std::result::Result<_, DecodeBatchStepError> {
+            let outputs = self
+                .arch
+                .forward_speculative_batch(
+                    &inputs,
+                    &mut states
+                        .iter_mut()
+                        .map(|s| s.cache.as_mut_slice())
+                        .collect::<Vec<_>>(),
+                    &positions,
+                    &layer_ids,
+                )
+                .map_err(Terminal)?;
+            if outputs.len() != states.len() {
+                return Err(Terminal(anyhow::anyhow!(
+                    "draft batch output count mismatch"
+                )));
+            }
             for output in &outputs {
-                anyhow::ensure!(
-                    output.logits.dims() == [block_size, self.vocab_size]
-                        && output.captures.len() == layer_ids.len()
-                        && output
-                            .captures
-                            .iter()
-                            .all(|c| c.dims() == [block_size, self.hidden_dim]),
-                    "draft batch output shape mismatch"
-                );
+                if output.logits.dims() != [block_size, self.vocab_size]
+                    || output.captures.len() != layer_ids.len()
+                    || !output
+                        .captures
+                        .iter()
+                        .all(|c| c.dims() == [block_size, self.hidden_dim])
+                {
+                    return Err(Terminal(anyhow::anyhow!(
+                        "draft batch output shape mismatch"
+                    )));
+                }
             }
             for state in states.iter_mut() {
                 for cache in state.cache.iter_mut().flatten() {
-                    architectures::compact_fixed_layer_cache(cache)?;
+                    architectures::compact_fixed_layer_cache(cache).map_err(Terminal)?;
                 }
             }
             let allocations = states
                 .iter()
                 .map(|s| architectures::kv_cache_allocation_tokens(&s.cache))
-                .collect::<Result<Vec<_>>>()?;
-            let mut total = self.kv_token_budget.allocated();
+                .collect::<Result<Vec<_>>>()
+                .map_err(Terminal)?;
+            let mut attn_total = self.kv_token_budget.attention_allocated();
             for (state, &(_, allocated)) in states.iter().zip(&allocations) {
-                total = total
+                attn_total = attn_total
                     .checked_sub(state.kv_cache_allocation_tokens)
                     .and_then(|n| n.checked_add(allocated))
-                    .context("draft batch allocation overflow")?;
+                    .context("draft batch allocation overflow")
+                    .map_err(RetryScalar)?;
             }
-            anyhow::ensure!(
-                self.max_total_kv_tokens.is_none_or(|max| total <= max),
-                "draft batch exceeds resident KV limit"
-            );
+            let max_attn = self
+                .max_attention_allocation_slots_for_fixed(self.kv_token_budget.fixed_allocated())
+                .map_err(RetryScalar)?;
+            if max_attn.is_some_and(|max| attn_total > max) {
+                return Err(RetryScalar(anyhow::anyhow!(
+                    "draft batch exceeds resident KV limit"
+                )));
+            }
             for (state, (capacity, allocated)) in states.iter_mut().zip(allocations) {
                 state.kv_token_budget.add(block_size);
                 state
@@ -120,9 +139,14 @@ impl PipelineStage {
                 for (state, checkpoint) in states.iter_mut().zip(checkpoints.drain(..)) {
                     self.restore_session_checkpoint(state, checkpoint);
                 }
-                return Err(Terminal(
-                    error.context("shared DFlash target verification failed"),
-                ));
+                return Err(match error {
+                    RetryScalar(err) => {
+                        RetryScalar(err.context("shared DFlash target verification retry"))
+                    }
+                    Terminal(err) => {
+                        Terminal(err.context("shared DFlash target verification failed"))
+                    }
+                });
             }
         };
         Ok(outputs
@@ -183,7 +207,8 @@ impl PipelineStage {
                 && anchors.iter().all(|&t| (t as usize) < self.vocab_size),
             "invalid draft batch geometry"
         );
-        let mut additional = 0usize;
+        let mut additional_attn = 0usize;
+        let mut additional_fixed = 0usize;
         for state in states {
             anyhow::ensure!(
                 Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)
@@ -202,26 +227,33 @@ impl PipelineStage {
                 self.max_kv_tokens.is_none_or(|max| desired <= max),
                 "draft batch requires lane-local KV eviction"
             );
-            let allocated =
-                if self.preallocated_kv_cache && desired > state.kv_cache_lane_capacity_tokens {
-                    architectures::PreallocatedKvCache::next_capacity(
-                        state.kv_cache_lane_capacity_tokens,
-                        desired,
-                    )?
-                } else if self.preallocated_kv_cache {
-                    state.kv_cache_allocation_tokens
-                } else {
-                    desired
-                };
-            additional = additional
+            let allocated = self.predicted_allocation_for_cache(
+                desired,
+                false,
+                state.kv_cache_lane_capacity_tokens,
+                state.kv_cache_allocation_tokens,
+            )?;
+            additional_attn = additional_attn
                 .checked_add(allocated.saturating_sub(state.kv_cache_allocation_tokens))
                 .context("draft allocation overflow")?;
+            additional_fixed = additional_fixed
+                .checked_add(
+                    self.fixed_cache_budget_tokens()
+                        .saturating_sub(state.fixed_cache_allocation_tokens),
+                )
+                .context("draft fixed-state allocation overflow")?;
         }
-        self.release_prompt_cache_under_pressure(additional);
-        let allocated = self
+        self.release_prompt_cache_under_pressure_for(additional_attn, additional_fixed);
+        let total_fixed = self
             .kv_token_budget
-            .allocated()
-            .checked_add(additional)
+            .fixed_allocated()
+            .checked_add(additional_fixed)
+            .context("draft fixed-state allocation overflow")?;
+        let max_attn = self.max_attention_allocation_slots_for_fixed(total_fixed)?;
+        let attn_allocated = self
+            .kv_token_budget
+            .attention_allocated()
+            .checked_add(additional_attn)
             .context("draft allocation overflow")?;
         let retained = self
             .kv_token_budget
@@ -229,8 +261,7 @@ impl PipelineStage {
             .checked_add(rows * states.len())
             .context("draft KV overflow")?;
         anyhow::ensure!(
-            self.max_total_kv_tokens
-                .is_none_or(|max| allocated <= max && retained <= max),
+            max_attn.is_none_or(|max| attn_allocated <= max && retained <= max),
             "draft batch requires aggregate KV eviction"
         );
         Ok(())

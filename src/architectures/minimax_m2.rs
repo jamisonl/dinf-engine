@@ -1092,6 +1092,7 @@ impl MiniMaxM2Stage {
                 .synchronize()
                 .with_context(|| format!("failed to finish streaming MiniMax layer {layer}"))?;
         }
+        let num_layers = blocks.len();
         Ok(Self {
             embedding,
             blocks,
@@ -1100,7 +1101,7 @@ impl MiniMaxM2Stage {
             is_head: range.is_head(),
             is_tail: range.is_tail(),
             hidden_dim: metadata.hidden_dim,
-            num_layers: metadata.num_layers,
+            num_layers,
             vocab_size: metadata.vocab_size,
             device: device.clone(),
         })
@@ -1227,6 +1228,7 @@ impl MiniMaxM2Stage {
             md.expert_used_count,
         );
 
+        let num_layers = blocks.len();
         Ok(Self {
             embedding,
             blocks,
@@ -1235,7 +1237,7 @@ impl MiniMaxM2Stage {
             is_head: range.is_head(),
             is_tail: range.is_tail(),
             hidden_dim: md.hidden_dim,
-            num_layers: md.num_layers,
+            num_layers,
             vocab_size: md.vocab_size,
             device,
         })

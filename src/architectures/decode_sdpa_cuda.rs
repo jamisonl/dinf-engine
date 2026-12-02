@@ -543,12 +543,16 @@ pub(super) fn try_forward_gated(
     let (k_batch, kv_heads, kv_len, k_dim) = k.dims4()?;
     let (v_batch, v_heads, v_len, v_dim) = v.dims4()?;
     if q_seq != 1
+        || batch == 0
+        || q_heads == 0
         || (k_batch, v_batch) != (batch, batch)
         || v_heads != kv_heads
         || v_len != kv_len
         || k_dim != qk_dim
         || kv_heads == 0
         || !q_heads.is_multiple_of(kv_heads)
+        || k.stride().get(3).copied() != Some(1)
+        || v.stride().get(3).copied() != Some(1)
         || kv_len == 0
         || kv_len > MAX_KV_LEN
         || qk_dim == 0

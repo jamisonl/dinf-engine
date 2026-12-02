@@ -854,6 +854,7 @@ mod tests {
             len: 0,
             capacity,
             allocation_lanes: batch,
+            state_owner: PreallocatedKvCache::new_owner(),
         };
         let reference_k = Tensor::zeros((batch, kv_heads, capacity, qk_dim), DType::F16, &device)?;
         let reference_v = Tensor::zeros((batch, kv_heads, capacity, v_dim), DType::F16, &device)?;
@@ -981,6 +982,7 @@ mod tests {
                 len: *initial_positions.iter().max().unwrap(),
                 capacity,
                 allocation_lanes: batch,
+                state_owner: PreallocatedKvCache::new_owner(),
             })
         };
         let mut fused = make_cache()?;
@@ -1061,6 +1063,7 @@ mod tests {
             len: capacity,
             capacity,
             allocation_lanes: batch,
+            state_owner: PreallocatedKvCache::new_owner(),
         };
         let old_k_id = cache.k.id();
         let source_k = Tensor::full(3.0f32, (batch, heads, 1, head_dim), &device)?;
@@ -1131,6 +1134,7 @@ mod tests {
             len: capacity,
             capacity,
             allocation_lanes: batch,
+            state_owner: PreallocatedKvCache::new_owner(),
         };
         let old_k_id = cache.k.id();
         let source_k = Tensor::full(3.0f32, (batch, heads, 1, head_dim), &device)?;

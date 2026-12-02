@@ -232,9 +232,14 @@ enum MlpInputProjections {
     },
 }
 
-struct DeltaNetProjections {
-    qkv_gate: HomogeneousProjectionPair,
-    alpha_beta: HomogeneousProjectionPair,
+enum DeltaNetProjections {
+    /// All four DeltaNet input projections (`qkv`, `gate`, `alpha`, `beta`)
+    /// share one quantized dtype and input width and are packed into one matrix.
+    GroupedAll(Qwen35QMatMul),
+    Pairs {
+        qkv_gate: HomogeneousProjectionPair,
+        alpha_beta: HomogeneousProjectionPair,
+    },
 }
 
 enum HomogeneousProjectionPair {
@@ -384,10 +389,42 @@ impl Qwen35QMatMul {
         }
     }
 
+    fn forward_verify_groups(&self, _x: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MetalTensor(matmul) => matmul.forward_verify_groups(_x).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
     fn forward_swiglu(&self, _x: &Tensor) -> Result<Option<Tensor>> {
         match self {
             #[cfg(target_os = "macos")]
             Self::MetalTensor(matmul) => matmul.forward_swiglu(_x).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_swiglu_half(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.forward_swiglu_half(x).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn supports_half_input(&self, tokens: usize) -> bool {
+        match self {
+            Self::MetalTensor(matmul) => matmul.supports_half_input(tokens),
+            Self::Candle(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.forward_half_input(x).map_err(Into::into),
             Self::Candle(_) => Ok(None),
         }
     }
@@ -642,7 +679,7 @@ fn apply_partial_rotary_emb_with_positions(
 /// Return the scalar text position supported by the decode-preparation
 /// fusion. Any explicit M-RoPE schedule stays on the axis-aware path, even
 /// when it happens to contain a single token.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn fused_decode_text_position(
     seq_len: usize,
     start_pos: usize,
@@ -840,7 +877,7 @@ impl Mlp {
             if let Some(activated) = projection.forward_swiglu(x)? {
                 #[cfg(target_os = "macos")]
                 FUSED_Q6K_SWIGLU_LOGGED.get_or_init(|| {
-                    tracing::info!("fused Q6_K SwiGLU enabled for Qwen3.5");
+                    tracing::info!("fused quantized SwiGLU decode enabled for Qwen3.5");
                 });
                 return Ok(Some(activated));
             }
@@ -863,6 +900,15 @@ impl Mlp {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let MlpInputProjections::Grouped { projection, .. } = &self.input_projections
+            && x.rank() == 3
+            && self.down_proj.supports_half_input(x.dim(1)?)
+            && let Some(activated_half) = projection.forward_swiglu_half(x)?
+            && let Some(output) = self.down_proj.forward_half_input(&activated_half)?
+        {
+            return Ok(output);
+        }
         if let Some(activated) = self.grouped_activation(x)? {
             return self.down_proj.forward(&activated);
         }
@@ -908,6 +954,7 @@ impl Mlp {
         residual: &Tensor,
         next: Option<&RmsNorm>,
         allow_subchunk: bool,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         #[cfg(feature = "cuda")]
         if let Some(next) = next
@@ -925,13 +972,24 @@ impl Mlp {
                 None => Ok(((residual + projected)?, None)),
             };
         }
-        #[cfg(not(feature = "cuda"))]
-        let _ = next;
         let row_block = if allow_subchunk && x.device().is_metal() {
-            mlp_row_block()
+            mlp_row_block(tight_memory)
         } else {
             0
         };
+        #[cfg(target_os = "macos")]
+        if let Some(next) = next
+            && x.device().is_metal()
+            && x.dtype() == DType::F32
+            && residual.dtype() == DType::F32
+            && (row_block == 0 || x.rank() != 3 || x.dim(1)? <= row_block)
+        {
+            let projected = self.forward(x)?;
+            let (sum, normed) = next.forward_residual(residual, &projected)?;
+            return Ok((sum, Some(normed)));
+        }
+        #[cfg(not(any(feature = "cuda", target_os = "macos")))]
+        let _ = next;
         Ok((
             self.forward_residual_with_row_block(x, residual, row_block)?,
             None,
@@ -964,6 +1022,15 @@ impl Mlp {
     }
 
     fn forward_residual_rows(&self, x: &Tensor, residual: &Tensor) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let MlpInputProjections::Grouped { projection, .. } = &self.input_projections
+            && x.rank() == 3
+            && self.down_proj.supports_half_input(x.dim(1)?)
+            && let Some(activated_half) = projection.forward_swiglu_half(x)?
+            && let Some(projected) = self.down_proj.forward_half_input(&activated_half)?
+        {
+            return (residual + projected).map_err(Into::into);
+        }
         if let Some(activated) = self.grouped_activation(x)? {
             if let Some(output) = self.down_proj.forward_residual(&activated, residual)? {
                 #[cfg(target_os = "macos")]
@@ -1030,6 +1097,14 @@ impl HomogeneousProjectionPair {
                     label,
                     "zero-copy grouped Qwen decode split unavailable; using exact copy fallback"
                 );
+            } else if let Some(mut outputs) = projection.forward_verify_groups(x)? {
+                anyhow::ensure!(
+                    outputs.len() == 2,
+                    "grouped Qwen {label} verify output count changed"
+                );
+                let second = outputs.pop().unwrap();
+                let first = outputs.pop().unwrap();
+                return Ok((first, second));
             }
 
             let all = projection.forward(x)?;
@@ -1050,6 +1125,47 @@ impl HomogeneousProjectionPair {
 }
 
 impl DeltaNetProjections {
+    fn has_metal_decode_rows(&self) -> bool {
+        match self {
+            Self::GroupedAll(projection) => projection.has_metal_decode_rows(),
+            Self::Pairs {
+                qkv_gate,
+                alpha_beta,
+            } => qkv_gate.has_metal_decode_rows() && alpha_beta.has_metal_decode_rows(),
+        }
+    }
+
+    fn forward_decode_rows(
+        &self,
+        x: &Tensor,
+        conv_dim: usize,
+        value_dim: usize,
+        gate_dim: usize,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        match self {
+            Self::GroupedAll(projection) => {
+                let all = projection.forward_decode_rows(x)?;
+                let qkv = all.narrow(2, 0, conv_dim)?.contiguous()?;
+                let gate = all.narrow(2, conv_dim, value_dim)?.contiguous()?;
+                let alpha = all
+                    .narrow(2, conv_dim + value_dim, gate_dim)?
+                    .contiguous()?;
+                let beta = all
+                    .narrow(2, conv_dim + value_dim + gate_dim, gate_dim)?
+                    .contiguous()?;
+                Ok((qkv, gate, alpha, beta))
+            }
+            Self::Pairs {
+                qkv_gate,
+                alpha_beta,
+            } => {
+                let (qkv, gate) = qkv_gate.forward_decode_rows(x, conv_dim)?;
+                let (alpha, beta) = alpha_beta.forward_decode_rows(x, gate_dim)?;
+                Ok((qkv, gate, alpha, beta))
+            }
+        }
+    }
+
     fn forward(
         &self,
         x: &Tensor,
@@ -1059,19 +1175,70 @@ impl DeltaNetProjections {
         value_dim: usize,
         gate_dim: usize,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        if matches!(self.qkv_gate, HomogeneousProjectionPair::Grouped(_))
-            || matches!(self.alpha_beta, HomogeneousProjectionPair::Grouped(_))
+        if let Self::GroupedAll(projection) = self {
+            #[cfg(target_os = "macos")]
+            GROUPED_DELTANET_LOGGED.get_or_init(|| {
+                tracing::info!("homogeneous grouped DeltaNet projections enabled for Qwen3.5");
+            });
+            let grouped = if seq_len == 1 {
+                projection.forward_single_token_groups(x)?
+            } else {
+                projection.forward_verify_groups(x)?
+            };
+            if let Some(mut outputs) = grouped {
+                anyhow::ensure!(
+                    outputs.len() == 4,
+                    "grouped Qwen DeltaNet output count changed"
+                );
+                let beta = outputs.pop().unwrap();
+                let alpha = outputs.pop().unwrap();
+                let gate = outputs.pop().unwrap();
+                let qkv = outputs.pop().unwrap();
+                return Ok((
+                    qkv.squeeze(0)?.to_dtype(DType::F32)?,
+                    gate.to_dtype(DType::F32)?,
+                    alpha.squeeze(0)?.to_dtype(DType::F32)?,
+                    beta.squeeze(0)?.to_dtype(DType::F32)?,
+                ));
+            }
+            let all = projection.forward(x)?;
+            anyhow::ensure!(
+                all.dim(D::Minus1)? == conv_dim + value_dim + gate_dim * 2,
+                "grouped Qwen DeltaNet projection width changed"
+            );
+            let qkv = all.narrow(2, 0, conv_dim)?.contiguous()?;
+            let gate = all.narrow(2, conv_dim, value_dim)?.contiguous()?;
+            let alpha = all
+                .narrow(2, conv_dim + value_dim, gate_dim)?
+                .contiguous()?;
+            let beta = all
+                .narrow(2, conv_dim + value_dim + gate_dim, gate_dim)?
+                .contiguous()?;
+            return Ok((
+                qkv.squeeze(0)?.to_dtype(DType::F32)?,
+                gate.to_dtype(DType::F32)?,
+                alpha.squeeze(0)?.to_dtype(DType::F32)?,
+                beta.squeeze(0)?.to_dtype(DType::F32)?,
+            ));
+        }
+        let Self::Pairs {
+            qkv_gate,
+            alpha_beta,
+        } = self
+        else {
+            unreachable!()
+        };
+        if matches!(qkv_gate, HomogeneousProjectionPair::Grouped(_))
+            || matches!(alpha_beta, HomogeneousProjectionPair::Grouped(_))
         {
             #[cfg(target_os = "macos")]
             GROUPED_DELTANET_LOGGED.get_or_init(|| {
                 tracing::info!("homogeneous grouped DeltaNet projections enabled for Qwen3.5");
             });
             let (qkv, gate) =
-                self.qkv_gate
-                    .forward(x, seq_len, conv_dim, value_dim, "DeltaNet QKV/gate")?;
+                qkv_gate.forward(x, seq_len, conv_dim, value_dim, "DeltaNet QKV/gate")?;
             let (alpha, beta) =
-                self.alpha_beta
-                    .forward(x, seq_len, gate_dim, gate_dim, "DeltaNet alpha/beta")?;
+                alpha_beta.forward(x, seq_len, gate_dim, gate_dim, "DeltaNet alpha/beta")?;
             return Ok((
                 qkv.squeeze(0)?.to_dtype(DType::F32)?,
                 gate.to_dtype(DType::F32)?,
@@ -1088,7 +1255,7 @@ impl DeltaNetProjections {
                 first: alpha,
                 second: beta,
             },
-        ) = (&self.qkv_gate, &self.alpha_beta)
+        ) = (qkv_gate, alpha_beta)
         else {
             unreachable!()
         };
@@ -1143,9 +1310,10 @@ impl AttentionInputProjections {
         profile: bool,
         q_width: usize,
         kv_width: usize,
+        tight_memory: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let row_block = if x.device().is_metal() {
-            attention_projection_row_block()
+            attention_projection_row_block(tight_memory)
         } else {
             0
         };
@@ -1259,6 +1427,15 @@ impl AttentionInputProjections {
                 tracing::debug!(
                     "zero-copy grouped Qwen attention decode split unavailable; using exact copy fallback"
                 );
+            } else if let Some(mut outputs) = projection.forward_verify_groups(x)? {
+                anyhow::ensure!(
+                    outputs.len() == 3,
+                    "grouped Qwen attention verify output count changed"
+                );
+                let v = outputs.pop().unwrap();
+                let k = outputs.pop().unwrap();
+                let q = outputs.pop().unwrap();
+                return Ok((q, k, v));
             }
 
             // Multi-token grouped output is token-major. Materialize the
@@ -1381,9 +1558,10 @@ impl DeltaNetBlock {
         seq_len: usize,
         start_pos: usize,
         keep_speculative_snapshots: bool,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let row_block = if !keep_speculative_snapshots && x.device().is_metal() {
-            deltanet_row_block()
+            deltanet_row_block(tight_memory)
         } else {
             0
         };
@@ -1396,6 +1574,7 @@ impl DeltaNetBlock {
             start_pos,
             keep_speculative_snapshots,
             row_block,
+            tight_memory,
         )
     }
 
@@ -1410,6 +1589,7 @@ impl DeltaNetBlock {
         start_pos: usize,
         keep_speculative_snapshots: bool,
         row_block: usize,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let (b_sz, input_seq_len, _hidden_dim) = x.dims3()?;
         anyhow::ensure!(
@@ -1443,6 +1623,7 @@ impl DeltaNetBlock {
                     start_pos + start,
                     false,
                     false,
+                    tight_memory,
                 )?;
                 parts.push(part);
                 if x.device().is_metal() && start + len < seq_len {
@@ -1461,6 +1642,7 @@ impl DeltaNetBlock {
             start_pos,
             keep_speculative_snapshots,
             true,
+            tight_memory,
         )
     }
 
@@ -1475,6 +1657,7 @@ impl DeltaNetBlock {
         _start_pos: usize,
         keep_speculative_snapshots: bool,
         allow_mlp_subchunk: bool,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let profile = layer_profile_enabled();
 
@@ -1507,7 +1690,14 @@ impl DeltaNetBlock {
             cache,
             keep_speculative_snapshots,
         )?;
-        self.output_and_ffn_with_mlp_subchunk(x, &gated, false, next_norm, allow_mlp_subchunk)
+        self.output_and_ffn_with_mlp_subchunk(
+            x,
+            &gated,
+            false,
+            next_norm,
+            allow_mlp_subchunk,
+            tight_memory,
+        )
     }
 
     /// Only the scan reads or advances a request's recurrent state. Decode
@@ -1523,19 +1713,26 @@ impl DeltaNetBlock {
         let device = &qkv_all.device().clone();
         let profile = layer_profile_enabled();
         let started = profile.then(Instant::now);
-        let (conv_state, rec_state) = match cache.take() {
-            Some(c) => (c.conv_state, c.recurrent_state),
+        let (conv_state, rec_state, prev_owner) = match cache.take() {
+            Some(c) => (c.conv_state, c.recurrent_state, Some(c.state_owner)),
             None => (
                 exact_zero_f32_state((self.conv_dim, self.conv_kernel), device)?,
                 exact_zero_f32_state(
                     (self.num_v_heads, self.key_head_dim, self.value_head_dim),
                     device,
                 )?,
+                None,
             ),
         };
-        let initial_conv_state = conv_state.clone();
+        let initial_conv_state = keep_speculative_snapshots.then(|| conv_state.clone());
         #[cfg(target_os = "macos")]
-        let initial_rec_state = rec_state.clone();
+        let initial_rec_state = keep_speculative_snapshots.then(|| rec_state.clone());
+        #[cfg(target_os = "macos")]
+        let unique_state_owner = prev_owner
+            .as_ref()
+            .is_none_or(|owner| Arc::strong_count(owner) == 1);
+        #[cfg(target_os = "macos")]
+        let in_place_state = seq_len == 1 && !keep_speculative_snapshots && unique_state_owner;
         #[cfg(feature = "cuda")]
         let cuda_prefill = if !keep_speculative_snapshots
             && device.is_cuda()
@@ -1577,19 +1774,19 @@ impl DeltaNetBlock {
             && self.key_head_dim <= 256
             && (!keep_speculative_snapshots || seq_len > 1)
         {
-            let fuse_scan_gate = seq_len == 1
-                && !keep_speculative_snapshots
+            let fuse_scan_gate = !keep_speculative_snapshots
+                && (seq_len == 1 || (seq_len >= 64 && self.out_proj.supports_half_input(seq_len)))
                 && self.key_head_dim == 128
                 && self.value_head_dim == 128
                 && gate_all.dtype() == DType::F32
                 && gate_all.is_contiguous()
-                && gate_all.dims() == [1, 1, self.value_dim]
+                && gate_all.dims() == [1, seq_len, self.value_dim]
                 && self.ssm_norm.weight.dtype() == DType::F32
                 && self.ssm_norm.weight.is_contiguous()
                 && self.ssm_norm.weight.dims() == [self.value_head_dim]
                 && (self.ssm_norm.eps as f32).is_finite()
                 && self.ssm_norm.eps >= 0.0;
-            let scan = super::qwen35_deltanet_metal::prefill(
+            let scan = super::qwen35_deltanet_metal::prefill_with_in_place(
                 &qkv_all.contiguous()?,
                 &conv_state,
                 &rec_state,
@@ -1608,6 +1805,7 @@ impl DeltaNetBlock {
                 &self.ssm_norm.weight,
                 self.ssm_norm.eps as f32,
                 fuse_scan_gate,
+                in_place_state,
             )?;
             let (output, conv_state, recurrent_state, replay, scan_output_gated) = scan;
             Some((
@@ -1734,7 +1932,9 @@ impl DeltaNetBlock {
                     DeltaNetRollback::Snapshots(recurrent_state) => {
                         DeltaNetSpeculativeState::Snapshots(DeltaNetSnapshots {
                             conv_state: super::copy_persistent_tensor(&deltanet_conv_snapshots(
-                                &initial_conv_state,
+                                initial_conv_state
+                                    .as_ref()
+                                    .context("Qwen DeltaNet initial conv state is missing")?,
                                 qkv_all
                                     .as_ref()
                                     .context("Qwen DeltaNet inputs are missing")?,
@@ -1746,7 +1946,10 @@ impl DeltaNetBlock {
                     #[cfg(target_os = "macos")]
                     DeltaNetRollback::Replay(replay) => {
                         DeltaNetSpeculativeState::Replay(DeltaNetReplay {
-                            initial_conv_state: ensure_exact_persistent_f32(initial_conv_state)?,
+                            initial_conv_state: ensure_exact_persistent_f32(
+                                initial_conv_state
+                                    .context("Qwen DeltaNet initial conv state is missing")?,
+                            )?,
                             // Shared verification slices are contiguous but
                             // retain the projections for every other lane.
                             conv_inputs: super::copy_persistent_tensor(
@@ -1755,7 +1958,8 @@ impl DeltaNetBlock {
                                     .context("Qwen DeltaNet inputs are missing")?,
                             )?,
                             initial_recurrent_state: ensure_exact_persistent_f32(
-                                initial_rec_state,
+                                initial_rec_state
+                                    .context("Qwen DeltaNet initial recurrent state is missing")?,
                             )?,
                             keys: replay.keys,
                             deltas: replay.deltas,
@@ -1767,10 +1971,22 @@ impl DeltaNetBlock {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        let state_owner = if in_place_state {
+            prev_owner.unwrap_or_else(|| Arc::new(()))
+        } else {
+            Arc::new(())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let state_owner = {
+            let _ = prev_owner;
+            Arc::new(())
+        };
         *cache = Some(DeltaNetCache {
             conv_state,
             recurrent_state: rec_state,
             speculative_state,
+            state_owner,
         });
         if let Some(started) = started {
             finish_profile_region(device, started, &DN_SCAN_NS)?;
@@ -1827,7 +2043,7 @@ impl DeltaNetBlock {
         decode_rows: bool,
         next_norm: Option<&RmsNorm>,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        self.output_and_ffn_with_mlp_subchunk(x, gated, decode_rows, next_norm, true)
+        self.output_and_ffn_with_mlp_subchunk(x, gated, decode_rows, next_norm, true, true)
     }
 
     fn output_and_ffn_with_mlp_subchunk(
@@ -1837,6 +2053,7 @@ impl DeltaNetBlock {
         decode_rows: bool,
         next_norm: Option<&RmsNorm>,
         allow_mlp_subchunk: bool,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let input_dtype = x.dtype();
         let residual = x.to_dtype(DType::F32)?;
@@ -1859,7 +2076,21 @@ impl DeltaNetBlock {
             let projected = if decode_rows {
                 self.out_proj.forward_decode_rows(gated)?
             } else {
-                self.out_proj.forward(gated)?
+                #[cfg(target_os = "macos")]
+                let half_out = if gated.dtype() == DType::F16 {
+                    self.out_proj.forward_half_input(gated)?
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let half_out: Option<Tensor> = None;
+                match half_out {
+                    Some(out) => out,
+                    None if gated.dtype() == DType::F16 => {
+                        self.out_proj.forward(&gated.to_dtype(DType::F32)?)?
+                    }
+                    None => self.out_proj.forward(gated)?,
+                }
             }
             .to_dtype(DType::F32)?;
             self.ffn_norm.forward_residual(&residual, &projected)?
@@ -1874,8 +2105,13 @@ impl DeltaNetBlock {
         let (result, next_normed) = if decode_rows {
             (self.ffn.forward_decode_rows(&ffn_in, residual)?, None)
         } else {
-            self.ffn
-                .forward_residual_next_norm(&ffn_in, residual, next_norm, allow_mlp_subchunk)?
+            self.ffn.forward_residual_next_norm(
+                &ffn_in,
+                residual,
+                next_norm,
+                allow_mlp_subchunk,
+                tight_memory,
+            )?
         };
         let result = result.to_dtype(input_dtype)?;
         if let Some(started) = started {
@@ -1903,14 +2139,12 @@ impl DeltaNetBlock {
             finish_profile_region(x.device(), started, &DN_NORM_NS)?;
         }
         let started = profile.then(Instant::now);
-        let (qkv, gate) = self
-            .projections
-            .qkv_gate
-            .forward_decode_rows(&normed, self.conv_dim)?;
-        let (alpha, beta) = self
-            .projections
-            .alpha_beta
-            .forward_decode_rows(&normed, self.num_v_heads)?;
+        let (qkv, gate, alpha, beta) = self.projections.forward_decode_rows(
+            &normed,
+            self.conv_dim,
+            self.value_dim,
+            self.num_v_heads,
+        )?;
         let (qkv, alpha, beta) = (qkv.squeeze(0)?, alpha.squeeze(0)?, beta.squeeze(0)?);
         if let Some(started) = started {
             finish_profile_region(x.device(), started, &DN_PROJECTIONS_NS)?;
@@ -1947,6 +2181,7 @@ impl GatedAttentionBlock {
         seq_len: usize,
         start_pos: usize,
         positions: Option<&MropePositionIds>,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let profile = layer_profile_enabled();
         if profile {
@@ -1972,6 +2207,7 @@ impl GatedAttentionBlock {
             profile,
             self.num_heads * self.head_dim * 2,
             self.num_kv_heads * self.head_dim,
+            tight_memory,
         )?;
         if let Some(started) = started {
             finish_profile_region(x.device(), started, &ATTN_PROJECTIONS_NS)?;
@@ -1979,7 +2215,7 @@ impl GatedAttentionBlock {
         drop(normed);
         let gated_output =
             self.attention_and_gate((q_full, k, v), kv_cache, start_pos, positions)?;
-        self.output_and_ffn(x, &gated_output, false, next_norm)
+        self.output_and_ffn(x, &gated_output, false, next_norm, tight_memory)
     }
 
     /// Whether this block attends packed 8-bit KV records directly on
@@ -2058,30 +2294,30 @@ impl GatedAttentionBlock {
         // the exact axis-selection path below.
         let started = profile.then(Instant::now);
         #[cfg(target_os = "macos")]
-        let fused_decode_layout =
-            if let Some(position) = fused_decode_text_position(seq_len, start_pos, positions) {
-                super::qkv_layout_metal::try_fused_qwen35_decode_qkv_norm_rope_layout(
-                    &q_full,
-                    &k,
-                    &v,
-                    &self.q_norm.weight,
-                    &self.k_norm.weight,
-                    &self.rope_cos,
-                    &self.rope_sin,
-                    self.q_norm.eps as f32,
-                    self.k_norm.eps as f32,
-                    super::qkv_layout_metal::Qwen35DecodeQkvDimensions {
-                        batch: b_sz,
-                        num_heads: self.num_heads,
-                        num_kv_heads: self.num_kv_heads,
-                        head_dim: self.head_dim,
-                        rope_dims: self.rope_dims,
-                        position,
-                    },
-                )?
-            } else {
-                None
-            };
+        let fused_decode_layout = if positions.is_none() {
+            super::qkv_layout_metal::try_fused_qwen35_qkv_norm_rope_layout(
+                &q_full,
+                &k,
+                &v,
+                &self.q_norm.weight,
+                &self.k_norm.weight,
+                &self.rope_cos,
+                &self.rope_sin,
+                self.q_norm.eps as f32,
+                self.k_norm.eps as f32,
+                super::qkv_layout_metal::Qwen35DecodeQkvDimensions {
+                    batch: b_sz,
+                    num_heads: self.num_heads,
+                    num_kv_heads: self.num_kv_heads,
+                    head_dim: self.head_dim,
+                    rope_dims: self.rope_dims,
+                    position: start_pos,
+                },
+                seq_len,
+            )?
+        } else {
+            None
+        };
         // CUDA prepares a prompt of consecutive text positions the same way.
         #[cfg(all(feature = "cuda", not(target_os = "macos")))]
         let fused_decode_layout = if let Some(position) = positions.is_none().then_some(start_pos) {
@@ -2114,8 +2350,9 @@ impl GatedAttentionBlock {
         let (query, k, v, gate) = if let Some(layout) = fused_decode_layout {
             #[cfg(target_os = "macos")]
             FUSED_DECODE_QKV_LOGGED.get_or_init(|| {
-                tracing::info!("fused QKV layout/RMSNorm/partial-RoPE decode enabled for Qwen3.5");
+                tracing::info!("fused QKV layout/RMSNorm/partial-RoPE enabled for Qwen3.5");
             });
+            drop((q_full, k, v));
             layout
         } else if seq_len == 1 {
             let q_reshaped = q_full.reshape((b_sz, 1, self.num_heads, self.head_dim * 2))?;
@@ -2251,11 +2488,19 @@ impl GatedAttentionBlock {
 
         // Output gating: attn_out * sigmoid(gate)
         #[cfg(target_os = "macos")]
-        let gated_output = if let Some(output) =
+        let gated_output = if self.o_proj.supports_half_input(seq_len)
+            && let Some(output) =
+                super::qkv_layout_metal::try_fused_sigmoid_gated_attention_output_layout_f16(
+                    &attn_output,
+                    &gate,
+                )? {
+            output
+        } else if let Some(output) =
             super::qkv_layout_metal::try_fused_sigmoid_gated_attention_output_layout(
                 &attn_output,
                 &gate,
-            )? {
+            )?
+        {
             output
         } else {
             let gate_sigmoid = candle_nn::Activation::Sigmoid.forward(&gate)?;
@@ -2285,13 +2530,28 @@ impl GatedAttentionBlock {
         gated_output: &Tensor,
         decode_rows: bool,
         next_norm: Option<&RmsNorm>,
+        tight_memory: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let profile = layer_profile_enabled();
         let started = profile.then(Instant::now);
         let projected = if decode_rows {
             self.o_proj.forward_decode_rows(gated_output)?
         } else {
-            self.o_proj.forward(gated_output)?
+            #[cfg(target_os = "macos")]
+            let half_out = if gated_output.dtype() == DType::F16 {
+                self.o_proj.forward_half_input(gated_output)?
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let half_out: Option<Tensor> = None;
+            match half_out {
+                Some(out) => out,
+                None if gated_output.dtype() == DType::F16 => {
+                    self.o_proj.forward(&gated_output.to_dtype(DType::F32)?)?
+                }
+                None => self.o_proj.forward(gated_output)?,
+            }
         };
         let (x, ffn_in) = self.ffn_norm.forward_residual(x, &projected)?;
         if let Some(started) = started {
@@ -2305,7 +2565,7 @@ impl GatedAttentionBlock {
             (self.ffn.forward_decode_rows(&ffn_in, residual)?, None)
         } else {
             self.ffn
-                .forward_residual_next_norm(&ffn_in, residual, next_norm, true)?
+                .forward_residual_next_norm(&ffn_in, residual, next_norm, true, tight_memory)?
         };
         if let Some(started) = started {
             finish_profile_region(result.device(), started, &ATTN_FFN_NS)?;
@@ -2363,7 +2623,7 @@ impl GatedAttentionBlock {
                 None,
             )?);
         }
-        self.output_and_ffn(x, &Tensor::cat(&gated, 1)?, true, None)
+        self.output_and_ffn(x, &Tensor::cat(&gated, 1)?, true, None, true)
             .map(|(output, _)| output)
     }
 
@@ -2405,8 +2665,11 @@ const STEEL_TILE_ROWS: usize = 64;
 /// Splitting a multi-row prompt pass into blocks below this threshold crosses
 /// into F32 few-row kernels, which round differently.
 const STEEL_F16_MIN_ROWS: usize = 17;
-/// Default 64-aligned row block size for Metal prefill sub-chunking.
+/// Default 64-aligned row block size for Metal prefill sub-chunking on tight-memory hosts.
 const DEFAULT_PREFILL_ROW_BLOCK: usize = 512;
+/// Larger 64-aligned row block size when the host has ample unified memory,
+/// avoiding intra-layer `device.synchronize()` stalls on 1K–2K prompt chunks.
+const HIGH_MEMORY_PREFILL_ROW_BLOCK: usize = 2048;
 
 /// Default Metal recommended working-set ceiling (36 GiB) at or below which
 /// Qwen 3.5 enables per-layer prefill throttling unless overridden by the
@@ -2516,16 +2779,24 @@ pub(super) fn balanced_row_blocks(
     blocks.into_iter()
 }
 
-fn attention_projection_row_block() -> usize {
-    DEFAULT_PREFILL_ROW_BLOCK
+fn prefill_row_block(tight_memory: bool) -> usize {
+    if tight_memory {
+        DEFAULT_PREFILL_ROW_BLOCK
+    } else {
+        HIGH_MEMORY_PREFILL_ROW_BLOCK
+    }
 }
 
-fn deltanet_row_block() -> usize {
-    DEFAULT_PREFILL_ROW_BLOCK
+fn attention_projection_row_block(tight_memory: bool) -> usize {
+    prefill_row_block(tight_memory)
 }
 
-fn mlp_row_block() -> usize {
-    DEFAULT_PREFILL_ROW_BLOCK
+fn deltanet_row_block(tight_memory: bool) -> usize {
+    prefill_row_block(tight_memory)
+}
+
+fn mlp_row_block(tight_memory: bool) -> usize {
+    prefill_row_block(tight_memory)
 }
 
 fn take_qtensor(
@@ -3287,8 +3558,7 @@ impl Qwen35Stage {
             .is_some_and(Qwen35QMatMul::has_metal_decode_rows)
             && self.blocks.iter().all(|block| match block {
                 Qwen35Block::DeltaNet(block) => {
-                    block.projections.qkv_gate.has_metal_decode_rows()
-                        && block.projections.alpha_beta.has_metal_decode_rows()
+                    block.projections.has_metal_decode_rows()
                         && block.out_proj.has_metal_decode_rows()
                         && block.ffn.has_metal_decode_rows()
                 }
@@ -3362,18 +3632,15 @@ impl Qwen35Stage {
 
         let mut captures = Vec::with_capacity(layer_ids.len());
         let mut next_capture = 0usize;
-        // CUDA, one token: a layer's last kernel also writes the next
-        // layer's input norm. The profile keeps the separate steps.
-        let carry_norm = cfg!(feature = "cuda")
-            && seq_len == 1
-            && hidden_states.device().is_cuda()
-            && !layer_profile_enabled();
+        // Fuse each layer's final residual add with the next layer's input
+        // norm (and the final block's residual add with output_norm). The
+        // profile keeps the separate steps.
+        let carry_norm = !layer_profile_enabled()
+            && ((cfg!(feature = "cuda") && seq_len == 1 && hidden_states.device().is_cuda())
+                || (cfg!(target_os = "macos") && hidden_states.device().is_metal()));
         let mut normed: Option<Tensor> = None;
-        let throttle = prefill_throttle(
-            hidden_states.device(),
-            self.tight_prefill_memory.load(Ordering::Relaxed),
-            seq_len,
-        );
+        let tight_memory = self.tight_prefill_memory.load(Ordering::Relaxed);
+        let throttle = prefill_throttle(hidden_states.device(), tight_memory, seq_len);
         for (i, block) in self.blocks.iter().enumerate() {
             if let Some(every) = throttle
                 && i > 0
@@ -3381,11 +3648,15 @@ impl Qwen35Stage {
             {
                 hidden_states.device().synchronize()?;
             }
-            let next_norm = self
-                .blocks
-                .get(i + 1)
-                .filter(|_| carry_norm)
-                .map(Qwen35Block::attn_norm);
+            let next_norm = if !carry_norm {
+                None
+            } else if let Some(next_block) = self.blocks.get(i + 1) {
+                Some(next_block.attn_norm())
+            } else if self.is_tail && output != QwenOutput::Hidden {
+                self.output_norm.as_ref()
+            } else {
+                None
+            };
             if seq_len == 1 {
                 crate::decode_layer_boundary(i);
             }
@@ -3417,6 +3688,7 @@ impl Qwen35Stage {
                         seq_len,
                         start_pos,
                         all_logits,
+                        tight_memory,
                     )?;
                     cache[i] = dn_cache.map(LayerCache::DeltaNet);
                     // A prompt scan may return its fixed state as a view of a
@@ -3447,6 +3719,7 @@ impl Qwen35Stage {
                         seq_len,
                         start_pos,
                         positions.as_ref(),
+                        tight_memory,
                     )?;
                     cache[i] = kv_cache.map(LayerCache::Attention);
                     result
@@ -3460,7 +3733,10 @@ impl Qwen35Stage {
         );
 
         if self.is_tail && output != QwenOutput::Hidden {
-            let normed = self.output_norm.as_ref().unwrap().forward(&hidden_states)?;
+            let normed = match normed {
+                Some(normed) => normed,
+                None => self.output_norm.as_ref().unwrap().forward(&hidden_states)?,
+            };
             let head_input = if all_logits {
                 normed.squeeze(0)?
             } else if seq_len > 1 {
@@ -3547,8 +3823,10 @@ fn build_deltanet_block(
 
     // Newer converters store each pair as one tensor: `attn_qkv_gate` is
     // [qkv | gate] and `ssm_beta_alpha` is [beta | alpha]. Split them back
-    // into the pairs below, which regroup them for the device.
-    let qkv_gate = {
+    // into individual projections, then pack all four into one Metal matrix
+    // when they share a quantized dtype (eliminating a tiny separate
+    // alpha/beta dispatch on every DeltaNet layer).
+    let projections = {
         let (qkv, gate) = match tensors.remove(&format!("{prefix}.attn_qkv_gate.weight")) {
             Some(merged) => {
                 let [qkv, gate]: [Arc<QTensor>; 2] =
@@ -3562,22 +3840,6 @@ fn build_deltanet_block(
                 take_qtensor(tensors, prefix, "attn_gate.weight")?,
             ),
         };
-        #[cfg(target_os = "macos")]
-        let grouped = Qwen35QMatMul::try_grouped(&[Arc::clone(&qkv), Arc::clone(&gate)], device)?;
-        #[cfg(not(target_os = "macos"))]
-        let grouped: Option<Qwen35QMatMul> = None;
-        match grouped {
-            Some(grouped) => HomogeneousProjectionPair::Grouped(grouped),
-            None => HomogeneousProjectionPair::Separate {
-                first: Qwen35QMatMul::from_qtensor(qkv, device)?,
-                second: Qwen35QMatMul::from_qtensor(gate, device)?,
-            },
-        }
-    };
-    // Build each homogeneous group in its own scope. This drops the first
-    // pair's source tensors before materializing the second packed matrix,
-    // bounding construction overlap to the larger group instead of their sum.
-    let alpha_beta = {
         let (alpha, beta) = match tensors.remove(&format!("{prefix}.ssm_beta_alpha.weight")) {
             Some(merged) => {
                 let [beta, alpha]: [Arc<QTensor>; 2] = crate::gguf_loader::split_output_rows(
@@ -3595,20 +3857,49 @@ fn build_deltanet_block(
             ),
         };
         #[cfg(target_os = "macos")]
-        let grouped = Qwen35QMatMul::try_grouped(&[Arc::clone(&alpha), Arc::clone(&beta)], device)?;
+        let grouped_all = Qwen35QMatMul::try_grouped(
+            &[
+                Arc::clone(&qkv),
+                Arc::clone(&gate),
+                Arc::clone(&alpha),
+                Arc::clone(&beta),
+            ],
+            device,
+        )?;
         #[cfg(not(target_os = "macos"))]
-        let grouped: Option<Qwen35QMatMul> = None;
-        match grouped {
-            Some(grouped) => HomogeneousProjectionPair::Grouped(grouped),
-            None => HomogeneousProjectionPair::Separate {
-                first: Qwen35QMatMul::from_qtensor(alpha, device)?,
-                second: Qwen35QMatMul::from_qtensor(beta, device)?,
-            },
+        let grouped_all: Option<Qwen35QMatMul> = None;
+        if let Some(grouped) = grouped_all {
+            DeltaNetProjections::GroupedAll(grouped)
+        } else {
+            #[cfg(target_os = "macos")]
+            let grouped_qkv_gate =
+                Qwen35QMatMul::try_grouped(&[Arc::clone(&qkv), Arc::clone(&gate)], device)?;
+            #[cfg(not(target_os = "macos"))]
+            let grouped_qkv_gate: Option<Qwen35QMatMul> = None;
+            let qkv_gate = match grouped_qkv_gate {
+                Some(grouped) => HomogeneousProjectionPair::Grouped(grouped),
+                None => HomogeneousProjectionPair::Separate {
+                    first: Qwen35QMatMul::from_qtensor(qkv, device)?,
+                    second: Qwen35QMatMul::from_qtensor(gate, device)?,
+                },
+            };
+            #[cfg(target_os = "macos")]
+            let grouped_alpha_beta =
+                Qwen35QMatMul::try_grouped(&[Arc::clone(&alpha), Arc::clone(&beta)], device)?;
+            #[cfg(not(target_os = "macos"))]
+            let grouped_alpha_beta: Option<Qwen35QMatMul> = None;
+            let alpha_beta = match grouped_alpha_beta {
+                Some(grouped) => HomogeneousProjectionPair::Grouped(grouped),
+                None => HomogeneousProjectionPair::Separate {
+                    first: Qwen35QMatMul::from_qtensor(alpha, device)?,
+                    second: Qwen35QMatMul::from_qtensor(beta, device)?,
+                },
+            };
+            DeltaNetProjections::Pairs {
+                qkv_gate,
+                alpha_beta,
+            }
         }
-    };
-    let projections = DeltaNetProjections {
-        qkv_gate,
-        alpha_beta,
     };
 
     // Conv1d weight: depthwise conv [conv_dim, kernel_size] after GGUF load
@@ -4513,7 +4804,7 @@ mod tests {
                 weight: Tensor::ones(hidden, DType::F32, device)?,
                 eps: 1e-6,
             },
-            projections: DeltaNetProjections {
+            projections: DeltaNetProjections::Pairs {
                 qkv_gate: HomogeneousProjectionPair::Separate {
                     first: Qwen35QMatMul::from_qtensor(
                         test_quantized_matrix(1024, hidden, 4, device)?,
@@ -4565,7 +4856,7 @@ mod tests {
         let mut cache_sub = None;
         let pre_normed = dn.attn_norm.forward(&x)?;
         let (out_ref, _) =
-            dn.forward_with_row_block(&x, None, None, &mut cache_ref, seq_len, 0, false, 0)?;
+            dn.forward_with_row_block(&x, None, None, &mut cache_ref, seq_len, 0, false, 0, true)?;
         let (out_sub, _) = dn.forward_with_row_block(
             &x,
             Some(pre_normed),
@@ -4575,6 +4866,7 @@ mod tests {
             0,
             false,
             64,
+            true,
         )?;
         assert_tensors_close(&out_sub, &out_ref, 2e-4)?;
         let ref_c = cache_ref.as_ref().unwrap();
@@ -4602,13 +4894,33 @@ mod tests {
             assert_exact_metal(&sub_c.recurrent_state)?;
 
             let x1 = x.narrow(1, 0, 1)?.contiguous()?;
-            dn.forward_with_row_block(&x1, None, None, &mut cache_sub, 1, seq_len, false, 64)?;
+            dn.forward_with_row_block(
+                &x1,
+                None,
+                None,
+                &mut cache_sub,
+                1,
+                seq_len,
+                false,
+                64,
+                true,
+            )?;
             let dec_c = cache_sub.as_ref().unwrap();
             assert_exact_metal(&dec_c.conv_state)?;
             assert_exact_metal(&dec_c.recurrent_state)?;
 
             let x4 = x.narrow(1, 0, 4)?.contiguous()?;
-            dn.forward_with_row_block(&x4, None, None, &mut cache_sub, 4, seq_len + 1, true, 64)?;
+            dn.forward_with_row_block(
+                &x4,
+                None,
+                None,
+                &mut cache_sub,
+                4,
+                seq_len + 1,
+                true,
+                64,
+                true,
+            )?;
             let ver_c = cache_sub.as_ref().unwrap();
             assert_exact_metal(&ver_c.conv_state)?;
             assert_exact_metal(&ver_c.recurrent_state)?;

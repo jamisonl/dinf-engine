@@ -1,9 +1,9 @@
 use candle_core::{DType, Device, Tensor};
 
-use super::try_flash_attention;
+use super::{FLASH_ATTENTION_MSL, try_flash_attention};
 
 fn metal() -> Option<Device> {
-    let device = Device::new_metal(0).ok()?;
+    let device = crate::test_metal_device()?;
     super::super::tensor_qmatmul_metal::supports_tensor_batch_attention(&device)
         .ok()?
         .then_some(device)
@@ -85,9 +85,11 @@ fn flash_attention_matches_reference_for_verify_and_prompt_shapes() -> candle_co
         ((2, 8, 2, 3, 300, 256), 0),
         ((1, 4, 1, 16, 2100, 512), 0),
         ((1, 8, 8, 2, 4000, 256), 0),
-        // Prompt chunks.
+        // Prompt chunks (including windows >= kv_seq and u32::MAX).
         ((1, 24, 4, 70, 1200, 256), 0),
         ((1, 8, 2, 64, 64, 256), 0),
+        ((1, 8, 2, 64, 64, 256), 64),
+        ((1, 8, 2, 64, 64, 256), u32::MAX as usize),
         ((1, 8, 2, 100, 900, 256), 333),
     ] {
         let (q, k, v) = inputs(&device, shape)?;
@@ -135,5 +137,44 @@ fn flash_attention_verify_timing() -> candle_core::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn flash_attention_msl_uses_unsigned_window_arithmetic_and_safe_collapse() {
+    // Regression guard for C5: `int(p.window)` wraps to negative when window >= 2^31.
+    assert!(
+        !FLASH_ATTENTION_MSL.contains("int(p.window)"),
+        "flash attention MSL must not cast u32 window to signed int"
+    );
+    assert!(FLASH_ATTENTION_MSL.contains("uint(position - key) < p.window"));
+    assert!(FLASH_ATTENTION_MSL.contains("uint(first_position) >= p.window"));
+}
+
+#[test]
+fn flash_attention_guards_zero_dims_and_noncontiguous_stride() -> candle_core::Result<()> {
+    // M13: key_splits(0, ...) must never panic on div_ceil(0).
+    assert_eq!(super::key_splits(0, 0), 1);
+    assert_eq!(super::key_splits(0, 4_096), 1);
+
+    let cpu = Device::Cpu;
+    // Degenerate zero-batch / zero-head shapes return Ok(None) cleanly.
+    let q_zero_batch = Tensor::zeros((0, 4, 2, 256), DType::F16, &cpu)?;
+    let kv_zero_batch = Tensor::zeros((0, 4, 2, 256), DType::F16, &cpu)?;
+    assert!(
+        try_flash_attention(&q_zero_batch, &kv_zero_batch, &kv_zero_batch, 0, 0.0625)?.is_none()
+    );
+
+    let q_zero_heads = Tensor::zeros((1, 0, 2, 256), DType::F16, &cpu)?;
+    let kv_zero_heads = Tensor::zeros((1, 0, 2, 256), DType::F16, &cpu)?;
+    assert!(
+        try_flash_attention(&q_zero_heads, &kv_zero_heads, &kv_zero_heads, 0, 0.0625)?.is_none()
+    );
+
+    // Non-contiguous head row stride (stride[3] != 1) falls back cleanly via Ok(None).
+    let q = Tensor::zeros((1, 2, 2, 256), DType::F16, &cpu)?;
+    let kv_transposed = Tensor::zeros((1, 2, 256, 2), DType::F16, &cpu)?.transpose(2, 3)?;
+    assert_ne!(kv_transposed.stride()[3], 1);
+    assert!(try_flash_attention(&q, &kv_transposed, &kv_transposed, 0, 0.0625)?.is_none());
     Ok(())
 }

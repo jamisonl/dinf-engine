@@ -681,6 +681,7 @@ impl KdaAttention {
             conv_state,
             recurrent_state,
             speculative_state: None,
+            state_owner: Arc::new(()),
         });
 
         let output = self

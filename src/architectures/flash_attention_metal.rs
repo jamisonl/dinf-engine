@@ -140,8 +140,8 @@ kernel void dinf_flash_attention(
     const int last_position =
         int(p.q_offset) + (one_head ? last_row % int(p.q_seq) : int(p.q_seq) - 1);
     int tile_begin = 0;
-    if (p.window != 0) {
-        tile_begin = max(0, first_position - int(p.window) + 1) / DINF_BK * DINF_BK;
+    if (p.window != 0 && uint(first_position) >= p.window) {
+        tile_begin = int(uint(first_position) - p.window + 1u) / DINF_BK * DINF_BK;
     }
     const int tile_end = min(int(p.kv_seq), last_position + 1);
     // This split's share of the tile's blocks.
@@ -161,7 +161,7 @@ kernel void dinf_flash_attention(
             const int col = part * DINF_COLS + c;
             const int key = kb + col;
             valid[c] = row_valid && key < int(p.kv_seq) && key <= position
-                && (p.window == 0 || key + int(p.window) > position);
+                && (p.window == 0 || uint(position - key) < p.window);
             values[c] = valid[c] ? s_data[row * DINF_BK + col] * p.scale : DINF_MASKED;
             block_max = max(block_max, values[c]);
         }
@@ -188,7 +188,7 @@ kernel void dinf_flash_attention(
             const int col = part * DINF_COLS + c;
             const int key = kb + col;
             const bool valid = row_valid && key < int(p.kv_seq) && key <= position
-                && (p.window == 0 || key + int(p.window) > position);
+                && (p.window == 0 || uint(position - key) < p.window);
             // Unnormalized like Steel: normalized long-row probabilities
             // fall toward half's subnormal range and lose precision.
             const float probability = valid
@@ -292,7 +292,7 @@ const MIN_SPLIT_BLOCKS: usize = 4;
 /// How many threadgroups divide each tile's keys: enough to give the GPU
 /// `TARGET_THREADGROUPS`, but at least `MIN_SPLIT_BLOCKS` blocks each.
 fn key_splits(tile_groups: usize, visible_keys: usize) -> usize {
-    if tile_groups >= TARGET_THREADGROUPS {
+    if tile_groups == 0 || tile_groups >= TARGET_THREADGROUPS {
         return 1;
     }
     let blocks = visible_keys.div_ceil(QUERY_TILE);
@@ -313,6 +313,7 @@ fn pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<Com
     }
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    options.setMathMode(objc2_metal::MTLMathMode::Safe);
     let library = device
         .metal_device()
         .new_library_with_source(FLASH_ATTENTION_MSL, Some(&options))
@@ -377,6 +378,9 @@ impl CustomOp3 for FlashAttention {
         let (k_batch, kv_heads, kv_seq, k_dim) = k_layout.shape().dims4()?;
         if [q.dtype(), k.dtype(), v.dtype()] != [DType::F16; 3]
             || k_layout.shape() != v_layout.shape()
+            || batch == 0
+            || heads == 0
+            || q_seq == 0
             || batch != k_batch
             || dim != k_dim
             || kv_heads == 0
@@ -391,24 +395,49 @@ impl CustomOp3 for FlashAttention {
         let gqa = heads / kv_heads;
         // Too few queries to fill a tile: the heads sharing a key/value head
         // fill it together, which needs their rows evenly spaced.
-        let pack = if q_seq < QUERY_TILE && q_head as usize == q_seq * q_row as usize {
+        let pack = if q_seq < QUERY_TILE
+            && q_seq
+                .checked_mul(q_row as usize)
+                .is_some_and(|stride| q_head as usize == stride)
+        {
             gqa
         } else {
             1
         };
-        let tiles = (pack * q_seq).div_ceil(QUERY_TILE);
-        let tile_groups = tiles * (heads / pack) * batch;
+        let tiles = pack
+            .checked_mul(q_seq)
+            .ok_or_else(|| candle_core::Error::Msg("flash attention tile count overflow".into()))?
+            .div_ceil(QUERY_TILE);
+        let tile_groups = tiles
+            .checked_mul(heads / pack)
+            .and_then(|n| n.checked_mul(batch))
+            .ok_or_else(|| candle_core::Error::Msg("flash attention grid size overflow".into()))?;
         let visible_keys = match self.window {
             0 => kv_seq,
-            window => kv_seq.min(window as usize + q_seq),
+            window => kv_seq.min((window as usize).saturating_add(q_seq)),
         };
         let splits = key_splits(tile_groups, visible_keys);
+        let narrow_u32 = |value: usize, label: &str| {
+            u32::try_from(value).map_err(|_| {
+                candle_core::Error::Msg(format!("flash attention {label} exceeds u32"))
+            })
+        };
+        let elements = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(q_seq))
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("flash attention element count overflow".into())
+            })?;
+        let elements_u32 = narrow_u32(elements, "elements")?;
+        let dim_u32 = narrow_u32(dim, "dim")?;
+        let splits_u32 = narrow_u32(splits, "splits")?;
         let params = FlashParams {
-            q_seq: q_seq as u32,
-            kv_seq: kv_seq as u32,
-            q_offset: (kv_seq - q_seq) as u32,
+            q_seq: narrow_u32(q_seq, "q_seq")?,
+            kv_seq: narrow_u32(kv_seq, "kv_seq")?,
+            q_offset: narrow_u32(kv_seq - q_seq, "q_offset")?,
             window: self.window,
-            gqa: gqa as u32,
+            gqa: narrow_u32(gqa, "gqa")?,
             scale: self.scale,
             q_batch,
             q_head,
@@ -419,26 +448,34 @@ impl CustomOp3 for FlashAttention {
             v_batch: v_batch_stride,
             v_head,
             v_row,
-            heads: heads as u32,
-            pack: pack as u32,
-            splits: splits as u32,
+            heads: narrow_u32(heads, "heads")?,
+            pack: narrow_u32(pack, "pack")?,
+            splits: splits_u32,
         };
         let device = q.device();
-        let elements = batch * heads * q_seq * dim;
         let output = device
             .new_buffer_builder()
             .with_size_for(elements, DType::F32)
             .with_label("dinf-flash-attention")
             .build()?;
         let (partials, row_stats) = if splits > 1 {
+            let partial_elements = elements.checked_mul(splits).ok_or_else(|| {
+                candle_core::Error::Msg("flash attention partials size overflow".into())
+            })?;
+            let stat_elements = (elements / dim)
+                .checked_mul(splits)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| {
+                    candle_core::Error::Msg("flash attention row stats size overflow".into())
+                })?;
             let partials = device
                 .new_buffer_builder()
-                .with_size_for(elements * splits, DType::F32)
+                .with_size_for(partial_elements, DType::F32)
                 .with_label("dinf-flash-attention-partials")
                 .build()?;
             let row_stats = device
                 .new_buffer_builder()
-                .with_size_for(elements / dim * splits * 2, DType::F32)
+                .with_size_for(stat_elements, DType::F32)
                 .with_label("dinf-flash-attention-row-stats")
                 .build()?;
             (Some(partials), Some(row_stats))
@@ -464,9 +501,12 @@ impl CustomOp3 for FlashAttention {
             e.set_bytes(4, &params);
             // Unused without splits.
             e.set_output_buffer(5, Some(row_stats.as_ref().unwrap_or(&output)), 0);
+            let grid_width = tiles.checked_mul(splits).ok_or_else(|| {
+                candle_core::Error::Msg("flash attention dispatch width overflow".into())
+            })?;
             e.dispatch_thread_groups(
                 objc2_metal::MTLSize {
-                    width: tiles * splits,
+                    width: grid_width,
                     height: heads / pack,
                     depth: batch,
                 },
@@ -486,9 +526,9 @@ impl CustomOp3 for FlashAttention {
             e.set_input_buffer(0, Some(partials), 0);
             e.set_input_buffer(1, Some(row_stats), 0);
             e.set_output_buffer(2, Some(&output), 0);
-            e.set_bytes(3, &(elements as u32));
-            e.set_bytes(4, &(dim as u32));
-            e.set_bytes(5, &(splits as u32));
+            e.set_bytes(3, &elements_u32);
+            e.set_bytes(4, &dim_u32);
+            e.set_bytes(5, &splits_u32);
             e.dispatch_thread_groups(
                 objc2_metal::MTLSize {
                     width: elements.div_ceil(THREADS),
@@ -519,10 +559,39 @@ pub(super) fn try_flash_attention(
     window: usize,
     scale: f32,
 ) -> Result<Option<Tensor>> {
-    let (_, _, q_seq, dim) = q.dims4()?;
-    if !matches!(dim, 256 | 512)
+    let (batch, heads, q_seq, dim) = q.dims4()?;
+    let (k_batch, kv_heads, kv_seq, k_dim) = k.dims4()?;
+    let (v_batch, v_heads, v_seq, v_dim) = v.dims4()?;
+    let effective_window = if window >= kv_seq { 0 } else { window };
+    let output_elements = batch
+        .checked_mul(heads)
+        .and_then(|n| n.checked_mul(q_seq))
+        .and_then(|n| n.checked_mul(dim));
+    if batch == 0
+        || heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || k_batch != batch
+        || v_batch != batch
+        || v_heads != kv_heads
+        || v_seq != kv_seq
+        || k_dim != dim
+        || v_dim != dim
+        || q.dtype() != DType::F16
+        || k.dtype() != DType::F16
+        || v.dtype() != DType::F16
+        || k.stride().get(3).copied() != Some(1)
+        || v.stride().get(3).copied() != Some(1)
+        || k.stride()
+            .iter()
+            .chain(v.stride().iter())
+            .any(|&s| s > u32::MAX as usize)
+        || !matches!(dim, 256 | 512)
         || q_seq < 2
-        || window > u32::MAX as usize
+        || q_seq > kv_seq
+        || kv_seq > u32::MAX as usize
+        || effective_window > u32::MAX as usize
+        || output_elements.is_none_or(|elements| elements > u32::MAX as usize)
         || !super::tensor_qmatmul_metal::supports_tensor_batch_attention(q.device())?
     {
         return Ok(None);
@@ -532,7 +601,7 @@ pub(super) fn try_flash_attention(
         v,
         &FlashAttention {
             scale,
-            window: window as u32,
+            window: effective_window as u32,
         },
     )?;
     Ok(Some(output.to_dtype(DType::F16)?))

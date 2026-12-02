@@ -78,11 +78,13 @@ kernel void dinf_gated_qkv_head_layout_f32(
   uint local = gid;
   uint heads = num_heads;
   uint gate_offset = 0;
+  uint source_head_dim = head_dim * 2;
   device const float *source_buffer = q_input;
 
   if (gid >= q_elements) {
     local -= q_elements;
     heads = num_kv_heads;
+    source_head_dim = head_dim;
     source_buffer = k_input;
     if (local >= kv_elements) {
       local -= kv_elements;
@@ -90,6 +92,7 @@ kernel void dinf_gated_qkv_head_layout_f32(
       if (local >= kv_elements) {
         local -= kv_elements;
         heads = num_heads;
+        source_head_dim = head_dim * 2;
         source_buffer = q_input;
         gate_offset = head_dim;
       }
@@ -102,7 +105,6 @@ kernel void dinf_gated_qkv_head_layout_f32(
   index /= seq_len;
   const uint head = index % heads;
   const uint lane = index / heads;
-  const uint source_head_dim = source_buffer == q_input ? head_dim * 2 : head_dim;
   const uint source = ((lane * seq_len + token) * heads + head) * source_head_dim
       + gate_offset + column;
   output[gid] = source_buffer[source];
@@ -187,6 +189,102 @@ kernel void dinf_gated_qkv_norm_rope_decode_f32(
 
   const uint half_rope = rope_dims >> 1;
   const uint table_offset = position * half_rope;
+  for (uint column = tid; column < rope_dims; column += threads) {
+    const bool upper = column >= half_rope;
+    const uint frequency = upper ? column - half_rope : column;
+    const float first = scratch[frequency];
+    const float second = scratch[frequency + half_rope];
+    const float c = cos[table_offset + frequency];
+    const float s = sin[table_offset + frequency];
+    const float value = upper ? first * s + second * c : first * c - second * s;
+    output[output_offset + column] = value;
+  }
+}
+
+// Qwen3.5 multi-token attention preparation (prefill and draft verification).
+// One threadgroup owns one (lane, head, token) row: Q groups normalize and
+// rotate Q while copying the raw gate; KV groups normalize and rotate K while
+// transposing V into head-major layout.
+kernel void dinf_gated_qkv_norm_rope_f32(
+    device const float *q_input [[buffer(0)]],
+    device const float *k_input [[buffer(1)]],
+    device const float *v_input [[buffer(2)]],
+    device const float *q_weight [[buffer(3)]],
+    device const float *k_weight [[buffer(4)]],
+    device const float *cos [[buffer(5)]],
+    device const float *sin [[buffer(6)]],
+    device float *output [[buffer(7)]],
+    constant uint &batch [[buffer(8)]],
+    constant uint &seq_len [[buffer(9)]],
+    constant uint &num_heads [[buffer(10)]],
+    constant uint &num_kv_heads [[buffer(11)]],
+    constant uint &head_dim [[buffer(12)]],
+    constant uint &rope_dims [[buffer(13)]],
+    constant uint &start_pos [[buffer(14)]],
+    constant float &q_eps [[buffer(15)]],
+    constant float &k_eps [[buffer(16)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+  threadgroup float scratch[1024];
+  const uint q_rows = batch * num_heads * seq_len;
+  const uint kv_rows = batch * num_kv_heads * seq_len;
+  const uint q_elements = q_rows * head_dim;
+  const uint kv_elements = kv_rows * head_dim;
+
+  const bool is_query = row < q_rows;
+  const uint local_row = is_query ? row : row - q_rows;
+  const uint heads = is_query ? num_heads : num_kv_heads;
+  const uint token = local_row % seq_len;
+  const uint head_lane = local_row / seq_len;
+  const uint head = head_lane % heads;
+  const uint lane = head_lane / heads;
+
+  const uint source_offset = is_query
+      ? ((lane * seq_len + token) * num_heads + head) * head_dim * 2
+      : ((lane * seq_len + token) * num_kv_heads + head) * head_dim;
+  const uint output_offset = is_query
+      ? local_row * head_dim
+      : q_elements + local_row * head_dim;
+  const uint side_offset = is_query
+      ? q_elements + kv_elements * 2 + local_row * head_dim
+      : q_elements + kv_elements + local_row * head_dim;
+  device const float *source = is_query ? q_input : k_input;
+  device const float *weight = is_query ? q_weight : k_weight;
+
+  float sum_sq = 0.0f;
+  for (uint column = tid; column < head_dim; column += threads) {
+    const float value = source[source_offset + column];
+    sum_sq += value * value;
+    output[side_offset + column] = is_query
+        ? q_input[source_offset + head_dim + column]
+        : v_input[source_offset + column];
+  }
+  scratch[tid] = sum_sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      scratch[tid] += scratch[tid + stride];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const float eps = is_query ? q_eps : k_eps;
+  const float inv_rms = rsqrt(scratch[0] / float(head_dim) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint column = tid; column < head_dim; column += threads) {
+    const float normalized = source[source_offset + column] * inv_rms * weight[column];
+    if (column < rope_dims) {
+      scratch[column] = normalized;
+    } else {
+      output[output_offset + column] = normalized;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint half_rope = rope_dims >> 1;
+  const uint table_offset = (start_pos + token) * half_rope;
   for (uint column = tid; column < rope_dims; column += threads) {
     const bool upper = column >= half_rope;
     const uint frequency = upper ? column - half_rope : column;
@@ -285,6 +383,30 @@ kernel void dinf_sigmoid_gated_attention_output_layout_f16_f32(
   const float gate_value = gate[source];
   output[gid] = float(input[source])
       * (1.0f / (1.0f + exp(-gate_value)));
+}
+
+kernel void dinf_sigmoid_gated_attention_output_layout_f16_f16(
+    device const half *input [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device half *output [[buffer(2)]],
+    constant uint &batch [[buffer(3)]],
+    constant uint &heads [[buffer(4)]],
+    constant uint &seq_len [[buffer(5)]],
+    constant uint &head_dim [[buffer(6)]],
+    constant uint &elements [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= elements) {
+    return;
+  }
+  const uint column = gid % head_dim;
+  uint index = gid / head_dim;
+  const uint head = index % heads;
+  index /= heads;
+  const uint token = index % seq_len;
+  const uint lane = index / seq_len;
+  const uint source = ((lane * heads + head) * seq_len + token) * head_dim + column;
+  const float gate_value = gate[source];
+  output[gid] = half(float(input[source]) * (1.0f / (1.0f + exp(-gate_value))));
 }
 "#;
 
@@ -550,6 +672,259 @@ impl CustomOp2 for GatedQkvNormRopeDecode<'_> {
         encoder_ref.set_bytes(12, &(self.position as u32));
         encoder_ref.set_bytes(13, &self.q_eps);
         encoder_ref.set_bytes(14, &self.k_eps);
+        encoder_ref.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: norm_thread_width(self.head_dim, &pipeline),
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok((
+            MetalStorage::new(output, device.clone(), elements, DType::F32),
+            Shape::from(elements),
+        ))
+    }
+}
+
+struct GatedQkvNormRope<'a> {
+    q_weight: &'a Tensor,
+    k_weight: &'a Tensor,
+    cos: &'a Tensor,
+    sin: &'a Tensor,
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rope_dims: usize,
+    start_pos: usize,
+    q_eps: f32,
+    k_eps: f32,
+}
+
+impl CustomOp3 for GatedQkvNormRope<'_> {
+    fn name(&self) -> &'static str {
+        "dinf-metal-gated-qkv-norm-rope"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _q_storage: &CpuStorage,
+        _q_layout: &Layout,
+        _k_storage: &CpuStorage,
+        _k_layout: &Layout,
+        _v_storage: &CpuStorage,
+        _v_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("fused gated QKV preparation is only dispatched on Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        q_storage: &MetalStorage,
+        q_layout: &Layout,
+        k_storage: &MetalStorage,
+        k_layout: &Layout,
+        v_storage: &MetalStorage,
+        v_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let Some(q_dim) = self
+            .num_heads
+            .checked_mul(self.head_dim)
+            .and_then(|elements| elements.checked_mul(2))
+        else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(kv_dim) = self.num_kv_heads.checked_mul(self.head_dim) else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        if q_storage.dtype() != DType::F32
+            || k_storage.dtype() != DType::F32
+            || v_storage.dtype() != DType::F32
+            || !q_layout.is_contiguous()
+            || !k_layout.is_contiguous()
+            || !v_layout.is_contiguous()
+            || q_layout.shape().dims() != [self.batch, self.seq_len, q_dim]
+            || k_layout.shape().dims() != [self.batch, self.seq_len, kv_dim]
+            || v_layout.shape().dims() != [self.batch, self.seq_len, kv_dim]
+        {
+            candle_core::bail!(
+                "fused gated QKV preparation requires matching contiguous f32 tensors"
+            )
+        }
+        if q_storage.device().id() != k_storage.device().id()
+            || q_storage.device().id() != v_storage.device().id()
+        {
+            candle_core::bail!("fused gated QKV preparation tensors are on different devices")
+        }
+
+        let (q_weight_guard, q_weight_layout) = self.q_weight.storage_and_layout();
+        let (k_weight_guard, k_weight_layout) = self.k_weight.storage_and_layout();
+        let (cos_guard, cos_layout) = self.cos.storage_and_layout();
+        let (sin_guard, sin_layout) = self.sin.storage_and_layout();
+        let q_weight = match &*q_weight_guard {
+            Storage::Metal(storage) => storage,
+            _ => candle_core::bail!("fused QKV query norm weight is not on Metal"),
+        };
+        let k_weight = match &*k_weight_guard {
+            Storage::Metal(storage) => storage,
+            _ => candle_core::bail!("fused QKV key norm weight is not on Metal"),
+        };
+        let cos = match &*cos_guard {
+            Storage::Metal(storage) => storage,
+            _ => candle_core::bail!("fused QKV cosine table is not on Metal"),
+        };
+        let sin = match &*sin_guard {
+            Storage::Metal(storage) => storage,
+            _ => candle_core::bail!("fused QKV sine table is not on Metal"),
+        };
+        if q_weight.dtype() != DType::F32
+            || k_weight.dtype() != DType::F32
+            || cos.dtype() != DType::F32
+            || sin.dtype() != DType::F32
+            || !q_weight_layout.is_contiguous()
+            || !k_weight_layout.is_contiguous()
+            || !cos_layout.is_contiguous()
+            || !sin_layout.is_contiguous()
+            || q_weight_layout.shape().dims() != [self.head_dim]
+            || k_weight_layout.shape().dims() != [self.head_dim]
+        {
+            candle_core::bail!("fused QKV norm/RoPE metadata is not contiguous f32")
+        }
+        let (cos_positions, cos_half_dim) = cos_layout.shape().dims2()?;
+        let (sin_positions, sin_half_dim) = sin_layout.shape().dims2()?;
+        let Some(end_pos) = self.start_pos.checked_add(self.seq_len) else {
+            candle_core::bail!("fused QKV RoPE position overflow")
+        };
+        if cos_positions != sin_positions
+            || cos_half_dim != sin_half_dim
+            || self.seq_len == 0
+            || self.rope_dims == 0
+            || !self.rope_dims.is_multiple_of(2)
+            || self.rope_dims > self.head_dim
+            || cos_half_dim * 2 != self.rope_dims
+            || end_pos > cos_positions
+            || self.head_dim > 1024
+        {
+            candle_core::bail!("fused QKV norm/RoPE geometry is unsupported")
+        }
+        let Some(table_end) = end_pos.checked_mul(cos_half_dim) else {
+            candle_core::bail!("fused QKV RoPE table offset overflow")
+        };
+        if table_end > u32::MAX as usize {
+            candle_core::bail!("fused QKV RoPE table exceeds 32-bit Metal indexing")
+        }
+        let device = q_storage.device();
+        for extra in [q_weight, k_weight, cos, sin] {
+            if device.id() != extra.device().id() {
+                candle_core::bail!("fused gated QKV preparation tensors are on different devices")
+            }
+        }
+
+        let Some(q_rows) = self
+            .batch
+            .checked_mul(self.num_heads)
+            .and_then(|rows| rows.checked_mul(self.seq_len))
+        else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(kv_rows) = self
+            .batch
+            .checked_mul(self.num_kv_heads)
+            .and_then(|rows| rows.checked_mul(self.seq_len))
+        else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(q_elements) = q_rows.checked_mul(self.head_dim) else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(kv_elements) = kv_rows.checked_mul(self.head_dim) else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(elements) = q_elements.checked_mul(2).and_then(|q_total| {
+            kv_elements
+                .checked_mul(2)
+                .and_then(|kv_total| q_total.checked_add(kv_total))
+        }) else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        let Some(rows) = q_rows.checked_add(kv_rows) else {
+            candle_core::bail!("fused gated QKV preparation geometry overflow")
+        };
+        if elements == 0
+            || self.batch > u32::MAX as usize
+            || self.seq_len > u32::MAX as usize
+            || self.num_heads > u32::MAX as usize
+            || self.num_kv_heads > u32::MAX as usize
+            || self.head_dim > u32::MAX as usize
+            || self.rope_dims > u32::MAX as usize
+            || self.start_pos > u32::MAX as usize
+            || elements > u32::MAX as usize
+            || rows > u32::MAX as usize
+        {
+            candle_core::bail!("fused gated QKV preparation geometry is unsupported")
+        }
+
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(elements, DType::F32)
+            .with_label("dinf-gated-qkv-norm-rope")
+            .build()?;
+        let pipeline = pipeline(device, "dinf_gated_qkv_norm_rope_f32")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("dinf-gated-qkv-norm-rope");
+        encoder.set_compute_pipeline_state(&pipeline);
+        let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        encoder_ref.set_input_buffer(
+            0,
+            Some(q_storage.buffer()),
+            q_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            1,
+            Some(k_storage.buffer()),
+            k_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            2,
+            Some(v_storage.buffer()),
+            v_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            3,
+            Some(q_weight.buffer()),
+            q_weight_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            4,
+            Some(k_weight.buffer()),
+            k_weight_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            5,
+            Some(cos.buffer()),
+            cos_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_input_buffer(
+            6,
+            Some(sin.buffer()),
+            sin_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder_ref.set_output_buffer(7, Some(&output), 0);
+        encoder_ref.set_bytes(8, &(self.batch as u32));
+        encoder_ref.set_bytes(9, &(self.seq_len as u32));
+        encoder_ref.set_bytes(10, &(self.num_heads as u32));
+        encoder_ref.set_bytes(11, &(self.num_kv_heads as u32));
+        encoder_ref.set_bytes(12, &(self.head_dim as u32));
+        encoder_ref.set_bytes(13, &(self.rope_dims as u32));
+        encoder_ref.set_bytes(14, &(self.start_pos as u32));
+        encoder_ref.set_bytes(15, &self.q_eps);
+        encoder_ref.set_bytes(16, &self.k_eps);
         encoder_ref.dispatch_thread_groups(
             objc2_metal::MTLSize {
                 width: rows,
@@ -862,7 +1237,9 @@ impl CustomOp1 for QkvHeadLayout {
 
 struct AttentionOutputLayout;
 
-struct SigmoidGatedAttentionOutputLayout;
+struct SigmoidGatedAttentionOutputLayout {
+    output_f16: bool,
+}
 
 impl CustomOp2 for SigmoidGatedAttentionOutputLayout {
     fn name(&self) -> &'static str {
@@ -914,12 +1291,23 @@ impl CustomOp2 for SigmoidGatedAttentionOutputLayout {
         }
 
         let device = input.device();
+        let (out_dtype, kernel_name) = if self.output_f16 {
+            (
+                DType::F16,
+                "dinf_sigmoid_gated_attention_output_layout_f16_f16",
+            )
+        } else {
+            (
+                DType::F32,
+                "dinf_sigmoid_gated_attention_output_layout_f16_f32",
+            )
+        };
         let output = device
             .new_buffer_builder()
-            .with_size_for(elements, DType::F32)
+            .with_size_for(elements, out_dtype)
             .with_label("dinf-sigmoid-gated-attention-output-layout")
             .build()?;
-        let pipeline = pipeline(device, "dinf_sigmoid_gated_attention_output_layout_f16_f32")?;
+        let pipeline = pipeline(device, kernel_name)?;
         let encoder = device.command_encoder()?;
         encoder.set_label("dinf-sigmoid-gated-attention-output-layout");
         encoder.set_compute_pipeline_state(&pipeline);
@@ -949,7 +1337,7 @@ impl CustomOp2 for SigmoidGatedAttentionOutputLayout {
             candle_metal_kernels::utils::get_block_dims(elements.min(256), 1, 1),
         );
         Ok((
-            MetalStorage::new(output, device.clone(), elements, DType::F32),
+            MetalStorage::new(output, device.clone(), elements, out_dtype),
             Shape::from((batch, seq_len, heads * head_dim)),
         ))
     }
@@ -1044,7 +1432,25 @@ pub(super) fn try_fused_sigmoid_gated_attention_output_layout(
     }
     Ok(Some(input.apply_op2_no_bwd(
         gate,
-        &SigmoidGatedAttentionOutputLayout,
+        &SigmoidGatedAttentionOutputLayout { output_f16: false },
+    )?))
+}
+
+pub(super) fn try_fused_sigmoid_gated_attention_output_layout_f16(
+    input: &Tensor,
+    gate: &Tensor,
+) -> Result<Option<Tensor>> {
+    if !input.device().is_metal()
+        || input.dtype() != DType::F16
+        || gate.dtype() != DType::F32
+        || !input.is_contiguous()
+        || !gate.is_contiguous()
+    {
+        return Ok(None);
+    }
+    Ok(Some(input.apply_op2_no_bwd(
+        gate,
+        &SigmoidGatedAttentionOutputLayout { output_f16: true },
     )?))
 }
 
@@ -1212,6 +1618,144 @@ pub(super) fn try_fused_qwen35_decode_qkv_norm_rope_layout(
     Ok(Some((query, key, value, gate)))
 }
 
+/// Prepare a consecutive multi-token Qwen3.5 sequence (prefill or draft
+/// verification) for attention in one Metal dispatch: head-major layout of
+/// Q/K/V/Gate plus full-head Q/K RMSNorm and partial split-half RoPE.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fused_qwen35_qkv_norm_rope_layout(
+    q_full: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    q_eps: f32,
+    k_eps: f32,
+    dimensions: Qwen35DecodeQkvDimensions,
+    seq_len: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor, Tensor)>> {
+    if seq_len == 1 {
+        return try_fused_qwen35_decode_qkv_norm_rope_layout(
+            q_full, k, v, q_weight, k_weight, cos, sin, q_eps, k_eps, dimensions,
+        );
+    }
+    let Qwen35DecodeQkvDimensions {
+        batch,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        rope_dims,
+        position: start_pos,
+    } = dimensions;
+    let Some(q_dim) = num_heads
+        .checked_mul(head_dim)
+        .and_then(|elements| elements.checked_mul(2))
+    else {
+        return Ok(None);
+    };
+    let Some(kv_dim) = num_kv_heads.checked_mul(head_dim) else {
+        return Ok(None);
+    };
+    let Some(end_pos) = start_pos.checked_add(seq_len) else {
+        return Ok(None);
+    };
+    let table_geometry = cos.dims2().ok().zip(sin.dims2().ok());
+    let table_supported = table_geometry.is_some_and(
+        |((cos_positions, cos_half_dim), (sin_positions, sin_half_dim))| {
+            cos_positions == sin_positions
+                && cos_half_dim == sin_half_dim
+                && cos_half_dim.checked_mul(2) == Some(rope_dims)
+                && end_pos <= cos_positions
+                && end_pos
+                    .checked_mul(cos_half_dim)
+                    .is_some_and(|end| end <= u32::MAX as usize)
+        },
+    );
+    let q_elements = batch
+        .checked_mul(num_heads)
+        .and_then(|n| n.checked_mul(seq_len))
+        .and_then(|n| n.checked_mul(head_dim));
+    let kv_elements = batch
+        .checked_mul(num_kv_heads)
+        .and_then(|n| n.checked_mul(seq_len))
+        .and_then(|n| n.checked_mul(head_dim));
+    let total_elements = q_elements.zip(kv_elements).and_then(|(q_el, kv_el)| {
+        q_el.checked_mul(2).and_then(|q_tot| {
+            kv_el
+                .checked_mul(2)
+                .and_then(|kv_tot| q_tot.checked_add(kv_tot))
+        })
+    });
+    if !q_full.device().is_metal()
+        || seq_len == 0
+        || q_full.dtype() != DType::F32
+        || k.dtype() != DType::F32
+        || v.dtype() != DType::F32
+        || q_weight.dtype() != DType::F32
+        || k_weight.dtype() != DType::F32
+        || cos.dtype() != DType::F32
+        || sin.dtype() != DType::F32
+        || !q_full.is_contiguous()
+        || !k.is_contiguous()
+        || !v.is_contiguous()
+        || !q_weight.is_contiguous()
+        || !k_weight.is_contiguous()
+        || !cos.is_contiguous()
+        || !sin.is_contiguous()
+        || head_dim > 1024
+        || rope_dims == 0
+        || !rope_dims.is_multiple_of(2)
+        || rope_dims > head_dim
+        || !table_supported
+        || total_elements.is_none_or(|elements| elements == 0 || elements > u32::MAX as usize)
+        || q_full.dims() != [batch, seq_len, q_dim]
+        || k.dims() != [batch, seq_len, kv_dim]
+        || v.dims() != [batch, seq_len, kv_dim]
+        || q_weight.dims() != [head_dim]
+        || k_weight.dims() != [head_dim]
+    {
+        return Ok(None);
+    }
+    let packed = q_full.apply_op3_no_bwd(
+        k,
+        v,
+        &GatedQkvNormRope {
+            q_weight,
+            k_weight,
+            cos,
+            sin,
+            batch,
+            seq_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rope_dims,
+            start_pos,
+            q_eps,
+            k_eps,
+        },
+    )?;
+    let q_elements = q_elements.unwrap();
+    let kv_elements = kv_elements.unwrap();
+    let query = packed
+        .narrow(0, 0, q_elements)?
+        .reshape((batch, num_heads, seq_len, head_dim))?;
+    let key = packed.narrow(0, q_elements, kv_elements)?.reshape((
+        batch,
+        num_kv_heads,
+        seq_len,
+        head_dim,
+    ))?;
+    let value = packed
+        .narrow(0, q_elements + kv_elements, kv_elements)?
+        .reshape((batch, num_kv_heads, seq_len, head_dim))?;
+    let gate = packed
+        .narrow(0, q_elements + kv_elements * 2, q_elements)?
+        .reshape((batch, num_heads, seq_len, head_dim))?;
+    Ok(Some((query, key, value, gate)))
+}
+
 pub(super) fn try_fused_gated_qkv_layout(
     q_full: &Tensor,
     k: &Tensor,
@@ -1324,8 +1868,9 @@ mod tests {
     use super::{
         QkvLayoutDimensions, Qwen35DecodeQkvDimensions, try_fused_attention_output_layout,
         try_fused_gated_qkv_layout, try_fused_qkv_layout,
-        try_fused_qwen35_decode_qkv_norm_rope_layout, try_fused_separate_qkv_layout,
-        try_fused_sigmoid_gated_attention_output_layout,
+        try_fused_qwen35_decode_qkv_norm_rope_layout, try_fused_qwen35_qkv_norm_rope_layout,
+        try_fused_separate_qkv_layout, try_fused_sigmoid_gated_attention_output_layout,
+        try_fused_sigmoid_gated_attention_output_layout_f16,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -1573,6 +2118,27 @@ mod tests {
             .reshape((batch, seq_len, heads * head_dim))?;
             let actual = try_fused_sigmoid_gated_attention_output_layout(&input, &gate)?
                 .expect("Metal fused path");
+            let actual_f16 = try_fused_sigmoid_gated_attention_output_layout_f16(&input, &gate)?
+                .expect("Metal fused f16 path");
+            assert_eq!(actual_f16.dtype(), DType::F16);
+            let actual_f16_vals = actual_f16
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let expected_f16_vals = expected
+                .to_dtype(DType::F16)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_f16_diff = actual_f16_vals
+                .iter()
+                .zip(expected_f16_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_f16_diff <= 1e-3,
+                "fused sigmoid gate f16 drifted: max_f16_diff={max_f16_diff}"
+            );
             let actual = actual.flatten_all()?.to_vec1::<f32>()?;
             let expected = expected.flatten_all()?.to_vec1::<f32>()?;
             let max_abs_diff = actual
@@ -1773,6 +2339,142 @@ mod tests {
                     expected.flatten_all()?.to_vec1::<f32>()?
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_qwen35_multitoken_prepare_matches_separate_metal_path() -> candle_core::Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let batch = 2;
+        let num_heads = 16;
+        let num_kv_heads = 4;
+        let head_dim = 256;
+        let rope_dims = 64;
+        let start_pos = 19;
+        for seq_len in [2, 8, 33] {
+            let q_dim = num_heads * head_dim * 2;
+            let kv_dim = num_kv_heads * head_dim;
+            let q_full = Tensor::from_vec(
+                (0..batch * seq_len * q_dim)
+                    .map(|i| ((i as f32) * 0.017).sin() * 2.5)
+                    .collect::<Vec<_>>(),
+                (batch, seq_len, q_dim),
+                &device,
+            )?;
+            let k = Tensor::from_vec(
+                (0..batch * seq_len * kv_dim)
+                    .map(|i| ((i as f32) * 0.031).cos() * 1.7)
+                    .collect::<Vec<_>>(),
+                (batch, seq_len, kv_dim),
+                &device,
+            )?;
+            let v = Tensor::from_vec(
+                (0..batch * seq_len * kv_dim)
+                    .map(|i| ((i as f32) * 0.013).sin() - 0.3)
+                    .collect::<Vec<_>>(),
+                (batch, seq_len, kv_dim),
+                &device,
+            )?;
+            let q_weight = Tensor::from_vec(
+                (0..head_dim)
+                    .map(|i| 0.75 + (i as f32) * 0.002)
+                    .collect::<Vec<_>>(),
+                head_dim,
+                &device,
+            )?;
+            let k_weight = Tensor::from_vec(
+                (0..head_dim)
+                    .map(|i| 1.25 - (i as f32) * 0.0015)
+                    .collect::<Vec<_>>(),
+                head_dim,
+                &device,
+            )?;
+            let max_pos = start_pos + seq_len + 4;
+            let half_rope = rope_dims / 2;
+            let cos = Tensor::from_vec(
+                (0..max_pos * half_rope)
+                    .map(|i| ((i as f32) * 0.07).cos())
+                    .collect::<Vec<_>>(),
+                (max_pos, half_rope),
+                &device,
+            )?;
+            let sin = Tensor::from_vec(
+                (0..max_pos * half_rope)
+                    .map(|i| ((i as f32) * 0.07).sin())
+                    .collect::<Vec<_>>(),
+                (max_pos, half_rope),
+                &device,
+            )?;
+            let q_eps = 1e-6f32;
+            let k_eps = 1e-5f32;
+
+            let (ref_q, ref_k, ref_v, ref_gate) = try_fused_gated_qkv_layout(
+                &q_full,
+                &k,
+                &v,
+                QkvLayoutDimensions {
+                    batch,
+                    seq_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                },
+            )?
+            .expect("Metal gated layout");
+            let ref_q =
+                super::super::fused_norm_metal::try_fused_rms_norm(&ref_q, &q_weight, q_eps)?
+                    .expect("Metal Q norm");
+            let ref_k =
+                super::super::fused_norm_metal::try_fused_rms_norm(&ref_k, &k_weight, k_eps)?
+                    .expect("Metal K norm");
+            let cos_slice = cos.narrow(0, start_pos, seq_len)?;
+            let sin_slice = sin.narrow(0, start_pos, seq_len)?;
+            let apply_rope = |x: &Tensor| -> candle_core::Result<Tensor> {
+                let rotary = candle_nn::rotary_emb::rope(
+                    &x.narrow(3, 0, rope_dims)?.contiguous()?,
+                    &cos_slice,
+                    &sin_slice,
+                )?;
+                Tensor::cat(
+                    &[
+                        &rotary,
+                        &x.narrow(3, rope_dims, head_dim - rope_dims)?.contiguous()?,
+                    ],
+                    3,
+                )
+            };
+            let ref_q = apply_rope(&ref_q)?;
+            let ref_k = apply_rope(&ref_k)?;
+
+            let (act_q, act_k, act_v, act_gate) = try_fused_qwen35_qkv_norm_rope_layout(
+                &q_full,
+                &k,
+                &v,
+                &q_weight,
+                &k_weight,
+                &cos,
+                &sin,
+                q_eps,
+                k_eps,
+                Qwen35DecodeQkvDimensions {
+                    batch,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rope_dims,
+                    position: start_pos,
+                },
+                seq_len,
+            )?
+            .expect("Metal fused multi-token prepare");
+
+            assert_tensor_close(&act_q, &ref_q, 1e-5, "multitoken query")?;
+            assert_tensor_close(&act_k, &ref_k, 1e-5, "multitoken key")?;
+            assert_tensor_close(&act_v, &ref_v, 0.0, "multitoken value")?;
+            assert_tensor_close(&act_gate, &ref_gate, 0.0, "multitoken gate")?;
         }
         Ok(())
     }

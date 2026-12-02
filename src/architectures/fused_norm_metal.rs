@@ -22,31 +22,51 @@ kernel void dinf_add_rmsnorm_f32(
     constant float &eps [[buffer(6)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]]) {
-  threadgroup float sums[1024];
+    uint threads [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_sums[32];
   const uint row_offset = row * hidden_dim;
+  float cached[8];
+  const bool cache_in_regs = hidden_dim <= threads * 8u;
 
   float sum_sq = 0.0f;
-  for (uint column = tid; column < hidden_dim; column += threads) {
-    const uint offset = row_offset + column;
-    const float value = lhs[offset] + rhs[offset];
-    out[elements + offset] = value;
-    sum_sq += value * value;
+  if (cache_in_regs) {
+    uint slot = 0;
+    for (uint column = tid; column < hidden_dim; column += threads, ++slot) {
+      const uint offset = row_offset + column;
+      const float value = lhs[offset] + rhs[offset];
+      out[elements + offset] = value;
+      cached[slot] = value;
+      sum_sq += value * value;
+    }
+  } else {
+    for (uint column = tid; column < hidden_dim; column += threads) {
+      const uint offset = row_offset + column;
+      const float value = lhs[offset] + rhs[offset];
+      out[elements + offset] = value;
+      sum_sq += value * value;
+    }
   }
-  sums[tid] = sum_sq;
+  const float sg_sum = simd_sum(sum_sq);
+  if (simd_lane == 0) {
+    sg_sums[simd_id] = sg_sum;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      sums[tid] += sums[tid + stride];
+  const uint num_sg = (threads + 31u) >> 5;
+  const float total_sq = simd_sum(simd_lane < num_sg ? sg_sums[simd_lane] : 0.0f);
+  const float inv_rms = rsqrt(total_sq / float(hidden_dim) + eps);
+  if (cache_in_regs) {
+    uint slot = 0;
+    for (uint column = tid; column < hidden_dim; column += threads, ++slot) {
+      out[row_offset + column] = cached[slot] * inv_rms * weight[column];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const float inv_rms = rsqrt(sums[0] / float(hidden_dim) + eps);
-  for (uint column = tid; column < hidden_dim; column += threads) {
-    const uint offset = row_offset + column;
-    out[offset] = out[elements + offset] * inv_rms * weight[column];
+  } else {
+    for (uint column = tid; column < hidden_dim; column += threads) {
+      const uint offset = row_offset + column;
+      out[offset] = out[elements + offset] * inv_rms * weight[column];
+    }
   }
 }
 
@@ -239,29 +259,47 @@ kernel void dinf_rmsnorm_f32(
     constant float &eps [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]]) {
-  threadgroup float sums[1024];
+    uint threads [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_sums[32];
   const uint row_offset = row * hidden_dim;
+  float cached[8];
+  const bool cache_in_regs = hidden_dim <= threads * 8u;
 
   float sum_sq = 0.0f;
-  for (uint column = tid; column < hidden_dim; column += threads) {
-    const float value = input[row_offset + column];
-    sum_sq += value * value;
+  if (cache_in_regs) {
+    uint slot = 0;
+    for (uint column = tid; column < hidden_dim; column += threads, ++slot) {
+      const float value = input[row_offset + column];
+      cached[slot] = value;
+      sum_sq += value * value;
+    }
+  } else {
+    for (uint column = tid; column < hidden_dim; column += threads) {
+      const float value = input[row_offset + column];
+      sum_sq += value * value;
+    }
   }
-  sums[tid] = sum_sq;
+  const float sg_sum = simd_sum(sum_sq);
+  if (simd_lane == 0) {
+    sg_sums[simd_id] = sg_sum;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      sums[tid] += sums[tid + stride];
+  const uint num_sg = (threads + 31u) >> 5;
+  const float total_sq = simd_sum(simd_lane < num_sg ? sg_sums[simd_lane] : 0.0f);
+  const float inv_rms = rsqrt(total_sq / float(hidden_dim) + eps);
+  if (cache_in_regs) {
+    uint slot = 0;
+    for (uint column = tid; column < hidden_dim; column += threads, ++slot) {
+      out[row_offset + column] = cached[slot] * inv_rms * weight[column];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const float inv_rms = rsqrt(sums[0] / float(hidden_dim) + eps);
-  for (uint column = tid; column < hidden_dim; column += threads) {
-    const uint offset = row_offset + column;
-    out[offset] = input[offset] * inv_rms * weight[column];
+  } else {
+    for (uint column = tid; column < hidden_dim; column += threads) {
+      const uint offset = row_offset + column;
+      out[offset] = input[offset] * inv_rms * weight[column];
+    }
   }
 }
 
@@ -352,10 +390,12 @@ kernel void dinf_head_rmsnorm_rope_f32(
     constant uint &start_pos [[buffer(9)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]]) {
+    uint threads [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
   // dinf_head_rmsnorm_f32 followed by NeoX rotary embedding (Candle's
   // rope kernel arithmetic), without storing the normalized intermediate.
-  threadgroup float sums[1024];
+  threadgroup float sg_sums[32];
   const uint token = row % seq_len;
   const uint lane_head = row / seq_len;
   const uint head = lane_head % heads;
@@ -368,17 +408,15 @@ kernel void dinf_head_rmsnorm_rope_f32(
     const float value = input[source_offset + column];
     sum_sq += value * value;
   }
-  sums[tid] = sum_sq;
+  const float sg_sum = simd_sum(sum_sq);
+  if (simd_lane == 0) {
+    sg_sums[simd_id] = sg_sum;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint stride = threads >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      sums[tid] += sums[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const float inv_rms = rsqrt(sums[0] / float(head_dim) + eps);
+  const uint num_sg = (threads + 31u) >> 5;
+  const float total_sq = simd_sum(simd_lane < num_sg ? sg_sums[simd_lane] : 0.0f);
+  const float inv_rms = rsqrt(total_sq / float(head_dim) + eps);
   const uint half_dim = head_dim / 2;
   const uint table = (start_pos + token) * half_dim;
   for (uint column = tid; column < half_dim; column += threads) {

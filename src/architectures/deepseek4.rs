@@ -801,6 +801,7 @@ impl DeepSeek4Stage {
             md.hyperconnection_count,
         );
 
+        let num_layers = blocks.len();
         Ok(Self {
             embedding,
             blocks,
@@ -812,7 +813,7 @@ impl DeepSeek4Stage {
             model_hidden_dim: md.hidden_dim,
             stage_hidden_dim: md.hidden_dim * md.hyperconnection_count,
             stream_count: md.hyperconnection_count,
-            num_layers: md.num_layers,
+            num_layers,
             vocab_size: md.vocab_size,
             context_length: md.context_length,
             decode_batch_enabled,

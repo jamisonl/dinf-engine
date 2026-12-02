@@ -2192,7 +2192,7 @@ fn tensor_loads_on_cpu(architecture: &str, name: &str, dtype: GgmlDType, is_meta
 
 /// Given the first shard path, discover all shard paths on disk.
 /// If the file doesn't match the split pattern, returns a single-element vec.
-fn discover_shard_paths(first_shard: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn discover_shard_paths(first_shard: &Path) -> Result<Vec<PathBuf>> {
     let name = match first_shard.file_name().and_then(|n| n.to_str()) {
         Some(n) => n.to_string(),
         None => return Ok(vec![first_shard.to_path_buf()]),

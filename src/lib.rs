@@ -145,7 +145,7 @@ mod disk_kv_cache;
 pub use disk_kv_cache::{
     automatic_disk_kv_cache_limit_bytes, default_disk_kv_cache_limit_bytes, disk_kv_cache_enabled,
     disk_kv_cache_restore_mib_per_s, disk_kv_cache_store_revision, disk_prompt_cache_inventory,
-    flush_disk_kv_cache, set_disk_kv_cache_dir, set_disk_kv_cache_limit_bytes,
+    file_fingerprint, flush_disk_kv_cache, set_disk_kv_cache_dir, set_disk_kv_cache_limit_bytes,
 };
 /// Graph-captured single-token decode steps on CUDA.
 #[cfg(feature = "cuda")]
@@ -711,6 +711,11 @@ pub struct PipelineStage {
     disk_model_fingerprint: Option<String>,
     /// Fast GGUF fingerprint for the attached speculative draft weights.
     disk_draft_fingerprint: Option<String>,
+    /// Test-only per-stage override for the disk KV cache directory, avoiding
+    /// process-global `CONFIGURED_DIR` / `CONFIGURED_LIMIT_BYTES` races across
+    /// parallel tests.
+    #[cfg(test)]
+    disk_cache_dir_override: Option<std::path::PathBuf>,
     /// The layers this stage holds. State saved for one range of layers is
     /// never read by a stage that holds another.
     layer_range: LayerRange,
@@ -876,6 +881,13 @@ fn release_freed_heap() {
     }
 }
 
+fn architecture_supports_kv_quant(architecture: &str) -> bool {
+    !matches!(
+        architecture,
+        "glm5next" | "glm5-next" | "deepseek2" | "glm-dsa"
+    )
+}
+
 impl PipelineStage {
     /// Load a pipeline stage from a GGUF file for a given layer range.
     ///
@@ -973,7 +985,7 @@ impl PipelineStage {
         let is_muse = metadata.architecture == "muse-spark";
         range.validate()?;
         anyhow::ensure!(
-            !(kv_quant_bits.is_some() && (is_glm5 || metadata.architecture == "deepseek2")),
+            kv_quant_bits.is_none() || architecture_supports_kv_quant(&metadata.architecture),
             "{} latent caches do not support TurboQuant; use the default F16 cache",
             metadata.architecture
         );
@@ -1138,6 +1150,8 @@ impl PipelineStage {
             prompt_cache: prompt_cache::PromptCache::default(),
             disk_model_fingerprint,
             disk_draft_fingerprint: None,
+            #[cfg(test)]
+            disk_cache_dir_override: None,
             layer_range: range,
             options: EngineOptions::default(),
             #[cfg(feature = "cuda")]
@@ -1207,6 +1221,37 @@ impl PipelineStage {
         self.disk_draft_fingerprint = disk_kv_cache::file_fingerprint(gguf_path);
         self.speculative_cache = Some(draft.new_cache());
         self.speculative = Some(draft);
+        self.refresh_kv_headroom_limits();
+        Ok(())
+    }
+
+    /// Detach an attached speculative draft before inference starts, restoring
+    /// the stage's scalar KV-budget accounting and clearing draft caches.
+    pub fn detach_speculative_draft(&mut self) -> Result<()> {
+        if self.speculative.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.next_position == 0
+                && self.total_kv_cache_tokens() == 0
+                && self.total_kv_cache_allocation_tokens() == 0
+                && Arc::strong_count(&self.kv_token_budget) == 1,
+            "detach the speculative draft before target inference starts or session states are created"
+        );
+        let base_fixed_bytes = self.arch.fixed_cache_bytes(0)?;
+        let prev_draft_kv = self.draft_kv_bytes_per_token;
+        self.kv_budget_bytes_per_token = self
+            .kv_budget_bytes_per_token
+            .saturating_sub(prev_draft_kv)
+            .max(1);
+        self.draft_kv_bytes_per_token = 0;
+        self.fixed_cache_bytes = base_fixed_bytes;
+        self.speculative_rollback_bytes = 0;
+        self.speculative_draft_max_tokens = None;
+        self.clear_prompt_cache();
+        self.disk_draft_fingerprint = None;
+        self.speculative_cache = None;
+        self.speculative = None;
         self.refresh_kv_headroom_limits();
         Ok(())
     }
@@ -1742,7 +1787,9 @@ impl PipelineStage {
         if let Some(cache) = checkpoint {
             self.cache = cache;
         } else {
-            self.clear_cache();
+            // Clear only the failing session's active cache; published RAM
+            // prompt snapshots belong to other sessions and pinned split leases.
+            self.clear_active_cache();
         }
     }
 
@@ -1834,7 +1881,7 @@ impl PipelineStage {
         }
 
         if (self.preallocated_kv_cache || self.quant_config.is_some())
-            && self.arch.family() != "deepseek41"
+            && !matches!(self.arch.family(), "deepseek41" | "glm5next")
         {
             eviction = amortized_rolling_eviction(
                 eviction,
@@ -1858,6 +1905,10 @@ impl PipelineStage {
         anyhow::ensure!(
             eviction == 0 || self.arch.family() != "deepseek41",
             "Maya history cannot be evicted; context/cache budget exhausted"
+        );
+        anyhow::ensure!(
+            eviction == 0 || self.arch.family() != "glm5next",
+            "GLM5-Next sparse attention pool cannot be evicted; context/cache budget exhausted"
         );
         Ok(eviction)
     }
@@ -1926,7 +1977,10 @@ impl PipelineStage {
         self.device.is_metal()
             && (self.preallocated_kv_cache || self.packed_q8_attention)
             && !self.arch.decode_batch_uses_packed_cache()
-            && !matches!(self.arch.family(), "deepseek4" | "deepseek41" | "inkling2")
+            && !matches!(
+                self.arch.family(),
+                "deepseek4" | "deepseek41" | "inkling2" | "glm5next"
+            )
     }
 
     /// Whether this architecture's fixed request state is itself split across
@@ -2165,6 +2219,17 @@ impl PipelineStage {
                     .iter()
                     .any(|c| matches!(c, Some(LayerCache::DeepSeek41(_)))),
             "Maya history cannot be replaced by outer eviction"
+        );
+        anyhow::ensure!(
+            self.arch.family() != "glm5next",
+            "GLM5-Next sparse attention pool cannot be replaced by outer eviction"
+        );
+        anyhow::ensure!(
+            !self
+                .cache
+                .iter()
+                .any(|c| matches!(c, Some(LayerCache::DeepSeek4(_)))),
+            "V4 compressed history cannot be replaced by outer eviction"
         );
         anyhow::ensure!(
             !self
@@ -2631,6 +2696,9 @@ impl PipelineStage {
             state.revision = state.revision.wrapping_add(1);
         } else if state.next_position == 0 {
             state.mrope_decode_delta = None;
+            if let Some(draft) = state.speculative_cache.as_mut() {
+                draft.clear();
+            }
         }
         result
     }
@@ -3487,18 +3555,12 @@ impl PipelineStage {
                     .map(|state| state.kv_cache_lane_capacity_tokens)
                     .max()
                     .unwrap_or(0);
-                let target_lane_capacity = if self.preallocated_kv_cache {
-                    if current_lane_capacity == 0 || required_lane_tokens > current_lane_capacity {
-                        architectures::PreallocatedKvCache::next_capacity(
-                            current_lane_capacity,
-                            required_lane_tokens,
-                        )?
-                    } else {
-                        current_lane_capacity
-                    }
-                } else {
-                    required_lane_tokens
-                };
+                let target_lane_capacity = self.predicted_allocation_for_cache(
+                    required_lane_tokens,
+                    false,
+                    current_lane_capacity,
+                    current_lane_capacity,
+                )?;
                 // A narrow lane view keeps the whole packed allocation alive. Charge
                 // each lane for that full allocation so regrouping cannot make old
                 // packed storage disappear from the budget before it is freed.
@@ -3514,16 +3576,12 @@ impl PipelineStage {
                         .next_position
                         .checked_add(1)
                         .ok_or_else(|| anyhow::anyhow!("decode batch KV position overflow"))?;
-                    let capacity = state.kv_cache_lane_capacity_tokens;
-                    let target = if self.preallocated_kv_cache {
-                        if capacity == 0 || required > capacity {
-                            architectures::PreallocatedKvCache::next_capacity(capacity, required)?
-                        } else {
-                            capacity
-                        }
-                    } else {
-                        required
-                    };
+                    let target = self.predicted_allocation_for_cache(
+                        required,
+                        false,
+                        state.kv_cache_lane_capacity_tokens,
+                        state.kv_cache_allocation_tokens,
+                    )?;
                     total
                         .checked_add(target)
                         .ok_or_else(|| anyhow::anyhow!("decode batch KV allocation overflow"))
@@ -4242,12 +4300,18 @@ impl PipelineStage {
             }
             return;
         }
+        if self.arch.family() == "glm5next" {
+            if count > 0 {
+                tracing::warn!("GLM5-Next outer eviction rejected; request state preserved");
+            }
+            return;
+        }
         if let Err(error) = self.try_evict_oldest(count) {
             // The public API cannot return the error. Make the documented
             // fallback true for every failure, including validation failures
             // that occur before `try_evict_oldest` touches a layer.
-            self.clear_cache();
-            tracing::warn!(%error, "KV eviction failed; cache reset to prevent partial reuse");
+            self.clear_active_cache();
+            tracing::warn!(%error, "KV eviction failed; active cache reset to prevent partial reuse");
         }
     }
 
@@ -4262,6 +4326,24 @@ impl PipelineStage {
                     .iter()
                     .any(|c| matches!(c, Some(LayerCache::DeepSeek41(_)))),
             "Maya history cannot be evicted; request state preserved"
+        );
+        anyhow::ensure!(
+            self.arch.family() != "glm5next",
+            "GLM5-Next sparse attention pool cannot be evicted; request state preserved"
+        );
+        anyhow::ensure!(
+            !self
+                .cache
+                .iter()
+                .any(|entry| matches!(entry, Some(LayerCache::DeepSeek4(_)))),
+            "V4 compressed history cannot be evicted; start a new request within the cache budget"
+        );
+        anyhow::ensure!(
+            !self
+                .cache
+                .iter()
+                .any(|entry| matches!(entry, Some(LayerCache::Inkling2(_)))),
+            "Inkling 2 visit state cannot be evicted; start a new request within the cache budget"
         );
         anyhow::ensure!(
             count <= self.kv_cache_tokens,
@@ -4283,20 +4365,6 @@ impl PipelineStage {
             self.kv_token_budget.release_allocated(allocation_tokens);
             return Ok(());
         }
-        anyhow::ensure!(
-            !self
-                .cache
-                .iter()
-                .any(|entry| matches!(entry, Some(LayerCache::DeepSeek4(_)))),
-            "V4 compressed history cannot be partially evicted; start a new request within the cache budget"
-        );
-        anyhow::ensure!(
-            !self
-                .cache
-                .iter()
-                .any(|entry| matches!(entry, Some(LayerCache::Inkling2(_)))),
-            "Inkling 2 visit state cannot be partially evicted; start a new request within the cache budget"
-        );
         let mut eviction_error = None;
         for entry in self.cache.iter_mut() {
             if let Some(LayerCache::Attention(kv)) = entry
@@ -4308,7 +4376,7 @@ impl PipelineStage {
             // DeltaNet and Mamba2 caches are fixed-size — skip
         }
         if let Some(error) = eviction_error {
-            self.clear_cache();
+            self.clear_active_cache();
             return Err(error.context("attention KV eviction failed"));
         }
         self.kv_cache_tokens -= count;
@@ -4473,6 +4541,7 @@ impl PipelineStage {
         let mut generated = Vec::new();
         let mut sampling_history = SamplingHistory::new(&tokens, params);
         let prompt_len = tokens.len();
+        let has_embedded_prompt = embedded_prompt.is_some();
         let mut mrope_decode_delta = None;
 
         if let Some(prompt) = embedded_prompt.as_ref() {
@@ -4573,7 +4642,11 @@ impl PipelineStage {
                 architectures::phi3::report_layer_profile();
                 architectures::qwen35::report_layer_profile();
             }
-            self.record_cache_identity(&tokens, &generated);
+            if has_embedded_prompt {
+                self.invalidate_cache_identity();
+            } else {
+                self.record_cache_identity(&tokens, &generated);
+            }
             return Ok(generated);
         }
 
@@ -4633,7 +4706,11 @@ impl PipelineStage {
             architectures::qwen35::report_layer_profile();
         }
 
-        self.record_cache_identity(&tokens, &generated);
+        if has_embedded_prompt {
+            self.invalidate_cache_identity();
+        } else {
+            self.record_cache_identity(&tokens, &generated);
+        }
         Ok(generated)
     }
 
@@ -4838,6 +4915,111 @@ mod session_state_tests {
         stage.invalidate_cache_identity();
         assert!(stage.cache_fingerprint().is_none());
         assert!(!stage.has_cache_identity());
+        Ok(())
+    }
+
+    #[test]
+    fn generate_with_embeddings_invalidates_cache_identity_against_skip_prefix() -> Result<()> {
+        let mut stage = test_stage();
+        let prompt = vec![0u32, 1, 0, 1];
+        let embeddings = Tensor::full(7.5f32, (prompt.len(), stage.hidden_dim()), stage.device())?;
+
+        // Test both the 1-token early-stop path and multi-token decode path.
+        for max_tokens in [1usize, 3] {
+            let params = SamplingParams {
+                temperature: 0.0,
+                seed: Some(7),
+                max_tokens,
+                ..SamplingParams::default()
+            };
+            let _ = stage.generate_with_embeddings(
+                prompt.clone(),
+                embeddings.clone(),
+                &params,
+                &[],
+                |_| true,
+            )?;
+            assert!(
+                !stage.has_cache_identity(),
+                "generate_with_embeddings (max_tokens={max_tokens}) must not record token-only cache identity"
+            );
+            assert!(stage.cache_fingerprint().is_none());
+            assert_eq!(stage.validate_cached_prefix(&[0, 1, 0, 1, 0], 4), 0);
+
+            // Follow-up text generate with skip_prefix=4 must rebuild cold rather
+            // than aliasing the embedded prompt's KV cache.
+            let mut followup_stage = test_stage();
+            let _ = followup_stage.generate_with_embeddings(
+                prompt.clone(),
+                embeddings.clone(),
+                &params,
+                &[],
+                |_| true,
+            )?;
+            let followup =
+                followup_stage.generate(vec![0, 1, 0, 1, 0], &params, &[], 4, |_| true)?;
+            let mut cold_stage = test_stage();
+            let cold = cold_stage.generate(vec![0, 1, 0, 1, 0], &params, &[], 0, |_| true)?;
+            assert_eq!(followup, cold);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_rejects_outer_eviction_and_replacement_cache_preserving_state() -> Result<()> {
+        struct Glm5NextFamilyArchitecture;
+
+        impl ModelArchitecture for Glm5NextFamilyArchitecture {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                CacheCountingArchitecture.forward(input, cache, seq_len, start_pos)
+            }
+            fn family(&self) -> &'static str {
+                "glm5next"
+            }
+            fn hidden_dim(&self) -> usize {
+                CacheCountingArchitecture.hidden_dim()
+            }
+            fn layer_count(&self) -> usize {
+                CacheCountingArchitecture.layer_count()
+            }
+            fn vocab_size(&self) -> usize {
+                CacheCountingArchitecture.vocab_size()
+            }
+        }
+
+        let mut stage = test_stage();
+        stage.arch = Box::new(Glm5NextFamilyArchitecture);
+        stage.prefill(StageInput::Tokens(vec![0, 1, 0, 1]), 4, 0)?;
+        assert_eq!(stage.kv_cache_tokens(), 4);
+        assert_eq!(stage.next_position(), 4);
+
+        // Public evict_oldest must preserve all 4 retained tokens without mutating the pool.
+        stage.evict_oldest(2);
+        assert_eq!(stage.kv_cache_tokens(), 4);
+        assert_eq!(stage.next_position(), 4);
+
+        // Internal try_evict_oldest must fail closed and preserve state.
+        let err = stage
+            .try_evict_oldest(2)
+            .expect_err("glm5next must reject outer eviction");
+        assert!(err.to_string().contains("GLM5-Next"));
+        assert_eq!(stage.kv_cache_tokens(), 4);
+
+        // Exceeding max_kv_tokens must fail closed instead of evicting or replacing the pool.
+        stage.set_max_kv_tokens(4);
+        let err = stage
+            .forward(StageInput::Tokens(vec![0]), 1, 4)
+            .err()
+            .expect("glm5next must reject forward requiring eviction");
+        assert!(err.to_string().contains("GLM5-Next"));
+        assert_eq!(stage.kv_cache_tokens(), 4);
+        assert_eq!(stage.next_position(), 4);
         Ok(())
     }
 
@@ -5556,6 +5738,7 @@ mod session_state_tests {
             prompt_cache: crate::prompt_cache::PromptCache::default(),
             disk_model_fingerprint: None,
             disk_draft_fingerprint: None,
+            disk_cache_dir_override: None,
             layer_range: crate::LayerRange::solo(1),
             options: crate::EngineOptions::default(),
             #[cfg(feature = "cuda")]
@@ -5945,6 +6128,7 @@ mod session_state_tests {
                     conv_state: conv,
                     recurrent_state: state,
                     speculative_state: None,
+                    state_owner: Arc::new(()),
                 })
             });
             let mut values = match &cache[1] {
@@ -8210,12 +8394,17 @@ mod session_state_tests {
         stage.forward(StageInput::Tokens(vec![1, 2]), 2, 0).unwrap();
         stage.cache[0] = Some(LayerCache::DeepSeek4(Box::default()));
         let allocation = stage.kv_cache_allocation_tokens;
+        // Neither partial nor full outer eviction may leave DeepSeek4 cache empty at next_position > 0.
         assert!(stage.try_evict_oldest(1).is_err());
+        assert!(stage.try_evict_oldest(2).is_err());
         assert_eq!(stage.kv_cache_tokens(), 2);
+        assert_eq!(stage.next_position(), 2);
         assert_eq!(stage.kv_cache_allocation_tokens, allocation);
         assert!(matches!(stage.cache[0], Some(LayerCache::DeepSeek4(_))));
-        stage.try_evict_oldest(2).unwrap();
+        // Public evict_oldest falls back to resetting active cache AND next_position cleanly to 0.
+        stage.evict_oldest(2);
         assert!(stage.cache[0].is_none());
+        assert_eq!(stage.next_position(), 0);
         assert_eq!(stage.total_kv_cache_tokens(), 0);
         assert_eq!(stage.kv_cache_allocation_tokens, 0);
     }
@@ -8412,7 +8601,8 @@ mod session_state_tests {
     }
 
     #[test]
-    fn audit_direct_positioned_generation_resume_keeps_rotary_offset() -> Result<()> {
+    fn audit_direct_positioned_generation_does_not_alias_text_resume_and_keeps_explicit_offset()
+    -> Result<()> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut stage = position_recording_stage(Arc::clone(&seen));
         let positions =
@@ -8431,17 +8621,41 @@ mod session_state_tests {
             |_| true,
         )?;
         assert_eq!(stage.next_position(), 5);
+        // Embedded prompts must invalidate token-only cache identity so a text
+        // `generate(..., skip_prefix)` cannot alias image KV by placeholder IDs.
+        assert!(!stage.has_cache_identity());
+        assert!(stage.cache_fingerprint().is_none());
         stage.generate(vec![0, 0, 0, 0, 1, 1, 0, 0], &params, &[], 5, |_| true)?;
         {
             let recorded = seen.lock().unwrap();
             assert_eq!(recorded[0].as_ref(), Some(&positions));
             assert_eq!(recorded[1].as_ref(), Some(&MropePositionIds::text(3, 1)?));
-            assert_eq!(recorded[2].as_ref(), Some(&MropePositionIds::text(4, 3)?));
-            assert_eq!(recorded[3].as_ref(), Some(&MropePositionIds::text(7, 1)?));
+            assert!(recorded[2..].iter().all(Option::is_none));
+        }
+
+        // An explicit caller-owned positioned prefill + recorded identity still
+        // preserves the M-RoPE decode delta across a resumed text turn.
+        stage.clear_cache();
+        seen.lock().unwrap().clear();
+        stage.prefill(
+            StageInput::positioned_activations(
+                Tensor::zeros((4, 1), DType::F32, &Device::Cpu)?,
+                positions.clone(),
+            ),
+            4,
+            0,
+        )?;
+        stage.record_cache_identity(&[0, 0, 0, 0], &[]);
+        stage.generate(vec![0, 0, 0, 0, 1, 1, 0], &params, &[], 4, |_| true)?;
+        {
+            let recorded = seen.lock().unwrap();
+            assert_eq!(recorded[0].as_ref(), Some(&positions));
+            assert_eq!(recorded[1].as_ref(), Some(&MropePositionIds::text(3, 3)?));
+            assert_eq!(recorded[2].as_ref(), Some(&MropePositionIds::text(6, 1)?));
         }
         stage.clear_cache();
         stage.generate(vec![0, 0], &params, &[], 0, |_| true)?;
-        assert!(seen.lock().unwrap()[4..].iter().all(Option::is_none));
+        assert!(seen.lock().unwrap()[3..].iter().all(Option::is_none));
         Ok(())
     }
 
@@ -9021,6 +9235,503 @@ mod session_state_tests {
             independent.max_attention_allocation_slots_for_fixed(6_124)?,
             Some(37_192 - 37_192usize.div_ceil(8))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failing_session_forward_preserves_other_prompt_cache_entries_and_clears_speculative_cache()
+    -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleFailArch {
+            should_fail: Arc<AtomicBool>,
+        }
+
+        impl ModelArchitecture for ToggleFailArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                if self.should_fail.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated forward failure at pos {start_pos}");
+                }
+                CacheCountingArchitecture.forward(input, cache, seq_len, start_pos)
+            }
+
+            fn family(&self) -> &str {
+                "fail-at-pos-test"
+            }
+
+            fn hidden_dim(&self) -> usize {
+                1
+            }
+
+            fn layer_count(&self) -> usize {
+                1
+            }
+
+            fn vocab_size(&self) -> usize {
+                2
+            }
+        }
+
+        let should_fail = Arc::new(AtomicBool::new(false));
+        let mut stage = test_stage();
+        stage.arch = Box::new(ToggleFailArch {
+            should_fail: Arc::clone(&should_fail),
+        });
+        stage.set_max_total_kv_tokens(256)?;
+        stage.set_prompt_cache_limits(1 << 20, 8, Duration::from_secs(60));
+
+        // Publish another user's RAM prompt cache entry.
+        let mut bob = GenerationSession::new(
+            &stage,
+            vec![0, 1, 0],
+            SamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            },
+            vec![],
+        );
+        bob.enable_prompt_cache("bob".into());
+        bob.step(&mut stage)?;
+        bob.publish_prompt_cache(&mut stage);
+        bob.discard_cache(&mut stage);
+        assert_eq!(stage.prompt_cache_match_tokens("bob", &[0, 1, 0]), (3, 0));
+
+        let draft: crate::architectures::speculative_draft::SpeculativeDraft =
+            crate::architectures::dflash2::DFlash2Draft::test_zero_draft(4, 32)?.into();
+        stage.speculative = Some(draft);
+
+        // Trigger a forward failure at pos 0 (no checkpoint): restore_forward_failure(None)
+        // must NOT wipe Bob's published prompt cache, and Alice's non-empty
+        // speculative_cache must be cleared back to position 0 / 0 live bytes.
+        should_fail.store(true, Ordering::SeqCst);
+        let mut alice = stage.new_session_state();
+        alice.speculative_cache = stage.speculative.as_ref().map(|d| d.new_cache());
+        {
+            let draft = stage.speculative.as_ref().unwrap();
+            let caps: Vec<Tensor> = draft
+                .target_layers()
+                .iter()
+                .map(|_| Tensor::zeros((2, 64), DType::F32, &Device::Cpu))
+                .collect::<candle_core::Result<_>>()?;
+            draft.inject(alice.speculative_cache.as_mut().unwrap(), &caps, 0)?;
+        }
+        assert_eq!(alice.speculative_cache.as_ref().unwrap().next_position(), 2);
+        assert!(alice.speculative_cache.as_ref().unwrap().live_bytes() > 0);
+        let err = stage
+            .forward_with_session(&mut alice, StageInput::Tokens(vec![1]), 1, 0)
+            .err()
+            .expect("simulated failure must propagate");
+        assert!(
+            err.to_string().contains("simulated forward failure"),
+            "{err}"
+        );
+
+        assert_eq!(alice.next_position, 0);
+        assert_eq!(alice.speculative_cache.as_ref().unwrap().next_position(), 0);
+        assert_eq!(alice.speculative_cache.as_ref().unwrap().live_bytes(), 0);
+        assert_eq!(stage.prompt_cache_match_tokens("bob", &[0, 1, 0]), (3, 0));
+
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_batch_preflight_predicts_chunk_growth_and_preserves_sessions() -> Result<()> {
+        struct QuantizedBatchArch;
+
+        impl ModelArchitecture for QuantizedBatchArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                QuantizedCacheArchitecture.forward(input, cache, seq_len, start_pos)
+            }
+
+            fn forward_decode_batch(
+                &self,
+                tokens: &[u32],
+                caches: &mut [&mut [Option<LayerCache>]],
+                _batch_cache: &mut [Option<LayerCache>],
+                positions: &[usize],
+            ) -> Result<Vec<Tensor>> {
+                let mut out = Vec::with_capacity(tokens.len());
+                for ((&tok, cache), &pos) in tokens.iter().zip(caches.iter_mut()).zip(positions) {
+                    let StageOutput::Logits(logits) =
+                        self.forward(StageInput::Tokens(vec![tok]), cache, 1, pos)?
+                    else {
+                        anyhow::bail!("expected logits");
+                    };
+                    out.push(logits);
+                }
+                Ok(out)
+            }
+
+            fn supports_decode_batch(&self) -> bool {
+                true
+            }
+
+            fn family(&self) -> &str {
+                "quantized-batch-test"
+            }
+
+            fn hidden_dim(&self) -> usize {
+                64
+            }
+
+            fn layer_count(&self) -> usize {
+                1
+            }
+
+            fn vocab_size(&self) -> usize {
+                2
+            }
+        }
+
+        let mut stage = test_stage();
+        stage.arch = Box::new(QuantizedBatchArch);
+        stage.hidden_dim = 64;
+        stage.quant_config = Some(Arc::new(crate::turboquant::TurboQuantConfig::new(
+            8, 64, 42,
+        )));
+        // Two sessions at 64 tokens each = 128 allocated. Growing both by 1 token
+        // crosses the 64-token Q8 quantization block boundary -> 128 each = 256 total.
+        // Headroom 400 gives resident cap 200 (1/2 copy reserve): allows logical +2
+        // (130 <= 200), but NOT chunked growth (256 > 200).
+        stage.set_max_total_kv_tokens(400)?;
+
+        let mut a = stage.new_session_state();
+        let mut b = stage.new_session_state();
+        stage.forward_with_session(&mut a, StageInput::Tokens(vec![0; 64]), 64, 0)?;
+        stage.forward_with_session(&mut b, StageInput::Tokens(vec![1; 64]), 64, 0)?;
+        assert_eq!(a.kv_cache_allocation_tokens, 64);
+        assert_eq!(b.kv_cache_allocation_tokens, 64);
+
+        let err = stage
+            .forward_decode_batch_with_sessions(&mut [&mut a, &mut b], &[0, 1])
+            .expect_err("quantized batch preflight must predict chunk growth beyond budget");
+        assert!(
+            err.to_string().contains("KV-cache") || err.to_string().contains("limit"),
+            "unexpected preflight error: {err}"
+        );
+        // Neither session was mutated or cleared.
+        assert_eq!(a.next_position, 64);
+        assert_eq!(b.next_position, 64);
+        assert_eq!(a.kv_cache_allocation_tokens, 64);
+        assert_eq!(b.kv_cache_allocation_tokens, 64);
+
+        stage.clear_session_state(&mut a);
+        stage.clear_session_state(&mut b);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_batch_preflight_predicts_q8_growth_and_retries_scalar_on_post_overrun()
+    -> Result<()> {
+        struct SpecBatchArch {
+            quantized: bool,
+            extra_post_tokens: usize,
+        }
+
+        impl ModelArchitecture for SpecBatchArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                if self.quantized {
+                    QuantizedCacheArchitecture.forward(input, cache, seq_len, start_pos)
+                } else {
+                    PreallocatedCacheArchitecture.forward(input, cache, seq_len, start_pos)
+                }
+            }
+
+            fn embed_tokens(&self, tokens: &[u32]) -> Result<Tensor> {
+                Tensor::zeros((tokens.len(), self.hidden_dim()), DType::F32, &Device::Cpu)
+                    .map_err(anyhow::Error::from)
+            }
+
+            fn forward_speculative_batch(
+                &self,
+                inputs: &[Vec<u32>],
+                caches: &mut [&mut [Option<LayerCache>]],
+                positions: &[usize],
+                layer_ids: &[usize],
+            ) -> Result<Vec<crate::architectures::SpeculativeBatchOutput>> {
+                let mut results = Vec::with_capacity(inputs.len());
+                for ((tokens, cache), &pos) in inputs.iter().zip(caches.iter_mut()).zip(positions) {
+                    let mut all_tokens = tokens.clone();
+                    all_tokens.extend(std::iter::repeat_n(0u32, self.extra_post_tokens));
+                    let _ = self.forward(
+                        StageInput::Tokens(all_tokens.clone()),
+                        cache,
+                        all_tokens.len(),
+                        pos,
+                    )?;
+                    let logits = Tensor::zeros((tokens.len(), 2), DType::F32, &Device::Cpu)?;
+                    let captures = layer_ids
+                        .iter()
+                        .map(|_| {
+                            Tensor::zeros(
+                                (tokens.len(), self.hidden_dim()),
+                                DType::F32,
+                                &Device::Cpu,
+                            )
+                            .map_err(anyhow::Error::from)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    results.push(crate::architectures::SpeculativeBatchOutput { logits, captures });
+                }
+                Ok(results)
+            }
+
+            fn supports_speculative_batch(&self) -> bool {
+                true
+            }
+
+            fn family(&self) -> &str {
+                "spec-batch-test"
+            }
+
+            fn hidden_dim(&self) -> usize {
+                64
+            }
+
+            fn layer_count(&self) -> usize {
+                1
+            }
+
+            fn vocab_size(&self) -> usize {
+                2
+            }
+        }
+
+        let mut shared = crate::EngineOptions::default();
+        shared.speculative.shared_verification = true;
+
+        // 1. Q8 speculative batch preflight predicts chunk growth (64 -> 128 per lane = 256)
+        // and rejects with RetryScalar when resident cap = 200 (headroom 400 with 1/2 reserve).
+        let mut q8_stage = test_stage();
+        q8_stage.arch = Box::new(SpecBatchArch {
+            quantized: true,
+            extra_post_tokens: 0,
+        });
+        q8_stage.hidden_dim = 64;
+        q8_stage.quant_config = Some(Arc::new(crate::turboquant::TurboQuantConfig::new(
+            8, 64, 42,
+        )));
+        q8_stage.packed_q8_attention = true;
+        q8_stage.speculative =
+            Some(crate::architectures::dflash2::DFlash2Draft::test_zero_draft(8, 256)?.into());
+        q8_stage.set_options(shared.clone())?;
+        q8_stage.set_max_total_kv_tokens(400)?;
+
+        let mut a = q8_stage.new_session_state();
+        let mut b = q8_stage.new_session_state();
+        a.speculative_cache = q8_stage.speculative.as_ref().map(|d| d.new_cache());
+        b.speculative_cache = q8_stage.speculative.as_ref().map(|d| d.new_cache());
+        q8_stage.forward_with_session(&mut a, StageInput::Tokens(vec![0; 64]), 64, 0)?;
+        q8_stage.forward_with_session(&mut b, StageInput::Tokens(vec![1; 64]), 64, 0)?;
+        for state in [&mut a, &mut b] {
+            if let Some(sc) = state.speculative_cache.as_mut() {
+                let draft = q8_stage.speculative.as_ref().unwrap();
+                let caps: Vec<Tensor> = draft
+                    .target_layers()
+                    .iter()
+                    .map(|_| Tensor::zeros((64, 64), DType::F32, &Device::Cpu))
+                    .collect::<candle_core::Result<_>>()?;
+                draft.inject(sc, &caps, 0)?;
+            }
+        }
+
+        let err = q8_stage
+            .begin_speculative_batch(&mut [&mut a, &mut b], &[0, 1], 8)
+            .err()
+            .expect("Q8 chunk growth must fail preflight");
+        assert!(
+            matches!(err, crate::continuous::DecodeBatchStepError::RetryScalar(_)),
+            "expected RetryScalar, got {err:?}"
+        );
+        assert_eq!(a.next_position, 64);
+        assert_eq!(b.next_position, 64);
+        q8_stage.clear_session_state(&mut a);
+        q8_stage.clear_session_state(&mut b);
+
+        // 2. Post-forward allocation overrun must restore checkpoints and return
+        // RetryScalar (not Terminal), and fixed-state headroom must not double-penalize.
+        let mut overrun_stage = preallocated_test_stage();
+        overrun_stage.arch = Box::new(SpecBatchArch {
+            quantized: false,
+            extra_post_tokens: 20,
+        });
+        overrun_stage.hidden_dim = 64;
+        overrun_stage.vocab_size = 2;
+        overrun_stage.fixed_cache_bytes = 32; // 8 fixed slots per session
+        overrun_stage.speculative =
+            Some(crate::architectures::dflash2::DFlash2Draft::test_zero_draft(8, 256)?.into());
+        overrun_stage.set_options(shared)?;
+        // 2 sessions * 8 fixed = 16 fixed slots; headroom 300 -> attn headroom 284 ->
+        // resident attn cap 142 (1/2 copy reserve): preflight starts at 2 * 50 tokens
+        // (capacity 64 each = 128 attn) and predicts 50 + 8 = 58 <= 64 (128 <= 142),
+        // while extra_post_tokens = 20 pushes len to 78 -> capacity 128 each (256 > 142)
+        // so post-check rolls back cleanly with RetryScalar.
+        overrun_stage.set_max_total_kv_tokens(300)?;
+
+        let mut x = overrun_stage.new_session_state();
+        let mut y = overrun_stage.new_session_state();
+        x.speculative_cache = overrun_stage.speculative.as_ref().map(|d| d.new_cache());
+        y.speculative_cache = overrun_stage.speculative.as_ref().map(|d| d.new_cache());
+        overrun_stage.forward_with_session(&mut x, StageInput::Tokens(vec![0; 50]), 50, 0)?;
+        overrun_stage.forward_with_session(&mut y, StageInput::Tokens(vec![1; 50]), 50, 0)?;
+        for state in [&mut x, &mut y] {
+            if let Some(sc) = state.speculative_cache.as_mut() {
+                let draft = overrun_stage.speculative.as_ref().unwrap();
+                let caps: Vec<Tensor> = draft
+                    .target_layers()
+                    .iter()
+                    .map(|_| Tensor::zeros((50, 64), DType::F32, &Device::Cpu))
+                    .collect::<candle_core::Result<_>>()?;
+                draft.inject(sc, &caps, 0)?;
+            }
+        }
+        let alloc_before = overrun_stage.total_kv_cache_allocation_tokens();
+        let err = overrun_stage
+            .begin_speculative_batch(&mut [&mut x, &mut y], &[0, 1], 8)
+            .err()
+            .expect("post-check budget overrun must fail");
+        assert!(
+            matches!(err, crate::continuous::DecodeBatchStepError::RetryScalar(_)),
+            "post-check budget overrun must be RetryScalar, got {err:?}"
+        );
+        assert_eq!(x.kv_cache_tokens, 50);
+        assert_eq!(y.kv_cache_tokens, 50);
+        assert_eq!(
+            overrun_stage.total_kv_cache_allocation_tokens(),
+            alloc_before
+        );
+        overrun_stage.clear_session_state(&mut x);
+        overrun_stage.clear_session_state(&mut y);
+        assert_eq!(overrun_stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inkling2_and_deepseek4_reject_full_eviction_and_replacement_cache() -> Result<()> {
+        // DeepSeek4 rejects replacement-cache recovery.
+        let mut ds4 = test_stage();
+        ds4.forward(StageInput::Tokens(vec![1, 2]), 2, 0)?;
+        ds4.cache[0] = Some(LayerCache::DeepSeek4(Box::default()));
+        let err = ds4
+            .forward_with_replacement_cache(
+                StageInput::Tokens(vec![0]),
+                1,
+                2,
+                3,
+                super::ForwardPass::Standard {
+                    layer_ids: &[],
+                    all_logits: false,
+                    retained_rows: None,
+                },
+            )
+            .err()
+            .expect("DeepSeek4 must reject replacement-cache recovery");
+        assert!(
+            err.to_string().contains("V4") || err.to_string().contains("compressed"),
+            "{err}"
+        );
+
+        // Inkling2 rejects both partial and full try_evict_oldest without
+        // desynchronizing next_position, and rejects replacement-cache recovery.
+        let tiny = crate::architectures::inkling2_loop::tests::tiny_stage()?;
+        let mut ink_cache: Vec<Option<LayerCache>> =
+            (0..tiny.layer_count()).map(|_| None).collect();
+        let _ = tiny.forward(StageInput::Tokens(vec![1, 2]), &mut ink_cache, 2, 0)?;
+        assert!(matches!(ink_cache[0], Some(LayerCache::Inkling2(_))));
+
+        let mut ink = test_stage();
+        ink.forward(StageInput::Tokens(vec![1, 2]), 2, 0)?;
+        ink.cache[0] = ink_cache[0].take();
+        assert!(ink.try_evict_oldest(1).is_err());
+        assert!(ink.try_evict_oldest(2).is_err());
+        assert_eq!(ink.kv_cache_tokens(), 2);
+        assert_eq!(ink.next_position(), 2);
+        assert!(matches!(ink.cache[0], Some(LayerCache::Inkling2(_))));
+        assert!(
+            ink.forward_with_replacement_cache(
+                StageInput::Tokens(vec![0]),
+                1,
+                2,
+                3,
+                super::ForwardPass::Standard {
+                    layer_ids: &[],
+                    all_logits: false,
+                    retained_rows: None,
+                },
+            )
+            .is_err()
+        );
+        // Public evict_oldest falls back to full active reset (next_position = 0).
+        ink.evict_oldest(2);
+        assert!(ink.cache[0].is_none());
+        assert_eq!(ink.next_position(), 0);
+        assert_eq!(ink.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm_dsa_and_latent_architectures_reject_kv_quant() {
+        assert!(!super::architecture_supports_kv_quant("glm-dsa"));
+        assert!(!super::architecture_supports_kv_quant("deepseek2"));
+        assert!(!super::architecture_supports_kv_quant("glm5next"));
+        assert!(!super::architecture_supports_kv_quant("glm5-next"));
+        assert!(super::architecture_supports_kv_quant("llama"));
+        assert!(super::architecture_supports_kv_quant("qwen3"));
+    }
+
+    #[test]
+    fn detach_speculative_draft_restores_scalar_kv_budget_and_clears_draft_state() -> Result<()> {
+        let mut stage = test_stage();
+        let base_kv_bpt = stage.kv_budget_bytes_per_token;
+        let base_fixed = stage.fixed_cache_bytes;
+        stage.set_max_total_kv_tokens(1_024)?;
+
+        let draft: crate::architectures::speculative_draft::SpeculativeDraft =
+            crate::architectures::dflash2::DFlash2Draft::test_zero_draft(8, 256)?.into();
+        let draft_kv = u64::try_from(draft.full_layer_bytes_per_token()).unwrap_or(u64::MAX);
+        stage.draft_kv_bytes_per_token = draft_kv;
+        stage.kv_budget_bytes_per_token = base_kv_bpt.saturating_add(draft_kv);
+        stage.fixed_cache_bytes = base_fixed.saturating_add(draft.cache_budget_bytes()?);
+        stage.speculative_rollback_bytes = 4_096;
+        stage.speculative_draft_max_tokens = Some(5);
+        stage.disk_draft_fingerprint = Some("deadbeef".into());
+        stage.speculative_cache = Some(draft.new_cache());
+        stage.speculative = Some(draft);
+        stage.refresh_kv_headroom_limits();
+        assert!(stage.speculative_decoding_enabled());
+
+        stage.detach_speculative_draft()?;
+        assert!(!stage.speculative_decoding_enabled());
+        assert_eq!(stage.kv_budget_bytes_per_token, base_kv_bpt);
+        assert_eq!(stage.draft_kv_bytes_per_token, 0);
+        assert_eq!(stage.fixed_cache_bytes, base_fixed);
+        assert_eq!(stage.speculative_rollback_bytes, 0);
+        assert_eq!(stage.speculative_draft_max_tokens, None);
+        assert_eq!(stage.disk_draft_fingerprint, None);
+        assert!(stage.speculative_cache.is_none());
+        // Detaching again is a clean no-op.
+        stage.detach_speculative_draft()?;
         Ok(())
     }
 }

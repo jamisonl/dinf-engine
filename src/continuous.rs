@@ -492,6 +492,26 @@ impl GenerationSession {
         stage: &mut PipelineStage,
         max_prefill_tokens: usize,
     ) -> Result<Option<GenerationStep>> {
+        let was_finished = self.finished;
+        let result = self.step_with_prefill_budget_inner(stage, max_prefill_tokens);
+        if result.is_err() && !was_finished {
+            self.fence_failed_step(stage);
+        }
+        result
+    }
+
+    fn fence_failed_step(&mut self, stage: &mut PipelineStage) {
+        self.completed_input_cursor = None;
+        self.input_prefix_trusted = false;
+        self.prompt_cache_tickets.clear();
+        stage.prune_prompt_cache();
+    }
+
+    fn step_with_prefill_budget_inner(
+        &mut self,
+        stage: &mut PipelineStage,
+        max_prefill_tokens: usize,
+    ) -> Result<Option<GenerationStep>> {
         self.completed_input_cursor = None;
         anyhow::ensure!(
             stage.position() == StagePosition::Solo,
@@ -604,7 +624,7 @@ impl GenerationSession {
                 scope,
                 &self.prompt_tokens,
                 &[],
-                !self.speculative_disabled,
+                self.speculative_eligible(stage),
                 &self.cache,
                 &logits,
                 false,
@@ -693,7 +713,7 @@ impl GenerationSession {
                     }
                 }
             } else if let Some((mut cache, logits, reused)) =
-                stage.reuse_prompt(scope, &self.prompt_tokens, !self.speculative_disabled)?
+                stage.reuse_prompt(scope, &self.prompt_tokens, self.speculative_eligible(stage))?
             {
                 if let Some(context) = context {
                     anyhow::ensure!(
@@ -814,7 +834,7 @@ impl GenerationSession {
                     scope,
                     &self.prompt_tokens[..end],
                     &captured_images,
-                    !self.speculative_disabled,
+                    self.speculative_eligible(stage),
                     &self.cache,
                     &logits,
                     shared,
@@ -910,7 +930,7 @@ impl GenerationSession {
             scope,
             &self.prompt_tokens[..end],
             &images,
-            !self.speculative_disabled,
+            self.speculative_eligible(stage),
             &self.cache,
             &self.stored_prefix_tags(end),
         );
@@ -1447,26 +1467,52 @@ impl GenerationSession {
             .iter()
             .map(|s| s.next_input_token.unwrap())
             .collect::<Vec<_>>();
-        let verifications = stage.begin_speculative_batch(
+        let verifications = match stage.begin_speculative_batch(
             &mut sessions
                 .iter_mut()
                 .map(|s| &mut s.cache)
                 .collect::<Vec<_>>(),
             &anchors,
             rows,
-        )?;
+        ) {
+            Ok(verifications) => verifications,
+            Err(DecodeBatchStepError::Terminal(err)) => {
+                for session in sessions.iter_mut() {
+                    session.fence_failed_step(stage);
+                }
+                return Err(DecodeBatchStepError::Terminal(err));
+            }
+            Err(err) => return Err(err),
+        };
         Ok(sessions
             .iter_mut()
             .zip(anchors)
             .zip(verifications)
             .map(|((s, anchor), verification)| {
-                s.finish_speculative(stage, anchor, verification, None)
+                let res = s.finish_speculative(stage, anchor, verification, None);
+                if res.is_err() {
+                    s.fence_failed_step(stage);
+                }
+                res
             })
             .collect())
     }
 
     /// Advance compatible lanes with one tensor-batched model forward.
     pub fn step_decode_batch(
+        stage: &mut PipelineStage,
+        sessions: &mut [&mut GenerationSession],
+    ) -> std::result::Result<Vec<GenerationStep>, DecodeBatchStepError> {
+        let result = Self::step_decode_batch_inner(stage, sessions);
+        if matches!(result, Err(DecodeBatchStepError::Terminal(_))) {
+            for session in sessions.iter_mut() {
+                session.fence_failed_step(stage);
+            }
+        }
+        result
+    }
+
+    fn step_decode_batch_inner(
         stage: &mut PipelineStage,
         sessions: &mut [&mut GenerationSession],
     ) -> std::result::Result<Vec<GenerationStep>, DecodeBatchStepError> {
@@ -1595,10 +1641,11 @@ impl GenerationSession {
     pub fn set_speculative_decoding_enabled(&mut self, stage: &PipelineStage, enabled: bool) {
         // Batched target checks can differ numerically from scalar decoding.
         // A seed or greedy request needs the scalar path until parity holds.
+        let has_draft = stage.speculative_decoding_enabled();
         let exact = self.params.seed.is_some() || self.params.temperature <= 0.0;
         let approximate = stage.options().speculative.allow_approximate;
-        self.speculative_disabled = !enabled || (exact && !approximate);
-        self.speculative_stats.fell_back |= enabled && exact && !approximate;
+        self.speculative_disabled = !has_draft || !enabled || (exact && !approximate);
+        self.speculative_stats.fell_back |= has_draft && enabled && exact && !approximate;
     }
 
     /// Return the number of prompt/decode tokens currently retained in the
@@ -1794,7 +1841,7 @@ impl GenerationSession {
             && stage.retain_cancelled_input(
                 scope,
                 &self.prompt_tokens[..cursor],
-                !self.speculative_disabled,
+                false,
                 &mut self.cache,
             );
         self.completed_input_cursor = None;
@@ -3290,7 +3337,7 @@ mod tests {
             );
             assert_eq!(
                 stage.prompt_cache_match_tokens(scope, &[1, 1]),
-                if revoked { (0, 0) } else { (0, 2) }
+                if revoked { (0, 0) } else { (2, 0) }
             );
             assert_eq!(
                 stage.prompt_cache_match_tokens("reserved:other", &[1, 1]),
@@ -3391,7 +3438,7 @@ mod tests {
         assert!(!session.is_finished());
         assert_eq!(
             stage.prompt_cache_match_tokens(scope, &[1, 1, 0, 1]),
-            (0, 2)
+            (2, 0)
         );
         assert_eq!(
             stage.prompt_cache_match_tokens(scope, &[1, 0, 0, 1]),
@@ -3483,7 +3530,7 @@ mod tests {
         }
         assert_eq!(session.terminal_cache_tokens(&stage), None);
         session.publish_prompt_cache(&mut stage);
-        assert_eq!(stage.prompt_cache_match_tokens(scope, &tokens), (0, 6));
+        assert_eq!(stage.prompt_cache_match_tokens(scope, &tokens), (6, 0));
         session.discard_cache(&mut stage);
 
         // Compare against monolithic embeddings on a cold session.
