@@ -659,32 +659,59 @@ impl QuantizedKvCache {
     #[cfg(target_os = "macos")]
     fn allocate_metal_backing(&self, capacity: usize, device: &Device) -> Result<Tensor> {
         let size = self.metal_backing_size(capacity)?;
-        // Candle's ordinary zeroed allocator rounds up to a power-of-two
-        // bucket. The per-vector norm pushes KV8 just over that boundary,
-        // often making the packed allocation as large as dense F16. Uploading
-        // initialized bytes uses its exact-sized, residency-managed allocator.
-        // This happens only on growth/compaction, never on an in-capacity append.
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .context("allocating exact-size TurboQuant backing")?;
-        bytes.resize(size, 0u8);
-        Ok(Tensor::from_vec(
-            bytes,
-            (2, self.num_heads, capacity, self.config.bytes_per_vector()),
-            device,
-        )?)
+        // Candle's pooled zeroed allocator rounds up to a power-of-two bucket.
+        // The per-vector norm pushes KV8 just over that boundary, doubling
+        // physical memory. Allocate an exact-size unpooled StorageModePrivate
+        // buffer via MetalDevice::new_private_buffer (ResidencySet-managed,
+        // zero host staging copy, zero PoT waste) and zero-fill on GPU.
+        let metal = device.as_metal_device()?;
+        let buffer =
+            metal.new_private_buffer(size.max(1), DType::U8, "dinf-turboquant-kv-backing")?;
+        if size > 0 {
+            let mut blit = metal.blit_command_encoder()?;
+            blit.set_label("dinf-turboquant-kv-backing-zero");
+            blit.fill_buffer(&buffer, (0, size), 0);
+        }
+        let storage = candle_core::MetalStorage::new(buffer, metal.clone(), size, DType::U8);
+        Ok(Tensor::from((
+            candle_core::Storage::Metal(storage),
+            candle_core::Shape::from((2, self.num_heads, capacity, self.config.bytes_per_vector())),
+        )))
+    }
+
+    /// Copy the active `[state.start .. state.start + seq_len]` prefix of each
+    /// `(side, head)` lane directly into `dst` without allocating an
+    /// intermediate contiguous copy of the cache.
+    #[cfg(target_os = "macos")]
+    fn copy_metal_backing_prefix(
+        &self,
+        dst: &Tensor,
+        src: &MetalKvState,
+        seq_len: usize,
+    ) -> Result<()> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        for side in 0..2 {
+            let src_side = src.backing.narrow(0, side, 1)?;
+            let dst_side = dst.narrow(0, side, 1)?;
+            for head in 0..self.num_heads {
+                let src_head = src_side.narrow(1, head, 1)?.narrow(2, src.start, seq_len)?;
+                let dst_head = dst_side.narrow(1, head, 1)?;
+                dst_head.slice_set(&src_head, 2, 0)?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn update_metal(
-        &mut self,
+    fn prepare_metal_append(
+        &self,
         k: &Tensor,
         v: &Tensor,
-        output_dtype: DType,
-        rotated: bool,
-    ) -> Result<(Tensor, Tensor)> {
-        use crate::turboquant_metal::{dequantize_kv, quantize_kv_into};
+        max_norm_dtype: DType,
+    ) -> Result<(MetalKvState, usize, bool)> {
+        use crate::turboquant_metal::quantize_kv_into;
         let next_len = self
             .seq_len
             .checked_add(k.dim(2)?)
@@ -713,6 +740,7 @@ impl QuantizedKvCache {
                 .checked_add(next_len)
                 .is_some_and(|end| end <= current_capacity)
         });
+        let replaced_previous = self.metal.is_some() && reusable.is_none();
         let (backing, packed_k, packed_v, start) = if let Some(state) = reusable {
             (
                 state.backing.clone(),
@@ -725,16 +753,7 @@ impl QuantizedKvCache {
             let packed_k = backing.narrow(0, 0, 1)?;
             let packed_v = backing.narrow(0, 1, 1)?;
             if let Some(state) = previous {
-                packed_k.slice_set(
-                    &state.k.narrow(2, state.start, self.seq_len)?.contiguous()?,
-                    2,
-                    0,
-                )?;
-                packed_v.slice_set(
-                    &state.v.narrow(2, state.start, self.seq_len)?.contiguous()?,
-                    2,
-                    0,
-                )?;
+                self.copy_metal_backing_prefix(&backing, state, self.seq_len)?;
             }
             (backing, packed_k, packed_v, 0)
         };
@@ -749,36 +768,332 @@ impl QuantizedKvCache {
             v,
             &signs,
             self.config.bits,
-            output_dtype,
+            max_norm_dtype,
             append_start,
         )?;
-        let active_k = packed_k.narrow(2, start, next_len)?;
-        let active_v = packed_v.narrow(2, start, next_len)?;
-        let result = if rotated {
-            crate::turboquant_metal::dequantize_kv_rotated(
-                &active_k,
-                &active_v,
-                &signs,
-                self.config.bits,
-            )?
-        } else {
-            dequantize_kv(&active_k, &active_v, &signs, self.config.bits, output_dtype)?
-        };
-        // Public calls validate before publication. A deferred stage pass
-        // owns this tentative state and must roll it back if validation fails.
-        self.metal = Some(MetalKvState {
-            backing,
-            k: packed_k,
-            v: packed_v,
-            signs,
-            start,
-        });
+        Ok((
+            MetalKvState {
+                backing,
+                k: packed_k,
+                v: packed_v,
+                signs,
+                start,
+            },
+            next_len,
+            replaced_previous,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn commit_metal_state(
+        &mut self,
+        next_state: MetalKvState,
+        next_len: usize,
+        replaced_previous: bool,
+        device: &Device,
+    ) -> Result<()> {
+        let previous = self.metal.replace(next_state);
         self.seq_len = next_len;
         self.k_data = Vec::new();
         self.v_data = Vec::new();
         self.k_norms = Vec::new();
         self.v_norms = Vec::new();
+        if replaced_previous {
+            drop(previous);
+            // Reclaim the replaced private backing before subsequent layers
+            // grow, keeping peak overlap bounded to one layer instead of all
+            // layers simultaneously.
+            device.synchronize()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_metal(
+        &mut self,
+        k: &Tensor,
+        v: &Tensor,
+        output_dtype: DType,
+        rotated: bool,
+    ) -> Result<(Tensor, Tensor)> {
+        use crate::turboquant_metal::dequantize_kv;
+        let (next_state, next_len, replaced_previous) =
+            self.prepare_metal_append(k, v, output_dtype)?;
+        let active_k = next_state.k.narrow(2, next_state.start, next_len)?;
+        let active_v = next_state.v.narrow(2, next_state.start, next_len)?;
+        let result = if rotated {
+            crate::turboquant_metal::dequantize_kv_rotated(
+                &active_k,
+                &active_v,
+                &next_state.signs,
+                self.config.bits,
+            )?
+        } else {
+            dequantize_kv(
+                &active_k,
+                &active_v,
+                &next_state.signs,
+                self.config.bits,
+                output_dtype,
+            )?
+        };
+        // Public calls validate before publication. A deferred stage pass
+        // owns this tentative state and must roll it back if validation fails.
+        self.commit_metal_state(next_state, next_len, replaced_previous, k.device())?;
         Ok(result)
+    }
+
+    /// Quantize and append new K/V tokens directly into packed Metal storage
+    /// without materializing dense dequantized K/V tensors.
+    #[cfg(target_os = "macos")]
+    pub fn append_packed_metal(&mut self, k: &Tensor, v: &Tensor) -> Result<()> {
+        self.config.validate_consistency()?;
+        let (b, h, new_seq, d) = k.dims4()?;
+        let (v_b, v_h, v_seq, v_d) = v.dims4()?;
+        ensure!(b == 1, "TurboQuant K batch size must be 1, got {b}");
+        ensure!(self.num_heads > 0, "TurboQuant cache must contain a head");
+        ensure!(
+            (v_b, v_h, v_seq, v_d) == (b, h, new_seq, d),
+            "TurboQuant K/V shapes must match exactly"
+        );
+        ensure!(
+            k.device().is_metal() && k.device().same_device(v.device()),
+            "TurboQuant packed append requires K/V tensors on the same Metal device"
+        );
+        ensure!(
+            h == self.num_heads,
+            "TurboQuant expected {} heads, got {h}",
+            self.num_heads
+        );
+        ensure!(
+            d == self.config.head_dim,
+            "TurboQuant expected head dimension {}, got {d}",
+            self.config.head_dim
+        );
+        ensure!(
+            d <= crate::turboquant_metal::MAX_METAL_HEAD_DIM,
+            "TurboQuant head dimension {d} exceeds Metal limit"
+        );
+        ensure!(new_seq > 0, "TurboQuant update must contain a token");
+
+        let (next_state, next_len, replaced_previous) =
+            self.prepare_metal_append(k, v, DType::F16)?;
+        self.commit_metal_state(next_state, next_len, replaced_previous, k.device())
+    }
+
+    /// Make room for `rows` more tokens in packed Metal storage now, so a
+    /// caller about to checkpoint this cache does not pin the outgrown
+    /// backing for the length of its pass. Returns whether storage moved; the
+    /// replaced backing is released before returning.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reserve_metal(&mut self, rows: usize) -> Result<bool> {
+        let Some(state) = self.metal.as_ref() else {
+            return Ok(false);
+        };
+        let next_len = self
+            .seq_len
+            .checked_add(rows)
+            .context("TurboQuant sequence length overflow")?;
+        let current_capacity = state.k.dims()[2];
+        if state
+            .start
+            .checked_add(next_len)
+            .is_some_and(|end| end <= current_capacity)
+        {
+            return Ok(false);
+        }
+        let device = state.k.device().clone();
+        let capacity = metal_cache_capacity(current_capacity, next_len)?;
+        let backing = self.allocate_metal_backing(capacity, &device)?;
+        self.copy_metal_backing_prefix(&backing, state, self.seq_len)?;
+        let next_state = MetalKvState {
+            k: backing.narrow(0, 0, 1)?,
+            v: backing.narrow(0, 1, 1)?,
+            backing,
+            signs: state.signs.clone(),
+            start: 0,
+        };
+        self.commit_metal_state(next_state, self.seq_len, true, &device)?;
+        Ok(true)
+    }
+
+    /// Zero-copy views of the active packed K/V records (`[1, kv_heads, seq_len,
+    /// record_bytes]`, `U8`) and shared rotation signs (`[1, head_dim]`, `F32`).
+    #[cfg(target_os = "macos")]
+    pub fn packed_metal_kv(&self) -> Result<(Tensor, Tensor, Tensor)> {
+        let state = self
+            .metal
+            .as_ref()
+            .context("packed Metal KV views require a Metal-backed quantized cache")?;
+        ensure!(
+            self.seq_len > 0,
+            "cannot borrow packed Metal KV views from an empty cache"
+        );
+        Ok((
+            state.k.narrow(2, state.start, self.seq_len)?,
+            state.v.narrow(2, state.start, self.seq_len)?,
+            state.signs.narrow(0, 0, 1)?,
+        ))
+    }
+
+    /// Run fused 8-bit Metal scaled dot-product attention directly against the
+    /// cache's packed records without allocating a dense F16 KV buffer.
+    ///
+    /// `q` has shape `[1, num_heads, q_len, head_dim]` (`F32` or `F16`).
+    /// Returns `Ok(None)` when the cache geometry or bit width is unsupported
+    /// by the fused 8-bit kernel.
+    #[cfg(target_os = "macos")]
+    pub fn try_attend_metal(&self, q: &Tensor, causal: bool, scale: f32) -> Result<Option<Tensor>> {
+        self.config.validate_consistency()?;
+        if self.config.bits != 8
+            || self.seq_len == 0
+            || !crate::architectures::sdpa_f16kv_metal::supports_q8_head_dim(self.config.head_dim)
+            || !q.device().is_metal()
+            || !matches!(q.dtype(), DType::F32 | DType::F16)
+            || q.rank() != 4
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Ok(None);
+        }
+        let Some(state) = self.metal.as_ref() else {
+            return Ok(None);
+        };
+        if !state.k.device().same_device(q.device()) {
+            return Ok(None);
+        }
+        let (batch, q_heads, q_len, head_dim) = q.dims4()?;
+        if batch != 1
+            || q_heads == 0
+            || q_len == 0
+            || head_dim != self.config.head_dim
+            || self.num_heads == 0
+            || !q_heads.is_multiple_of(self.num_heads)
+            || (causal && self.seq_len < q_len)
+        {
+            return Ok(None);
+        }
+        let active_k = state.k.narrow(2, state.start, self.seq_len)?;
+        let active_v = state.v.narrow(2, state.start, self.seq_len)?;
+        let signs = state.signs.narrow(0, 0, 1)?;
+        let q_dtype = q.dtype();
+        let q_f32 = if q_dtype == DType::F32 {
+            q.clone()
+        } else {
+            q.to_dtype(DType::F32)?
+        };
+        let q_rot = crate::turboquant_metal::rotate_attention(&q_f32, &signs, false)?;
+        let Some(out_rot) = crate::architectures::sdpa_f16kv_metal::try_q8_sdpa(
+            &q_rot,
+            &active_k,
+            &active_v,
+            self.config.head_dim,
+            causal,
+            scale,
+        )?
+        else {
+            return Ok(None);
+        };
+        let out = crate::turboquant_metal::rotate_attention(&out_rot, &signs, true)?;
+        if q_dtype == DType::F32 {
+            Ok(Some(out))
+        } else {
+            Ok(Some(out.to_dtype(q_dtype)?))
+        }
+    }
+
+    /// Quantize and append new 8-bit K/V tokens on Metal, then run fused 8-bit
+    /// Metal SDPA in one atomic step without allocating a dense F16 KV buffer.
+    ///
+    /// Supports both single-token decode (`q_len == 1`), speculative
+    /// verification (`q_len <= 16`), and tiled causal prefill (`q_len > 1`),
+    /// including GQA geometries such as `num_heads = 24, kv_heads = 4,
+    /// head_dim = 256`. Returns `Ok(None)` without mutating the cache if the
+    /// fused 8-bit Metal path does not support the given configuration.
+    #[cfg(target_os = "macos")]
+    pub fn try_append_and_attend_metal(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        causal: bool,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        self.config.validate_consistency()?;
+        if self.config.bits != 8
+            || !crate::architectures::sdpa_f16kv_metal::supports_q8_head_dim(self.config.head_dim)
+            || !q.device().is_metal()
+            || !q.device().same_device(k.device())
+            || !q.device().same_device(v.device())
+            || !matches!(q.dtype(), DType::F32 | DType::F16)
+            || q.rank() != 4
+            || k.rank() != 4
+            || v.rank() != 4
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Ok(None);
+        }
+        let (q_batch, q_heads, q_len, q_dim) = q.dims4()?;
+        let (k_batch, kv_heads, k_len, k_dim) = k.dims4()?;
+        if q_batch != 1
+            || k_batch != 1
+            || q_len == 0
+            || k_len == 0
+            || q_dim != self.config.head_dim
+            || k_dim != self.config.head_dim
+            || kv_heads != self.num_heads
+            || self.num_heads == 0
+            || q_heads == 0
+            || !q_heads.is_multiple_of(kv_heads)
+            || v.dims4()? != (1, kv_heads, k_len, k_dim)
+            || !crate::architectures::sdpa_f16kv_metal::supports_q8_sdpa(
+                q.device(),
+                self.config.head_dim,
+                q_len,
+            )?
+        {
+            return Ok(None);
+        }
+        let next_len = self
+            .seq_len
+            .checked_add(k_len)
+            .context("TurboQuant sequence length overflow")?;
+        if causal && next_len < q_len {
+            return Ok(None);
+        }
+
+        let (next_state, committed_len, replaced_previous) =
+            self.prepare_metal_append(k, v, DType::F16)?;
+        let active_k = next_state.k.narrow(2, next_state.start, committed_len)?;
+        let active_v = next_state.v.narrow(2, next_state.start, committed_len)?;
+        let signs = next_state.signs.narrow(0, 0, 1)?;
+        let q_dtype = q.dtype();
+        let q_f32 = if q_dtype == DType::F32 {
+            q.clone()
+        } else {
+            q.to_dtype(DType::F32)?
+        };
+        let q_rot = crate::turboquant_metal::rotate_attention(&q_f32, &signs, false)?;
+        let Some(out_rot) = crate::architectures::sdpa_f16kv_metal::try_q8_sdpa(
+            &q_rot,
+            &active_k,
+            &active_v,
+            self.config.head_dim,
+            causal,
+            scale,
+        )?
+        else {
+            return Ok(None);
+        };
+        let out = crate::turboquant_metal::rotate_attention(&out_rot, &signs, true)?;
+        let out = if q_dtype == DType::F32 {
+            out
+        } else {
+            out.to_dtype(q_dtype)?
+        };
+        self.commit_metal_state(next_state, committed_len, replaced_previous, k.device())?;
+        Ok(Some(out))
     }
 
     /// CUDA fallback path.
@@ -792,9 +1107,50 @@ impl QuantizedKvCache {
         self.dequantize_all_cpu(device)
     }
 
+    /// Shared TurboQuant configuration for this cache.
+    pub fn config(&self) -> &Arc<TurboQuantConfig> {
+        &self.config
+    }
+
+    /// Number of key/value attention heads stored in this cache.
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
     /// Number of token positions currently retained in the cache.
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    /// Exact packed byte size of the currently retained `seq_len` K and V
+    /// tokens (excluding spare preallocated capacity).
+    pub fn live_bytes(&self) -> usize {
+        self.seq_len
+            .saturating_mul(self.num_heads)
+            .saturating_mul(2)
+            .saturating_mul(self.config.bytes_per_vector())
+    }
+
+    /// Physical byte size currently owned by this cache's backing storage,
+    /// including spare capacity.
+    pub fn allocated_bytes(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(state) = &self.metal {
+            let (storage, _) = state.backing.storage_and_layout();
+            if let candle_core::Storage::Metal(metal) = &*storage {
+                return metal.buffer().length();
+            }
+            return state.backing.elem_count();
+        }
+        self.k_data
+            .capacity()
+            .saturating_add(self.v_data.capacity())
+            .saturating_add(
+                self.k_norms
+                    .capacity()
+                    .saturating_add(self.v_norms.capacity())
+                    .saturating_mul(size_of::<f32>()),
+            )
     }
 
     fn cpu_allocation_tokens(&self) -> usize {
@@ -837,6 +1193,19 @@ impl QuantizedKvCache {
         Ok(())
     }
 
+    /// Whether appending `rows` tokens has to move packed Metal storage to a
+    /// new backing, either to grow it or to drop an evicted prefix.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn append_moves_metal(&self, rows: usize) -> bool {
+        self.metal.as_ref().is_some_and(|state| {
+            state
+                .start
+                .saturating_add(self.seq_len)
+                .saturating_add(rows)
+                > state.k.dims()[2]
+        })
+    }
+
     /// Physical slots in the backing allocation, including spare append
     /// capacity and the prefix still owned by a partially evicted Metal view.
     pub(crate) fn allocation_tokens(&self) -> usize {
@@ -870,6 +1239,135 @@ impl QuantizedKvCache {
         self.k_norms.drain(..vecs);
         self.v_norms.drain(..vecs);
         self.seq_len -= count;
+    }
+
+    /// Discard the newest `count` token positions without reallocating backing
+    /// storage (used by speculative decoding verification rollback).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `count` exceeds the currently retained sequence
+    /// length.
+    pub fn discard_newest(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        ensure!(
+            count <= self.seq_len,
+            "cannot discard {count} newest tokens from quantized KV cache with {} tokens",
+            self.seq_len
+        );
+        let next_len = self.seq_len - count;
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self.metal.as_mut() {
+            self.seq_len = next_len;
+            if next_len == 0 {
+                state.start = 0;
+            }
+            return Ok(());
+        }
+        let next_vecs = next_len * self.num_heads;
+        let next_bytes = next_vecs * self.config.packed_bytes;
+        self.k_data.truncate(next_bytes);
+        self.v_data.truncate(next_bytes);
+        self.k_norms.truncate(next_vecs);
+        self.v_norms.truncate(next_vecs);
+        self.seq_len = next_len;
+        Ok(())
+    }
+
+    /// Create a lightweight rollback checkpoint of this cache.
+    ///
+    /// On Metal this shares the underlying packed buffer (safe for single-pass
+    /// rollback because appends write only unused tail positions and growth or
+    /// compaction allocates fresh storage). For independent prompt reuse across
+    /// requests, use [`Self::fork`].
+    pub fn checkpoint(&self) -> Result<Self> {
+        self.config.validate_consistency()?;
+        Ok(Self {
+            k_data: self.k_data.clone(),
+            v_data: self.v_data.clone(),
+            k_norms: self.k_norms.clone(),
+            v_norms: self.v_norms.clone(),
+            seq_len: self.seq_len,
+            num_heads: self.num_heads,
+            config: Arc::clone(&self.config),
+            #[cfg(target_os = "macos")]
+            metal: self.metal.as_ref().map(|state| MetalKvState {
+                backing: state.backing.clone(),
+                k: state.k.clone(),
+                v: state.v.clone(),
+                signs: state.signs.clone(),
+                start: state.start,
+            }),
+        })
+    }
+
+    /// Deep-copy the live token range into fresh private storage so an
+    /// independent session (e.g., prompt-cache reuse) can append without
+    /// aliasing this cache's backing buffer.
+    ///
+    /// On Metal this copies only the active `[start .. start + seq_len]` span
+    /// into an exact-size private buffer with zero power-of-two bucket waste.
+    pub fn fork(&self) -> Result<Self> {
+        self.config.validate_consistency()?;
+        if self.seq_len == 0 {
+            return Ok(Self::new(Arc::clone(&self.config), self.num_heads));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(state) = &self.metal {
+            let active_backing = state.backing.narrow(2, state.start, self.seq_len)?;
+            let backing = crate::architectures::copy_persistent_tensor(&active_backing)?;
+            let k = backing.narrow(0, 0, 1)?;
+            let v = backing.narrow(0, 1, 1)?;
+            return Ok(Self {
+                k_data: Vec::new(),
+                v_data: Vec::new(),
+                k_norms: Vec::new(),
+                v_norms: Vec::new(),
+                seq_len: self.seq_len,
+                num_heads: self.num_heads,
+                config: Arc::clone(&self.config),
+                metal: Some(MetalKvState {
+                    backing,
+                    k,
+                    v,
+                    signs: state.signs.clone(),
+                    start: 0,
+                }),
+            });
+        }
+        let mut k_data = Vec::new();
+        k_data
+            .try_reserve_exact(self.k_data.len())
+            .context("forking TurboQuant K data")?;
+        k_data.extend_from_slice(&self.k_data);
+        let mut v_data = Vec::new();
+        v_data
+            .try_reserve_exact(self.v_data.len())
+            .context("forking TurboQuant V data")?;
+        v_data.extend_from_slice(&self.v_data);
+        let mut k_norms = Vec::new();
+        k_norms
+            .try_reserve_exact(self.k_norms.len())
+            .context("forking TurboQuant K norms")?;
+        k_norms.extend_from_slice(&self.k_norms);
+        let mut v_norms = Vec::new();
+        v_norms
+            .try_reserve_exact(self.v_norms.len())
+            .context("forking TurboQuant V norms")?;
+        v_norms.extend_from_slice(&self.v_norms);
+        Ok(Self {
+            k_data,
+            v_data,
+            k_norms,
+            v_norms,
+            seq_len: self.seq_len,
+            num_heads: self.num_heads,
+            config: Arc::clone(&self.config),
+            #[cfg(target_os = "macos")]
+            metal: None,
+        })
     }
 }
 
@@ -1740,5 +2238,269 @@ mod tests {
                 .expect("CUDA TurboQuant dequantization must succeed once a device is available");
             assert_gpu_matches_cpu(&_k_cpu_data, &_v_cpu_data, k_gpu, v_gpu, "CUDA");
         }
+    }
+
+    #[test]
+    fn discard_newest_fork_and_live_bytes_work_on_cpu() -> Result<()> {
+        let config = Arc::new(TurboQuantConfig::new(8, 64, 42));
+        let mut cache = QuantizedKvCache::new(config, 4);
+        let device = Device::Cpu;
+        let k = Tensor::randn(0.0f32, 1.0, (1, 4, 20, 64), &device)?;
+        let v = Tensor::randn(0.0f32, 1.0, (1, 4, 20, 64), &device)?;
+        let (orig_k, orig_v) = cache.update(&k, &v)?;
+
+        let expected_live_20 = 20 * 4 * 2 * (64 + 4);
+        assert_eq!(cache.live_bytes(), expected_live_20);
+        let alloc_tokens_before = cache.allocation_tokens();
+        let alloc_bytes_before = cache.allocated_bytes();
+        assert!(alloc_bytes_before >= expected_live_20);
+
+        // Roll back 7 newest tokens without reallocating.
+        cache.discard_newest(7)?;
+        assert_eq!(cache.seq_len(), 13);
+        assert_eq!(cache.live_bytes(), 13 * 4 * 2 * (64 + 4));
+        assert_eq!(cache.allocation_tokens(), alloc_tokens_before);
+        assert_eq!(cache.allocated_bytes(), alloc_bytes_before);
+
+        // Dequantized prefix matches the first 13 tokens exactly.
+        let (kept_k, kept_v) = cache.dequantize_all(&device)?;
+        assert_eq!(
+            kept_k.flatten_all()?.to_vec1::<f32>()?,
+            orig_k.narrow(2, 0, 13)?.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            kept_v.flatten_all()?.to_vec1::<f32>()?,
+            orig_v.narrow(2, 0, 13)?.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        // Fork allocates exact-size independent storage.
+        let mut forked = cache.fork()?;
+        assert_eq!(forked.seq_len(), 13);
+        assert_eq!(forked.live_bytes(), 13 * 4 * 2 * (64 + 4));
+        assert_eq!(forked.allocated_bytes(), forked.live_bytes());
+
+        // Appending different tokens to original vs fork keeps them isolated.
+        let extra_a = Tensor::ones((1, 4, 3, 64), DType::F32, &device)?;
+        let extra_b = Tensor::full(-1.0f32, (1, 4, 2, 64), &device)?;
+        let (a_k, _) = cache.update(&extra_a, &extra_a)?;
+        let (b_k, _) = forked.update(&extra_b, &extra_b)?;
+        assert_eq!(cache.seq_len(), 16);
+        assert_eq!(forked.seq_len(), 15);
+        assert_eq!(
+            a_k.narrow(2, 0, 13)?.flatten_all()?.to_vec1::<f32>()?,
+            b_k.narrow(2, 0, 13)?.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_ne!(
+            a_k.narrow(2, 13, 1)?.flatten_all()?.to_vec1::<f32>()?,
+            b_k.narrow(2, 13, 1)?.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        // Discarding more than seq_len fails without mutating.
+        assert!(forked.discard_newest(16).is_err());
+        assert_eq!(forked.seq_len(), 15);
+        // Discarding all retains backing allocation.
+        let cap_before_clear = forked.allocation_tokens();
+        forked.discard_newest(15)?;
+        assert_eq!(forked.seq_len(), 0);
+        assert_eq!(forked.live_bytes(), 0);
+        assert_eq!(forked.allocation_tokens(), cap_before_clear);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_lifecycle_discard_newest_fork_checkpoint_and_exact_growth() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let (q_heads, kv_heads, head_dim) = (24, 4, 256);
+        let record_bytes = head_dim + 4;
+        let config = Arc::new(TurboQuantConfig::new(8, head_dim, 711));
+        let mut cache = QuantizedKvCache::new(config, kv_heads);
+
+        let make_kv = |seq: usize, salt: f32| -> Result<(Tensor, Tensor)> {
+            let values = |offset: f32| -> Vec<f32> {
+                (0..kv_heads * seq * head_dim)
+                    .map(|i| ((i as f32) * 0.13 + salt + offset).sin() * 0.9)
+                    .collect()
+            };
+            Ok((
+                Tensor::from_vec(values(0.0), (1, kv_heads, seq, head_dim), &device)?,
+                Tensor::from_vec(values(0.5), (1, kv_heads, seq, head_dim), &device)?,
+            ))
+        };
+
+        let ptr = |c: &QuantizedKvCache| -> u64 {
+            use objc2_metal::MTLBuffer as _;
+            let state = c.metal.as_ref().expect("Metal state");
+            let (storage, _) = state.backing.storage_and_layout();
+            let candle_core::Storage::Metal(ms) = &*storage else {
+                panic!("expected Metal storage")
+            };
+            ms.buffer().as_ref().gpuAddress()
+        };
+
+        // Prefill 20 tokens and verify exact private backing (no PoT bucket).
+        let (k0, v0) = make_kv(20, 0.1)?;
+        cache.append_packed_metal(&k0, &v0)?;
+        assert_eq!(cache.seq_len(), 20);
+        assert_eq!(cache.allocation_tokens(), 64);
+        assert_eq!(cache.live_bytes(), 2 * kv_heads * 20 * record_bytes);
+        assert_eq!(cache.allocated_bytes(), 2 * kv_heads * 64 * record_bytes);
+        let base_ptr = ptr(&cache);
+        let (base_k, base_v) = cache.dequantize_all(&device)?;
+
+        // Simulate speculative verify appending 8 draft tokens, then rolling back 5.
+        let (k_draft, v_draft) = make_kv(8, 1.3)?;
+        let q_verify = Tensor::from_vec(
+            (0..q_heads * 8 * head_dim)
+                .map(|i| (i as f32 * 0.07).cos() * 0.6)
+                .collect(),
+            (1, q_heads, 8, head_dim),
+            &device,
+        )?;
+        let verify_out = cache
+            .try_append_and_attend_metal(
+                &q_verify,
+                &k_draft,
+                &v_draft,
+                true,
+                1.0 / (head_dim as f32).sqrt(),
+            )?
+            .expect("supported Q8 speculative verify");
+        assert_eq!(verify_out.dims(), &[1, q_heads, 8, head_dim]);
+        assert_eq!(cache.seq_len(), 28);
+        assert_eq!(ptr(&cache), base_ptr);
+
+        // Snapshot expected first 23 tokens before discarding 5.
+        let (k28, v28) = cache.dequantize_all(&device)?;
+        cache.discard_newest(5)?;
+        assert_eq!(cache.seq_len(), 23);
+        assert_eq!(cache.live_bytes(), 2 * kv_heads * 23 * record_bytes);
+        assert_eq!(ptr(&cache), base_ptr, "discard_newest must not reallocate");
+        assert_eq!(cache.allocated_bytes(), 2 * kv_heads * 64 * record_bytes);
+        let (k23, v23) = cache.dequantize_all(&device)?;
+        assert_eq!(
+            k23.flatten_all()?.to_vec1::<f32>()?,
+            k28.narrow(2, 0, 23)?.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            v23.flatten_all()?.to_vec1::<f32>()?,
+            v28.narrow(2, 0, 23)?.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        // Overwrite discarded slots in place without reallocating.
+        let (k_next, v_next) = make_kv(4, 2.7)?;
+        cache.append_packed_metal(&k_next, &v_next)?;
+        assert_eq!(cache.seq_len(), 27);
+        assert_eq!(ptr(&cache), base_ptr);
+
+        // Evict oldest 5 (creating non-zero start), then fork.
+        cache.evict_oldest(5);
+        assert_eq!(cache.seq_len(), 22);
+        let (before_fork_k, before_fork_v) = cache.dequantize_all(&device)?;
+
+        // Checkpoint shares backing storage; fork allocates exact-size private storage.
+        let ckpt = cache.checkpoint()?;
+        assert_eq!(ptr(&ckpt), base_ptr);
+        assert_eq!(ckpt.seq_len(), 22);
+
+        let mut forked = cache.fork()?;
+        assert_ne!(
+            ptr(&forked),
+            base_ptr,
+            "fork must allocate independent backing storage"
+        );
+        assert_eq!(forked.seq_len(), 22);
+        assert_eq!(forked.live_bytes(), 2 * kv_heads * 22 * record_bytes);
+        assert_eq!(
+            forked.allocated_bytes(),
+            forked.live_bytes(),
+            "fork must allocate exact private buffer with zero PoT or slack waste"
+        );
+        let (fork_k, fork_v) = forked.dequantize_all(&device)?;
+        assert_eq!(
+            fork_k.flatten_all()?.to_vec1::<f32>()?,
+            before_fork_k.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            fork_v.flatten_all()?.to_vec1::<f32>()?,
+            before_fork_v.flatten_all()?.to_vec1::<f32>()?
+        );
+
+        // Mutating original vs fork stays completely isolated across growth.
+        let (ka, va) = make_kv(70, 3.1)?;
+        let (kb, vb) = make_kv(50, 4.9)?;
+        cache.append_packed_metal(&ka, &va)?;
+        forked.append_packed_metal(&kb, &vb)?;
+        assert_eq!(cache.seq_len(), 92);
+        assert_eq!(forked.seq_len(), 72);
+        assert_eq!(
+            cache.allocated_bytes(),
+            2 * kv_heads * cache.allocation_tokens() * record_bytes
+        );
+        assert_eq!(
+            forked.allocated_bytes(),
+            2 * kv_heads * forked.allocation_tokens() * record_bytes
+        );
+        let (after_a_k, _) = cache.dequantize_all(&device)?;
+        let (after_b_k, _) = forked.dequantize_all(&device)?;
+        assert_eq!(
+            after_a_k
+                .narrow(2, 0, 22)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            before_fork_k.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            after_b_k
+                .narrow(2, 0, 22)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            before_fork_k.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_ne!(
+            after_a_k
+                .narrow(2, 22, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            after_b_k
+                .narrow(2, 22, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        );
+        // Checkpoint retained the exact pre-append view too.
+        let (ckpt_k, _) = ckpt.dequantize_all(&device)?;
+        assert_eq!(
+            ckpt_k.flatten_all()?.to_vec1::<f32>()?,
+            before_fork_k.flatten_all()?.to_vec1::<f32>()?
+        );
+        drop((base_k, base_v));
+
+        // Grow to 4096 tokens and confirm exact private sizing (1.97x below F16, zero PoT cliff).
+        let (k_big, v_big) = make_kv(4004, 5.5)?;
+        cache.append_packed_metal(&k_big, &v_big)?;
+        assert_eq!(cache.seq_len(), 4096);
+        let expected_exact = 2 * kv_heads * cache.allocation_tokens() * record_bytes;
+        assert_eq!(cache.allocated_bytes(), expected_exact);
+        assert_eq!(cache.live_bytes(), 2 * kv_heads * 4096 * record_bytes);
+        let dense_f16 = 2 * kv_heads * 4096 * head_dim * DType::F16.size_in_bytes();
+        assert!(
+            cache.live_bytes() * 196 < dense_f16 * 100,
+            "KV8 live bytes {} must be >1.96x smaller than F16 {}",
+            cache.live_bytes(),
+            dense_f16
+        );
+
+        // Discarding all tokens resets start=0 without dropping the backing buffer.
+        let big_ptr = ptr(&cache);
+        cache.discard_newest(4096)?;
+        assert_eq!(cache.seq_len(), 0);
+        assert_eq!(cache.live_bytes(), 0);
+        assert_eq!(ptr(&cache), big_ptr);
+        cache.append_packed_metal(&k0, &v0)?;
+        assert_eq!(cache.seq_len(), 20);
+        assert_eq!(ptr(&cache), big_ptr);
+        Ok(())
     }
 }

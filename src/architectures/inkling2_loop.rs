@@ -173,6 +173,8 @@ pub struct Inkling2Cache {
     pending: Option<usize>,
 }
 
+pub(crate) type ExportedInkling2Visit = (Option<(Tensor, Tensor)>, [Option<Tensor>; 4]);
+
 impl Inkling2Cache {
     fn new(visits: usize) -> Self {
         Self {
@@ -314,9 +316,7 @@ impl Inkling2Cache {
     }
 
     /// Exports live K/V and convolution tensors for disk persistence.
-    pub(crate) fn export_tensors(
-        &self,
-    ) -> Result<(usize, Vec<(Option<(Tensor, Tensor)>, [Option<Tensor>; 4])>)> {
+    pub(crate) fn export_tensors(&self) -> Result<(usize, Vec<ExportedInkling2Visit>)> {
         let visits = self
             .visits
             .iter()
@@ -331,7 +331,7 @@ impl Inkling2Cache {
     /// Reconstructs an [`Inkling2Cache`] from exported K/V and convolution tensors.
     pub(crate) fn import_tensors(
         position: usize,
-        visits: Vec<(Option<(Tensor, Tensor)>, [Option<Tensor>; 4])>,
+        visits: Vec<ExportedInkling2Visit>,
     ) -> Result<Self> {
         let visits = visits
             .into_iter()
@@ -441,15 +441,12 @@ struct Dims {
     expert_ffn: usize,
 }
 
-/// Whether `device` runs the fused Inkling 2 kernels. `DINF_INKLING2_PLAIN=1`
-/// keeps the plain tensor path on Metal for comparisons.
+/// Whether `device` runs the fused Inkling 2 kernels.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn fused(device: &Device) -> bool {
     #[cfg(target_os = "macos")]
     {
-        static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         device.is_metal()
-            && !*PLAIN.get_or_init(|| std::env::var_os("DINF_INKLING2_PLAIN").is_some())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -460,11 +457,10 @@ fn fused(device: &Device) -> bool {
 
 /// Whether `device` runs the CUDA kernels in `inkling2_cuda.rs`: whole
 /// visits in `layer_forward_fused`, and the plain helpers below where a
-/// visit cannot. `DINF_INKLING2_PLAIN=1` keeps the plain tensor path here too.
+/// visit cannot.
 #[cfg(feature = "cuda")]
 fn cuda_fused(device: &Device) -> bool {
-    static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    device.is_cuda() && !*PLAIN.get_or_init(|| std::env::var_os("DINF_INKLING2_PLAIN").is_some())
+    device.is_cuda()
 }
 
 /// Whether `device` runs each visit as the fused kernels of `kernels`.
@@ -1194,7 +1190,6 @@ impl Projection {
                     && x.device().is_metal()
                     && x.dim(0)
                         .is_ok_and(|rows| rows > kernels::BF16_MATVEC_MAX_ROWS)
-                    && std::env::var_os("DINF_INKLING2_BF16_F32_PREFILL").is_none()
             };
             let mut staged: Vec<(candle_core::TensorId, Option<tensor::HalfRows>)> = Vec::new();
             for (projection, x) in pairs {
@@ -1657,6 +1652,9 @@ impl Inkling2LoopStage {
         let mut previous: Option<(Tensor, Blocks)> = None;
         let mut current_pass = 0;
         for (index, visit) in self.schedule.iter().enumerate() {
+            if count == 1 {
+                crate::decode_layer_boundary(index);
+            }
             let layer = &self.layers[visit.layer];
             if capture.contains(&index) {
                 captured.push(hidden.clone());
@@ -2005,11 +2003,7 @@ impl Inkling2LoopStage {
         // Metal leaves the bias columns past that distance unwritten.
         #[cfg(target_os = "macos")]
         let (q, bias) = {
-            let first_position = if std::env::var_os("DINF_INKLING2_FULL_BIAS").is_some() {
-                usize::MAX
-            } else {
-                positions.start
-            };
+            let first_position = positions.start;
             let use_f16 = tokens > PROMPT_ATTENTION_MIN_TOKENS
                 && head_dim == 128
                 && fused(&self.device)
@@ -2659,9 +2653,7 @@ impl Inkling2LoopStage {
                     layer.sliding.then_some(dims.window),
                     positions.start - first_key,
                 )? {
-                    if matches!(layer.output, Projection::Bf16(_))
-                        && std::env::var_os("DINF_INKLING2_BF16_F32_PREFILL").is_none()
-                    {
+                    if matches!(layer.output, Projection::Bf16(_)) {
                         return Ok(Some(super::inkling2_metal::gate_transpose_f16(
                             &attended,
                             gate_logits,
@@ -3256,6 +3248,12 @@ impl Inkling2LoopStage {
 }
 
 impl ModelArchitecture for Inkling2LoopStage {
+    /// The routed-expert tile queue fills only with large passes: 2048-row
+    /// chunks measured +36% prefill over 512 (2fea42a).
+    fn uncontended_prefill_chunk_tokens(&self) -> usize {
+        MAX_CHUNK_TOKENS
+    }
+
     fn fixed_cache_bytes(&self, _verification_rows: usize) -> Result<usize> {
         // Sliding visits retain one window of f16 keys and values; every
         // visit keeps three rows of four F32 convolution inputs.
@@ -3291,6 +3289,13 @@ impl ModelArchitecture for Inkling2LoopStage {
     ) -> Result<StageOutput> {
         self.forward_inner(input, cache, seq_len, start_pos, false, &[], false)
             .map(|(output, _)| output)
+    }
+
+    fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
+        self.schedule
+            .iter()
+            .map(|visit| self.layers[visit.layer].sliding)
+            .collect()
     }
 
     /// `layer_ids` are visit indices; the visit count names the final
@@ -3414,13 +3419,9 @@ fn dims_from_metadata(md: &GgufMetadata, config: &Inkling2LoopMetadata) -> Resul
     })
 }
 
-/// BF16 prompt rows on the Metal 4 matrix units (activations staged in
-/// half), unless `DINF_INKLING2_BF16_F32_PREFILL` asks for the F32 product.
+/// BF16 prompt rows on the Metal 4 matrix units (activations staged in half).
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 fn bf16_prefill(x: &Tensor, weight: &Tensor) -> candle_core::Result<Option<Tensor>> {
-    if std::env::var_os("DINF_INKLING2_BF16_F32_PREFILL").is_some() {
-        return Ok(None);
-    }
     super::tensor_qmatmul_metal::bf16_prefill_matmul(x, weight)
 }
 

@@ -2766,6 +2766,30 @@ fn scratch_pool_bucket_cap(bucket: usize) -> usize {
     }
 }
 
+type ScratchPoolMap = HashMap<(DeviceId, usize), Vec<std::sync::Arc<Buffer>>>;
+
+static SCRATCH_POOL: OnceLock<Mutex<ScratchPoolMap>> = OnceLock::new();
+
+/// Drop every idle buffer held in the global Metal scratch pool for `device`.
+///
+/// Must be called after `device.synchronize()` so no in-flight GPU work still
+/// reads or writes the released buffers. Any buffer still referenced outside
+/// the pool (`Arc::strong_count > 1`) is preserved.
+pub(crate) fn drain_scratch_pool(device: &candle_core::MetalDevice) {
+    let Some(pool) = SCRATCH_POOL.get() else {
+        return;
+    };
+    let device_id = device.id();
+    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|&(id, _), list| {
+        if id != device_id {
+            return true;
+        }
+        list.retain(|buf| std::sync::Arc::strong_count(buf) > 1);
+        !list.is_empty()
+    });
+}
+
 /// Persistent Metal scratch buffer pool that survives `wait_until_completed()`
 /// (unlike Candle's `BufferMap`, which purges all cached buffers on every sync).
 /// Allocates directly on `MTLDevice` (`StorageModeShared | HazardTrackingModeUntracked`)
@@ -2779,16 +2803,14 @@ pub(crate) fn alloc_scratch_buffer(
     use objc2_metal::MTLResourceOptions as Options;
     let bucket = bytes.max(1).next_power_of_two();
     if bucket <= SCRATCH_POOL_MAX_BYTES {
-        static POOL: OnceLock<Mutex<HashMap<(DeviceId, usize), Vec<std::sync::Arc<Buffer>>>>> =
-            OnceLock::new();
-        let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+        let pool = SCRATCH_POOL.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (device.id(), bucket);
         {
             let map = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = map.get(&key) {
-                if let Some(buf) = list.iter().find(|b| std::sync::Arc::strong_count(b) == 1) {
-                    return Ok(buf.clone());
-                }
+            if let Some(list) = map.get(&key)
+                && let Some(buf) = list.iter().find(|b| std::sync::Arc::strong_count(b) == 1)
+            {
+                return Ok(buf.clone());
             }
         }
         let options =

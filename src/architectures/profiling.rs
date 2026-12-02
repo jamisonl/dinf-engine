@@ -150,7 +150,7 @@ pub(crate) fn finish_region(
 /// Time named regions of the production CUDA paths.
 ///
 /// Unlike the layer profile, region marks do not change which code runs:
-/// [`mark_region`] only records a timing event on the stream. Each mark
+/// `mark_region` only records a timing event on the stream. Each mark
 /// charges the device time since the previous mark to its name. Off CUDA the
 /// marks do nothing.
 pub fn set_region_profiling(enabled: bool) {

@@ -1012,8 +1012,7 @@ fn metal4_pipeline(
 }
 
 pub(super) fn uses_metal4(device: &candle_core::MetalDevice) -> bool {
-    std::env::var_os("DINF_RAW_MOE_COMPACT").is_none()
-        && super::indexed_moe_metal::supports_metal4_indexed_moe(device)
+    super::indexed_moe_metal::supports_metal4_indexed_moe(device)
 }
 
 /// Kernel names and block geometry, `(weights, bytes)` per block.

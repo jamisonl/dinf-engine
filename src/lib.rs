@@ -34,6 +34,102 @@ mod api;
 /// quantized matmul tiles full, small enough that one pass's temporary
 /// buffers stay bounded (Metal releases them only at a device wait).
 pub(crate) const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 2048;
+/// Most draft lanes one shared target verification pass may carry. The
+/// rollback reserve, the batched verifier, and the scheduler's lane grouping
+/// all size against this one bound.
+pub const MAX_SHARED_VERIFICATION_LANES: usize = 4;
+
+/// Copy-on-grow share of attention KV headroom on a stage whose caches are
+/// exact private buffers that grow one layer at a time.
+const TIGHT_ATTENTION_COPY_RESERVE_DIVISOR: usize = 8;
+/// Minimum live KV window at which partial rolling eviction amortizes buffer
+/// compaction by reclaiming a block of trailing slack instead of evicting one
+/// token per step. Smaller windows keep exact token-by-token eviction.
+const ROLLING_EVICTION_AMORTIZE_MIN_WINDOW: usize = 512;
+const ROLLING_EVICTION_MAX_SLACK: usize = 1_024;
+
+/// Expand a small partial rolling eviction on a large preallocated/packed KV
+/// cache so the resulting compaction leaves trailing slack inside the existing
+/// buffer capacity instead of forcing a full-cache copy and GPU sync on every
+/// single subsequent decode token.
+fn amortized_rolling_eviction(
+    eviction: usize,
+    kv_cache_tokens: usize,
+    lane_capacity_tokens: usize,
+    effective_cap: usize,
+    seq_len: usize,
+) -> usize {
+    if eviction == 0 || eviction >= kv_cache_tokens {
+        return eviction;
+    }
+    let window = effective_cap.min(kv_cache_tokens).min(lane_capacity_tokens);
+    if window < ROLLING_EVICTION_AMORTIZE_MIN_WINDOW {
+        return eviction;
+    }
+    let target_slack = (window / 16).clamp(32, ROLLING_EVICTION_MAX_SLACK);
+    let retained_after = kv_cache_tokens - eviction + seq_len;
+    let spare_after = effective_cap.saturating_sub(retained_after);
+    let needed_slack = target_slack.saturating_sub(spare_after);
+    if needed_slack == 0 {
+        return eviction;
+    }
+    // Never turn a partial eviction into a full cache wipe, and never drop more
+    // than a quarter of the retained window in one rolling step.
+    let max_eviction = kv_cache_tokens
+        .saturating_sub(1)
+        .min(eviction.saturating_add(window / 4));
+    eviction.saturating_add(needed_slack).min(max_eviction)
+}
+
+/// Whether a stage of `metadata` over `range` on `device` attends packed
+/// 8-bit KV records in place when loaded with 8-bit KV quantization, so a
+/// cached token costs its packed bytes and nothing else.
+pub fn attends_packed_q8_kv(metadata: &GgufMetadata, range: &LayerRange, device: &Device) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        metadata.architecture == "qwen35"
+            && (range.start..range.end)
+                .all(|layer| metadata.head_dim_for_layer(layer) == metadata.head_dim)
+            && architectures::sdpa_f16kv_metal::supports_q8_sdpa(device, metadata.head_dim, 2)
+                .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (metadata, range, device);
+        false
+    }
+}
+
+/// KV quantization to load a stage with when the caller left the choice
+/// open: 8-bit when the stage attends packed records in place and
+/// `f16_kv_headroom_bytes` of F16 cache could not hold the model's whole
+/// context, otherwise F16 (`None`).
+///
+/// The F16 slot count is an upper bound (it ignores fixed request state), so
+/// a stage whose F16 cache already covers its context always stays on F16.
+pub fn auto_kv_quant_bits(
+    metadata: &GgufMetadata,
+    range: &LayerRange,
+    device: &Device,
+    f16_kv_headroom_bytes: u64,
+) -> Option<u8> {
+    if !attends_packed_q8_kv(metadata, range, device) {
+        return None;
+    }
+    let f16_bytes_per_token = metadata.kv_bytes_per_token(range.start, range.end);
+    (f16_resident_kv_slots(f16_kv_headroom_bytes, f16_bytes_per_token) < metadata.context_length)
+        .then_some(8)
+}
+
+/// Resident F16 attention slots `kv_headroom_bytes` holds once the tight
+/// copy-on-grow reserve is set aside. Unbounded when a token costs nothing.
+pub fn f16_resident_kv_slots(kv_headroom_bytes: u64, f16_bytes_per_token: u64) -> usize {
+    if f16_bytes_per_token == 0 {
+        return usize::MAX;
+    }
+    let slots = usize::try_from(kv_headroom_bytes / f16_bytes_per_token).unwrap_or(usize::MAX);
+    slots.saturating_sub(slots.div_ceil(TIGHT_ATTENTION_COPY_RESERVE_DIVISOR))
+}
 
 /// Prompt length of the request [`PipelineStage::warmup`] serves on CUDA:
 /// past the 64-token point where prompt kernels such as Inkling 2's
@@ -47,8 +143,9 @@ pub mod architectures;
 pub mod continuous;
 mod disk_kv_cache;
 pub use disk_kv_cache::{
-    automatic_disk_kv_cache_limit_bytes, default_disk_kv_cache_limit_bytes, set_disk_kv_cache_dir,
-    set_disk_kv_cache_limit_bytes,
+    automatic_disk_kv_cache_limit_bytes, default_disk_kv_cache_limit_bytes, disk_kv_cache_enabled,
+    disk_kv_cache_restore_mib_per_s, disk_kv_cache_store_revision, disk_prompt_cache_inventory,
+    flush_disk_kv_cache, set_disk_kv_cache_dir, set_disk_kv_cache_limit_bytes,
 };
 /// Graph-captured single-token decode steps on CUDA.
 #[cfg(feature = "cuda")]
@@ -101,12 +198,15 @@ pub mod vision;
 pub use api::{Engine, EngineBuilder, GenerationOutput};
 pub use gguf_loader::{GgufMetadata, LayerRange, StageMemoryProfile, read_gguf_metadata};
 pub use options::{EngineOptions, ProfileOptions, SpeculativeOptions};
-pub use prompt_cache::RESERVED_PROMPT_SCOPE_PREFIX;
+pub use prompt_cache::{
+    PromptCacheInventoryEntry, PromptPrefixTag, RESERVED_PROMPT_SCOPE_PREFIX,
+    merge_prompt_cache_inventory,
+};
 pub use sampling::SamplingParams as GenerationParams;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -239,6 +339,8 @@ enum ForwardPass<'a> {
     Standard {
         layer_ids: &'a [usize],
         all_logits: bool,
+        /// Newest rows of each capture the caller reads; `None` for all.
+        retained_rows: Option<usize>,
     },
 }
 
@@ -271,6 +373,20 @@ impl ForwardPass<'_> {
             Self::Standard {
                 layer_ids,
                 all_logits,
+                retained_rows: Some(retained_rows),
+            } => arch.forward_with_retained_layer_inputs(
+                input,
+                cache,
+                seq_len,
+                start_pos,
+                layer_ids,
+                all_logits,
+                retained_rows,
+            ),
+            Self::Standard {
+                layer_ids,
+                all_logits,
+                retained_rows: None,
             } => arch
                 .forward_with_layer_inputs(input, cache, seq_len, start_pos, layer_ids, all_logits),
         };
@@ -320,7 +436,9 @@ static NEXT_SESSION_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct KvTokenBudget {
     retained: AtomicUsize,
-    allocated: AtomicUsize,
+    attention_allocated: AtomicUsize,
+    fixed_allocated: AtomicUsize,
+    idle_release_pending: AtomicBool,
 }
 
 impl KvTokenBudget {
@@ -355,12 +473,21 @@ impl KvTokenBudget {
         }
     }
 
+    fn attention_allocated(&self) -> usize {
+        self.attention_allocated.load(Ordering::Acquire)
+    }
+
+    fn fixed_allocated(&self) -> usize {
+        self.fixed_allocated.load(Ordering::Acquire)
+    }
+
     fn allocated(&self) -> usize {
-        self.allocated.load(Ordering::Acquire)
+        self.attention_allocated()
+            .saturating_add(self.fixed_allocated())
     }
 
     fn add_allocated(&self, count: usize) {
-        self.allocated
+        self.attention_allocated
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
                 total.checked_add(count)
             })
@@ -371,7 +498,7 @@ impl KvTokenBudget {
         if count == 0 {
             return;
         }
-        self.allocated
+        self.attention_allocated
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
                 total.checked_sub(count)
             })
@@ -384,6 +511,49 @@ impl KvTokenBudget {
         } else {
             self.release_allocated(previous - next);
         }
+    }
+
+    fn add_fixed_allocated(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.fixed_allocated
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                total.checked_add(count)
+            })
+            .expect("fixed KV allocation budget overflow");
+    }
+
+    fn release_fixed_allocated(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.fixed_allocated
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                total.checked_sub(count)
+            })
+            .expect("fixed KV allocation budget underflow");
+    }
+
+    fn replace_fixed_allocated(&self, previous: usize, next: usize) {
+        if next >= previous {
+            self.add_fixed_allocated(next - previous);
+        } else {
+            self.release_fixed_allocated(previous - next);
+        }
+    }
+
+    pub(crate) fn mark_idle_release_pending(&self) {
+        self.idle_release_pending.store(true, Ordering::Release);
+    }
+
+    fn take_idle_release_pending(&self) -> bool {
+        self.idle_release_pending.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle_release_pending(&self) -> bool {
+        self.idle_release_pending.load(Ordering::Acquire)
     }
 }
 
@@ -470,7 +640,15 @@ pub struct PipelineStage {
     /// Includes packed-cache overlap and dense attention reconstructions;
     /// native Metal reconstructs F16 while portable paths reconstruct F32.
     kv_budget_bytes_per_token: u64,
+    /// Portion of `kv_budget_bytes_per_token` contributed by the currently
+    /// attached speculative draft's unbounded full-attention layers.
+    draft_kv_bytes_per_token: u64,
+    /// Per-session resident fixed state (recurrent + draft rolling KV) in bytes.
     fixed_cache_bytes: usize,
+    /// Transient speculative verification rollback/replay state per concurrent
+    /// verification lane, charged once per stage (or per batch-verify lane)
+    /// instead of once per live session.
+    speculative_rollback_bytes: usize,
     /// Absolute token position for the next forward pass.
     ///
     /// This keeps increasing when rolling eviction drops old cache entries so
@@ -521,10 +699,21 @@ pub struct PipelineStage {
     /// Dense F16 caches use the multi-lane preallocated accounting path.
     /// Quantized caches have their own capacity-aware admission policy.
     preallocated_kv_cache: bool,
+    /// Attention reads packed 8-bit KV records in place: caches are exact
+    /// private buffers and no dense copy of them is ever built.
+    packed_q8_attention: bool,
     /// Lookup only: sessions own packed KV tensors so dropping a group frees
     /// its storage along with the memory budget charged to those sessions.
     decode_batch_caches: HashMap<Vec<u64>, Weak<PersistentDecodeBatch>>,
     prompt_cache: prompt_cache::PromptCache,
+    /// Fast GGUF fingerprint for the loaded target weights, used to isolate
+    /// disk KV caches across quantizations and weight revisions.
+    disk_model_fingerprint: Option<String>,
+    /// Fast GGUF fingerprint for the attached speculative draft weights.
+    disk_draft_fingerprint: Option<String>,
+    /// The layers this stage holds. State saved for one range of layers is
+    /// never read by a stage that holds another.
+    layer_range: LayerRange,
     options: EngineOptions,
     /// State for graph-captured single-token decode steps.
     #[cfg(feature = "cuda")]
@@ -591,7 +780,20 @@ pub(crate) struct SpeculativeVerification {
 }
 
 impl PipelineStageSessionState {
+    fn has_retained_device_state(&self) -> bool {
+        self.decode_batch_cache.is_some()
+            || self.cache.iter().any(Option::is_some)
+            || self
+                .speculative_cache
+                .as_ref()
+                .is_some_and(|cache| cache.live_bytes() > 0)
+            || self.kv_cache_tokens > 0
+            || self.kv_cache_allocation_tokens > 0
+            || self.fixed_cache_allocation_tokens > 0
+    }
+
     fn clear(&mut self) {
+        let had_state = self.has_retained_device_state();
         self.decode_batch_cache = None;
         for entry in &mut self.cache {
             *entry = None;
@@ -600,9 +802,13 @@ impl PipelineStageSessionState {
             cache.clear();
         }
         self.kv_token_budget.release(self.kv_cache_tokens);
-        self.kv_token_budget.release_allocated(
-            self.kv_cache_allocation_tokens + self.fixed_cache_allocation_tokens,
-        );
+        self.kv_token_budget
+            .release_allocated(self.kv_cache_allocation_tokens);
+        self.kv_token_budget
+            .release_fixed_allocated(self.fixed_cache_allocation_tokens);
+        if had_state {
+            self.kv_token_budget.mark_idle_release_pending();
+        }
         self.next_position = 0;
         self.kv_cache_tokens = 0;
         self.kv_cache_lane_capacity_tokens = 0;
@@ -618,19 +824,31 @@ impl PipelineStageSessionState {
 
 impl Drop for PipelineStageSessionState {
     fn drop(&mut self) {
+        if self.has_retained_device_state() {
+            self.kv_token_budget.mark_idle_release_pending();
+        }
         self.kv_token_budget.release(self.kv_cache_tokens);
-        self.kv_token_budget.release_allocated(
-            self.kv_cache_allocation_tokens + self.fixed_cache_allocation_tokens,
-        );
+        self.kv_token_budget
+            .release_allocated(self.kv_cache_allocation_tokens);
+        self.kv_token_budget
+            .release_fixed_allocated(self.fixed_cache_allocation_tokens);
     }
 }
 
 impl Drop for PipelineStage {
     fn drop(&mut self) {
         self.kv_token_budget.release(self.kv_cache_tokens);
-        self.kv_token_budget.release_allocated(
-            self.kv_cache_allocation_tokens + self.fixed_cache_allocation_tokens,
-        );
+        self.kv_token_budget
+            .release_allocated(self.kv_cache_allocation_tokens);
+        self.kv_token_budget
+            .release_fixed_allocated(self.fixed_cache_allocation_tokens);
+        // Drain process-global Metal scratch pools when a stage unloads so
+        // ~1.5 GiB of pooled scratch does not stay pinned after model unload.
+        #[cfg(target_os = "macos")]
+        if self.device.is_metal() {
+            let _ = self.device.synchronize();
+            architectures::drain_metal_scratch_pools(&self.device);
+        }
     }
 }
 
@@ -763,11 +981,17 @@ impl PipelineStage {
         let quant_config = kv_quant_bits
             .map(|bits| TurboQuantConfig::try_new(bits, head_dim, 42).map(Arc::new))
             .transpose()?;
-        if quant_config.is_some() {
+        if let Some(config) = &quant_config {
             for layer in range.start..range.end {
                 anyhow::ensure!(
                     metadata.head_dim_for_layer(layer) == head_dim,
                     "TurboQuant does not support varying attention head dimensions in one stage"
+                );
+            }
+            if disk_kv_cache::disk_kv_cache_enabled() {
+                tracing::info!(
+                    kv_quant_bits = config.bits,
+                    "Disk KV cache disabled for quantized KV stage"
                 );
             }
             #[cfg(target_os = "macos")]
@@ -779,6 +1003,10 @@ impl PipelineStage {
         device
             .synchronize()
             .context("releasing unused device buffers before model load")?;
+        #[cfg(target_os = "macos")]
+        if device.is_metal() {
+            architectures::drain_metal_scratch_pools(device);
+        }
         let stage_tensors = if let Some(source) = prepared {
             Some(source.load_stage_tensors(range.clone(), device)?)
         } else if gguf_loader::uses_streaming_sources(&metadata.architecture) {
@@ -808,23 +1036,6 @@ impl PipelineStage {
         } else {
             dense_f16_kv_bytes_per_token
         };
-        let kv_budget_bytes_per_token = if quant_config.is_some() {
-            // Include old/new packed overlap and the dense attention outputs.
-            // Deferred Metal validation keeps these buffers alive through the
-            // forward pass. Packed storage alone is not a peak-memory budget.
-            #[allow(unused_mut)] // Metal can use its native F16 reconstruction.
-            let mut dense_copies = if device.is_cpu() { 2 } else { 5 };
-            #[cfg(target_os = "macos")]
-            if device.is_metal() && head_dim <= crate::turboquant_metal::MAX_METAL_HEAD_DIM {
-                dense_copies = 1;
-            }
-            kv_bytes_per_token
-                .saturating_mul(2)
-                .saturating_add(dense_f16_kv_bytes_per_token.saturating_mul(dense_copies))
-        } else {
-            dense_f16_kv_bytes_per_token
-        };
-
         if let Some(config) = quant_config.as_ref() {
             let bits = config.bits();
             tracing::info!(
@@ -865,10 +1076,31 @@ impl PipelineStage {
                 quant_config.clone(),
             )?
         };
+        let packed_q8_attention = arch.attends_packed_q8_kv();
+        let kv_budget_bytes_per_token = if packed_q8_attention {
+            // Attention reads the packed records in place, so a token costs
+            // exactly its packed bytes: no dense reconstruction is ever live.
+            kv_bytes_per_token
+        } else if quant_config.is_some() {
+            // Packed copy-on-grow overlap is reserved by `set_max_total_kv_tokens`.
+            // Charge packed residency plus the dense attention reconstructions
+            // that remain live until the forward pass completes.
+            #[allow(unused_mut)] // Metal can use its native F16 reconstruction.
+            let mut dense_copies = if device.is_cpu() { 2 } else { 5 };
+            #[cfg(target_os = "macos")]
+            if device.is_metal() && head_dim <= crate::turboquant_metal::MAX_METAL_HEAD_DIM {
+                dense_copies = 1;
+            }
+            kv_bytes_per_token
+                .saturating_add(dense_f16_kv_bytes_per_token.saturating_mul(dense_copies))
+        } else {
+            dense_f16_kv_bytes_per_token
+        };
         let layer_count = arch.layer_count();
         let hidden_dim = arch.hidden_dim();
         let vocab_size = arch.vocab_size();
         let fixed_cache_bytes = arch.fixed_cache_bytes(0)?;
+        let disk_model_fingerprint = gguf_path.and_then(disk_kv_cache::file_fingerprint);
 
         Ok(Self {
             arch,
@@ -883,7 +1115,9 @@ impl PipelineStage {
             device: device.clone(),
             kv_bytes_per_token,
             kv_budget_bytes_per_token: kv_budget_bytes_per_token.max(1),
+            draft_kv_bytes_per_token: 0,
             fixed_cache_bytes,
+            speculative_rollback_bytes: 0,
             next_position: 0,
             mrope_decode_delta: None,
             text_arithmetic: None,
@@ -899,8 +1133,12 @@ impl PipelineStage {
             max_total_kv_tokens: None,
             max_total_kv_headroom_tokens: None,
             preallocated_kv_cache,
+            packed_q8_attention,
             decode_batch_caches: std::collections::HashMap::new(),
             prompt_cache: prompt_cache::PromptCache::default(),
+            disk_model_fingerprint,
+            disk_draft_fingerprint: None,
+            layer_range: range,
             options: EngineOptions::default(),
             #[cfg(feature = "cuda")]
             cuda_decode_graph: if cuda_events_off {
@@ -915,8 +1153,9 @@ impl PipelineStage {
     /// Attach a block drafter GGUF: DFlash 2 for Qwen targets, DSpark for
     /// Inkling 2 Mini.
     ///
-    /// The draft shares the target embedding and output head. Split-range and
-    /// quantized-KV stages keep using the normal decode path for now.
+    /// The draft shares the target embedding and output head. Split-range
+    /// stages, and quantized-KV stages that rebuild a dense cache to attend,
+    /// keep using the normal decode path for now.
     /// Attach or replace it before creating session states, including idle ones.
     pub fn attach_speculative_draft(&mut self, gguf_path: &Path) -> Result<()> {
         anyhow::ensure!(
@@ -924,8 +1163,8 @@ impl PipelineStage {
             "DFlash 2 currently requires a solo target stage"
         );
         anyhow::ensure!(
-            self.quant_config.is_none(),
-            "DFlash 2 does not yet support quantized target KV caches"
+            self.quant_config.is_none() || self.packed_q8_attention,
+            "speculative drafting needs an F16 target KV cache, or 8-bit KV attended in place"
         );
         anyhow::ensure!(
             self.next_position == 0
@@ -946,16 +1185,29 @@ impl PipelineStage {
                 .all(|layer| *layer < self.arch.speculative_feature_limit()),
             "DFlash target layer IDs exceed the loaded target"
         );
-        let fixed_cache_bytes = self
-            .arch
-            .fixed_cache_bytes(self.speculative_reservation_rows(draft.block_size()))?
+        let base_fixed_bytes = self.arch.fixed_cache_bytes(0)?;
+        let ver_rows = self.speculative_reservation_rows(draft.block_size());
+        let with_verify_bytes = self.arch.fixed_cache_bytes(ver_rows)?;
+        let fixed_cache_bytes = base_fixed_bytes
             .checked_add(draft.cache_budget_bytes()?)
             .context("fixed target/draft cache size overflow")?;
+        let speculative_rollback_bytes = with_verify_bytes.saturating_sub(base_fixed_bytes);
+        let prev_draft_kv = self.draft_kv_bytes_per_token;
+        let draft_kv = u64::try_from(draft.full_layer_bytes_per_token()).unwrap_or(u64::MAX);
+        self.kv_budget_bytes_per_token = self
+            .kv_budget_bytes_per_token
+            .saturating_sub(prev_draft_kv)
+            .saturating_add(draft_kv)
+            .max(1);
+        self.draft_kv_bytes_per_token = draft_kv;
         self.fixed_cache_bytes = fixed_cache_bytes;
+        self.speculative_rollback_bytes = speculative_rollback_bytes;
         // A replacement drafter must never reuse the previous drafter's state.
-        self.prompt_cache.entries.clear();
+        self.clear_prompt_cache();
+        self.disk_draft_fingerprint = disk_kv_cache::file_fingerprint(gguf_path);
         self.speculative_cache = Some(draft.new_cache());
         self.speculative = Some(draft);
+        self.refresh_kv_headroom_limits();
         Ok(())
     }
 
@@ -983,13 +1235,16 @@ impl PipelineStage {
                 && self.total_kv_cache_allocation_tokens() == 0,
             "set the DFlash draft token limit before inference starts"
         );
-        let fixed_cache_bytes = self
-            .arch
-            .fixed_cache_bytes(rows.min(draft.block_size()))?
+        let base_fixed_bytes = self.arch.fixed_cache_bytes(0)?;
+        let with_verify_bytes = self.arch.fixed_cache_bytes(rows.min(draft.block_size()))?;
+        let fixed_cache_bytes = base_fixed_bytes
             .checked_add(draft.cache_budget_bytes()?)
             .context("fixed target/draft cache size overflow")?;
+        let speculative_rollback_bytes = with_verify_bytes.saturating_sub(base_fixed_bytes);
         self.speculative_draft_max_tokens = Some(max);
         self.fixed_cache_bytes = fixed_cache_bytes;
+        self.speculative_rollback_bytes = speculative_rollback_bytes;
+        self.refresh_kv_headroom_limits();
         Ok(())
     }
 
@@ -1029,7 +1284,13 @@ impl PipelineStage {
     /// [`EngineOptions::validate`] rejects `options`.
     pub fn set_options(&mut self, options: EngineOptions) -> Result<()> {
         options.validate()?;
-        self.options = options;
+        let previous = std::mem::replace(&mut self.options, options);
+        if let Some(headroom) = self.max_total_kv_headroom_tokens
+            && let Err(error) = self.set_max_total_kv_tokens(headroom)
+        {
+            self.options = previous;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1089,29 +1350,39 @@ impl PipelineStage {
             state.kv_cache_lane_capacity_tokens,
             state.kv_cache_allocation_tokens,
         )?;
-        let additional = allocated
+        let additional_attn = allocated
             .saturating_sub(state.kv_cache_allocation_tokens)
-            .max(rows)
-            .saturating_add(
-                self.fixed_cache_budget_tokens()
-                    .saturating_sub(state.fixed_cache_allocation_tokens),
-            );
-        self.release_prompt_cache_under_pressure(additional);
-        let Some(max) = self.max_total_kv_tokens else {
-            return Ok(true);
+            .max(rows);
+        let additional_fixed = self
+            .fixed_cache_budget_tokens()
+            .saturating_sub(state.fixed_cache_allocation_tokens);
+        self.release_prompt_cache_under_pressure_for(additional_attn, additional_fixed);
+        let other_attn = self
+            .kv_token_budget
+            .attention_allocated()
+            .checked_sub(state.kv_cache_allocation_tokens)
+            .context("draft attention allocation accounting underflow")?;
+        let other_fixed = self
+            .kv_token_budget
+            .fixed_allocated()
+            .checked_sub(state.fixed_cache_allocation_tokens)
+            .context("draft fixed allocation accounting underflow")?;
+        let total_fixed = other_fixed
+            .checked_add(self.fixed_cache_budget_tokens())
+            .context("draft fixed allocation accounting overflow")?;
+        let max_attn = match self.max_attention_allocation_slots_for_fixed(total_fixed) {
+            Ok(Some(max_attn)) => max_attn,
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
         };
         let retained = self
             .total_kv_cache_tokens()
             .checked_add(rows)
             .context("draft KV length overflow")?;
-        let resident = self
-            .total_kv_cache_allocation_tokens()
-            .checked_sub(state.kv_cache_allocation_tokens)
-            .and_then(|n| n.checked_sub(state.fixed_cache_allocation_tokens))
-            .and_then(|n| n.checked_add(allocated))
-            .and_then(|n| n.checked_add(self.fixed_cache_budget_tokens()))
+        let resident_attn = other_attn
+            .checked_add(allocated)
             .context("draft allocation accounting overflow")?;
-        Ok(retained <= max && resident <= max)
+        Ok(retained <= max_attn && resident_attn <= max_attn)
     }
 
     pub(crate) fn speculative_block_size(&self) -> Option<usize> {
@@ -1137,10 +1408,6 @@ impl PipelineStage {
             .as_ref()
             .and_then(|draft| draft.default_draft_tokens()));
         resolve_speculative_block_size(max, preferred, cap).map(Some)
-    }
-
-    pub(crate) fn uses_pre_m5_speculative_policy(&self) -> Result<bool> {
-        architectures::uses_pre_m5_speculative_policy(&self.device)
     }
 
     pub(crate) fn speculative_allows_short_block(&self) -> bool {
@@ -1179,6 +1446,7 @@ impl PipelineStage {
             ForwardPass::Standard {
                 layer_ids: &[],
                 all_logits: false,
+                retained_rows: None,
             },
         )
         .map(|(output, _)| output)
@@ -1321,6 +1589,7 @@ impl PipelineStage {
             if let ForwardPass::Standard {
                 layer_ids,
                 all_logits,
+                ..
             } = pass
             {
                 anyhow::ensure!(
@@ -1360,15 +1629,14 @@ impl PipelineStage {
         };
 
         let desired = self.kv_cache_tokens.saturating_add(seq_len);
-        let additional = self
+        let additional_attn = self
             .predicted_allocation_tokens(desired, false)?
             .saturating_sub(self.kv_cache_allocation_tokens)
-            .max(seq_len)
-            .saturating_add(
-                self.fixed_cache_budget_tokens()
-                    .saturating_sub(self.fixed_cache_allocation_tokens),
-            );
-        self.release_prompt_cache_under_pressure(additional);
+            .max(seq_len);
+        let additional_fixed = self
+            .fixed_cache_budget_tokens()
+            .saturating_sub(self.fixed_cache_allocation_tokens);
+        self.release_prompt_cache_under_pressure_for(additional_attn, additional_fixed);
         let evict = self.required_eviction(seq_len)?;
         if evict > 0 {
             tracing::debug!(
@@ -1495,7 +1763,16 @@ impl PipelineStage {
             "aggregate KV accounting is smaller than the active cache"
         );
         let other_sessions = total - self.kv_cache_tokens;
-        let aggregate_capacity = match self.max_total_kv_tokens {
+        let other_fixed_allocated = self
+            .kv_token_budget
+            .fixed_allocated()
+            .checked_sub(self.fixed_cache_allocation_tokens)
+            .context("fixed cache allocation accounting underflow")?;
+        let total_fixed_after = other_fixed_allocated
+            .checked_add(self.fixed_cache_budget_tokens())
+            .context("fixed cache allocation accounting overflow")?;
+        let max_attn_total = self.max_attention_allocation_slots_for_fixed(total_fixed_after)?;
+        let aggregate_capacity = match max_attn_total {
             Some(max) => {
                 let available = max.checked_sub(other_sessions).ok_or_else(|| {
                     anyhow::anyhow!(
@@ -1511,23 +1788,19 @@ impl PipelineStage {
             None => usize::MAX,
         };
         let retained_capacity = lane_capacity.min(aggregate_capacity);
+        let mut rolling_cap = retained_capacity;
         let mut eviction = desired.saturating_sub(retained_capacity);
 
-        if let Some(max) = self.max_total_kv_tokens {
-            let total_allocated = self.kv_token_budget.allocated();
+        if let Some(max_attn) = max_attn_total {
+            let total_attn_allocated = self.kv_token_budget.attention_allocated();
             anyhow::ensure!(
-                total_allocated >= self.kv_cache_allocation_tokens,
+                total_attn_allocated >= self.kv_cache_allocation_tokens,
                 "aggregate KV allocation accounting is smaller than the active cache"
             );
-            let other_allocated = total_allocated
-                .checked_sub(self.kv_cache_allocation_tokens)
-                .and_then(|bytes| bytes.checked_sub(self.fixed_cache_allocation_tokens))
-                .context("fixed cache allocation accounting underflow")?;
-            let available_allocated = max.checked_sub(other_allocated)
-                .and_then(|available| available.checked_sub(self.fixed_cache_budget_tokens()))
-                .ok_or_else(|| {
+            let other_allocated = total_attn_allocated - self.kv_cache_allocation_tokens;
+            let available_allocated = max_attn.checked_sub(other_allocated).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "resident allocation limit {max} cannot fit fixed request state after {other_allocated} slots reserved by other sessions"
+                    "resident KV allocation limit {max_attn} has no slots available after {other_allocated} slots reserved by other sessions"
                 )
             })?;
 
@@ -1548,6 +1821,7 @@ impl PipelineStage {
                 if extra <= remaining {
                     eviction += extra;
                     retained_after -= extra;
+                    rolling_cap = rolling_cap.min(self.kv_cache_lane_capacity_tokens);
                     replacing = eviction == self.kv_cache_tokens;
                     allocation_after =
                         self.predicted_allocation_tokens(retained_after, replacing)?;
@@ -1555,7 +1829,19 @@ impl PipelineStage {
             }
             anyhow::ensure!(
                 allocation_after <= available_allocated,
-                "resident KV allocation limit {max} has {available_allocated} slots available after other sessions; this forward needs {allocation_after}"
+                "resident KV allocation limit {max_attn} has {available_allocated} slots available after other sessions; this forward needs {allocation_after}"
+            );
+        }
+
+        if (self.preallocated_kv_cache || self.quant_config.is_some())
+            && self.arch.family() != "deepseek41"
+        {
+            eviction = amortized_rolling_eviction(
+                eviction,
+                self.kv_cache_tokens,
+                self.kv_cache_lane_capacity_tokens,
+                rolling_cap,
+                seq_len,
             );
         }
 
@@ -1563,10 +1849,10 @@ impl PipelineStage {
             .checked_sub(eviction)
             .and_then(|retained| retained.checked_add(seq_len))
             .ok_or_else(|| anyhow::anyhow!("aggregate KV cache length overflow"))?;
-        if let Some(max) = self.max_total_kv_tokens {
+        if let Some(max_attn) = max_attn_total {
             anyhow::ensure!(
-                resulting_total <= max,
-                "aggregate KV capacity {max} would be exceeded by this forward"
+                resulting_total <= max_attn,
+                "aggregate KV capacity {max_attn} would be exceeded by this forward"
             );
         }
         anyhow::ensure!(
@@ -1632,6 +1918,180 @@ impl PipelineStage {
         }
     }
 
+    /// Whether this stage uses exact non-pooled Metal attention buffers with
+    /// per-layer synchronization on rare capacity growth, bounding copy-on-grow
+    /// overlap to a single attention layer so a 1/8 (12.5%) copy reserve is safe.
+    /// That holds for F16 caches and for packed 8-bit caches attended in place.
+    fn uses_tight_attention_copy_reserve(&self) -> bool {
+        self.device.is_metal()
+            && (self.preallocated_kv_cache || self.packed_q8_attention)
+            && !self.arch.decode_batch_uses_packed_cache()
+            && !matches!(self.arch.family(), "deepseek4" | "deepseek41" | "inkling2")
+    }
+
+    /// Whether this architecture's fixed request state is itself split across
+    /// resident and copy halves (transactional full-checkpoint caches).
+    fn fixed_state_uses_copy_reserve(&self) -> bool {
+        self.arch.family() == "deepseek41"
+    }
+
+    /// Maximum resident attention slots fitting inside `attention_headroom`
+    /// total slots after holding the copy-on-grow reserve.
+    fn resident_attention_limit_for_headroom(&self, attention_headroom: usize) -> usize {
+        if self.uses_tight_attention_copy_reserve() {
+            attention_headroom
+                .saturating_sub(attention_headroom.div_ceil(TIGHT_ATTENTION_COPY_RESERVE_DIVISOR))
+        } else {
+            attention_headroom / 2
+        }
+    }
+
+    /// Stage-wide token-slot reservation for transient speculative verification
+    /// rollback/replay state, charged once per concurrent verification lane
+    /// instead of once per live session.
+    pub fn speculative_rollback_reserve_tokens(&self) -> usize {
+        if self.speculative.is_none() || self.speculative_rollback_bytes == 0 {
+            return 0;
+        }
+        let per_lane = self.speculative_rollback_bytes.div_ceil(
+            usize::try_from(self.kv_budget_bytes_per_token)
+                .unwrap_or(usize::MAX)
+                .max(1),
+        );
+        let lanes = if self.supports_speculative_batch() {
+            MAX_SHARED_VERIFICATION_LANES
+        } else {
+            1
+        };
+        per_lane.saturating_mul(lanes)
+    }
+
+    /// Maximum total attention KV allocation slots permitted when total fixed
+    /// state across all live sessions and cached snapshots is `total_fixed`.
+    /// Returns `Ok(None)` when no aggregate KV limit is configured.
+    pub(crate) fn max_attention_allocation_slots_for_fixed(
+        &self,
+        total_fixed: usize,
+    ) -> Result<Option<usize>> {
+        let Some(resident_cap) = self.max_total_kv_tokens else {
+            return Ok(None);
+        };
+        let rollback = self.speculative_rollback_reserve_tokens();
+        let total_fixed_with_rollback = total_fixed
+            .checked_add(rollback)
+            .context("fixed request state reservation overflow")?;
+        let Some(headroom) = self.max_total_kv_headroom_tokens else {
+            let available = resident_cap
+                .checked_sub(total_fixed_with_rollback)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "resident allocation limit {resident_cap} cannot fit fixed request state"
+                    )
+                })?;
+            return Ok(Some(available));
+        };
+        if self.fixed_state_uses_copy_reserve() {
+            let resident_limit = headroom / 2;
+            let available = resident_limit
+                .checked_sub(total_fixed_with_rollback)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "resident allocation limit {resident_limit} cannot fit fixed request state"
+                    )
+                })?;
+            return Ok(Some(available));
+        }
+        let attention_headroom = headroom
+            .checked_sub(total_fixed_with_rollback)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KV allocation headroom {headroom} cannot fit {total_fixed_with_rollback} fixed request state slots"
+                )
+            })?;
+        Ok(Some(
+            self.resident_attention_limit_for_headroom(attention_headroom),
+        ))
+    }
+
+    /// Whether admitting `additional_attn` attention slots and
+    /// `additional_fixed` fixed-state slots fits within configured KV headroom
+    /// after subtracting `evicted_attn`, `evicted_retained`, and `evicted_fixed`.
+    pub(crate) fn can_admit_additional_state_after_eviction(
+        &self,
+        additional_attn: usize,
+        additional_fixed: usize,
+        evicted_attn: usize,
+        evicted_retained: usize,
+        evicted_fixed: usize,
+    ) -> bool {
+        let Some(total_fixed) = self
+            .kv_token_budget
+            .fixed_allocated()
+            .saturating_sub(evicted_fixed)
+            .checked_add(additional_fixed)
+        else {
+            return false;
+        };
+        let Ok(max_attn) = self.max_attention_allocation_slots_for_fixed(total_fixed) else {
+            return false;
+        };
+        let Some(max_attn) = max_attn else {
+            return true;
+        };
+        let current_attn = self
+            .kv_token_budget
+            .attention_allocated()
+            .saturating_sub(evicted_attn)
+            .max(
+                self.total_kv_cache_tokens()
+                    .saturating_sub(evicted_retained),
+            );
+        current_attn
+            .checked_add(additional_attn)
+            .is_some_and(|needed| needed <= max_attn)
+    }
+
+    pub(crate) fn can_admit_additional_state(
+        &self,
+        additional_attn: usize,
+        additional_fixed: usize,
+    ) -> bool {
+        self.can_admit_additional_state_after_eviction(additional_attn, additional_fixed, 0, 0, 0)
+    }
+
+    /// Whether a new session with `prompt_tokens` of attention cache and its
+    /// fixed request state fits the shared KV budget beside the state that
+    /// is resident now. Nothing is evicted to make room, so a caller that
+    /// wants cached prompts dropped first releases them before asking.
+    pub fn can_admit_new_session(&self, prompt_tokens: usize) -> bool {
+        let Ok(attention) = self.predicted_allocation_for_cache(prompt_tokens.max(1), true, 0, 0)
+        else {
+            return false;
+        };
+        self.can_admit_additional_state(attention, self.fixed_cache_budget_tokens())
+    }
+
+    fn refresh_kv_headroom_limits(&mut self) {
+        let Some(headroom) = self.max_total_kv_headroom_tokens else {
+            return;
+        };
+        let rollback = self.speculative_rollback_reserve_tokens();
+        let resident_limit = if self.fixed_state_uses_copy_reserve() {
+            headroom / 2
+        } else {
+            self.resident_attention_limit_for_headroom(headroom.saturating_sub(rollback))
+        };
+        self.max_total_kv_tokens = Some(resident_limit);
+        self.configure_prompt_cache_headroom(resident_limit);
+        // Enable per-layer prefill throttling only when KV headroom is tight
+        // (< 12 GiB); high-memory hosts with ample headroom skip per-layer GPU
+        // pipeline drains and flush between prompt chunks instead.
+        const TIGHT_PREFILL_KV_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+        let headroom_bytes = (headroom as u64).saturating_mul(self.kv_budget_bytes_per_token);
+        self.arch
+            .set_tight_prefill_memory_budget(headroom_bytes < TIGHT_PREFILL_KV_HEADROOM_BYTES);
+    }
+
     fn fixed_cache_budget_tokens(&self) -> usize {
         self.fixed_cache_bytes.div_ceil(
             usize::try_from(self.kv_budget_bytes_per_token)
@@ -1643,33 +2103,44 @@ impl PipelineStage {
     fn charge_fixed_cache(&mut self) {
         let fixed = self.fixed_cache_budget_tokens();
         self.kv_token_budget
-            .replace_allocated(self.fixed_cache_allocation_tokens, fixed);
+            .replace_fixed_allocated(self.fixed_cache_allocation_tokens, fixed);
         self.fixed_cache_allocation_tokens = fixed;
     }
 
-    /// Resident and verification state reserved for each live request.
+    /// Resident fixed state (recurrent + draft rolling KV) reserved per live request.
     pub fn fixed_cache_budget_bytes(&self) -> usize {
         self.fixed_cache_bytes
     }
 
+    /// Transient verification rollback/replay state reserved per concurrent
+    /// speculative verification lane.
+    pub fn speculative_rollback_budget_bytes(&self) -> usize {
+        self.speculative_rollback_bytes
+    }
+
     fn ensure_allocation_fits(&self, allocation_after: usize) -> Result<()> {
-        let Some(max) = self.max_total_kv_tokens else {
-            return Ok(());
-        };
-        let total = self.kv_token_budget.allocated();
+        let total_attn = self.kv_token_budget.attention_allocated();
         anyhow::ensure!(
-            total >= self.kv_cache_allocation_tokens,
+            total_attn >= self.kv_cache_allocation_tokens,
             "aggregate KV allocation accounting is smaller than the active cache"
         );
-        let required = total
-            .checked_sub(self.kv_cache_allocation_tokens)
-            .and_then(|other| other.checked_sub(self.fixed_cache_allocation_tokens))
-            .and_then(|other| other.checked_add(self.fixed_cache_budget_tokens()))
-            .and_then(|other| other.checked_add(allocation_after))
+        let other_fixed = self
+            .kv_token_budget
+            .fixed_allocated()
+            .checked_sub(self.fixed_cache_allocation_tokens)
+            .context("fixed cache allocation accounting underflow")?;
+        let total_fixed = other_fixed
+            .checked_add(self.fixed_cache_budget_tokens())
+            .context("fixed cache allocation accounting overflow")?;
+        let Some(max_attn) = self.max_attention_allocation_slots_for_fixed(total_fixed)? else {
+            return Ok(());
+        };
+        let required = (total_attn - self.kv_cache_allocation_tokens)
+            .checked_add(allocation_after)
             .ok_or_else(|| anyhow::anyhow!("aggregate KV allocation length overflow"))?;
         anyhow::ensure!(
-            required <= max,
-            "resident KV allocation limit {max} would be exceeded by {required} slots"
+            required <= max_attn,
+            "resident KV allocation limit {max_attn} would be exceeded by {required} slots"
         );
         Ok(())
     }
@@ -1817,6 +2288,7 @@ impl PipelineStage {
             ForwardPass::Standard {
                 layer_ids: &[],
                 all_logits: false,
+                retained_rows: None,
             },
         )
         .map(|(output, _)| output)
@@ -2205,8 +2677,12 @@ impl PipelineStage {
             .kv_token_budget
             .replace(state.kv_cache_tokens, checkpoint.kv_cache_tokens);
         state.kv_token_budget.replace_allocated(
-            state.kv_cache_allocation_tokens + state.fixed_cache_allocation_tokens,
-            checkpoint.kv_cache_allocation_tokens + checkpoint.fixed_cache_allocation_tokens,
+            state.kv_cache_allocation_tokens,
+            checkpoint.kv_cache_allocation_tokens,
+        );
+        state.kv_token_budget.replace_fixed_allocated(
+            state.fixed_cache_allocation_tokens,
+            checkpoint.fixed_cache_allocation_tokens,
         );
         state.cache = checkpoint.cache;
         state.next_position = checkpoint.next_position;
@@ -2221,6 +2697,66 @@ impl PipelineStage {
         state.revision = state.revision.wrapping_add(1);
     }
 
+    /// Pre-grow F16 and packed 8-bit attention layers on Metal one layer at a
+    /// time before taking a speculative rollback checkpoint so the checkpoint does
+    /// not pin old backing buffers across every layer while capacity grows.
+    fn pregrow_preallocated_attention(
+        &self,
+        state: &mut PipelineStageSessionState,
+        rows: usize,
+    ) -> Result<()> {
+        if !self.device.is_metal()
+            || rows == 0
+            || !(self.preallocated_kv_cache || self.packed_q8_attention)
+        {
+            return Ok(());
+        }
+        let mut grew = false;
+        let mut grow_error = None;
+        for layer in state.cache.iter_mut() {
+            #[cfg(target_os = "macos")]
+            if let Some(architectures::LayerCache::Attention(architectures::KvCache::Quantized(
+                packed,
+            ))) = layer
+            {
+                match packed.reserve_metal(rows) {
+                    Ok(moved) => grew |= moved,
+                    Err(error) => {
+                        grow_error = Some(error);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(architectures::LayerCache::Attention(
+                architectures::KvCache::PreallocatedF16(dense),
+            )) = layer
+                && dense.start.saturating_add(dense.len).saturating_add(rows) > dense.capacity
+            {
+                match dense.reserve(rows) {
+                    Ok(_) => grew = true,
+                    Err(error) => {
+                        grow_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if grew {
+            let (lane_capacity, allocation_tokens) =
+                architectures::kv_cache_allocation_tokens(&state.cache)?;
+            state
+                .kv_token_budget
+                .replace_allocated(state.kv_cache_allocation_tokens, allocation_tokens);
+            state.kv_cache_lane_capacity_tokens = lane_capacity;
+            state.kv_cache_allocation_tokens = allocation_tokens;
+        }
+        if let Some(error) = grow_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Prefill the target and feed the selected target rows into DFlash.
     pub(crate) fn speculative_prefill_with_session(
         &mut self,
@@ -2229,40 +2765,154 @@ impl PipelineStage {
         seq_len: usize,
         start_pos: usize,
     ) -> Result<StageOutput> {
+        // Validate stage ownership and pre-mutation preconditions upfront so a
+        // rejected call can never clear a foreign or live session's caches.
+        anyhow::ensure!(
+            Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget),
+            "session cache belongs to a different pipeline stage"
+        );
+        anyhow::ensure!(
+            state.cache.len() == self.cache.len(),
+            "session cache has {} layers, stage has {}",
+            state.cache.len(),
+            self.cache.len()
+        );
         let layer_ids = self
             .speculative
             .as_ref()
             .context("no speculative draft is attached")?
             .target_layers()
             .to_vec();
-        let checkpoint = self.checkpoint_session_state(state)?;
-        let draft_checkpoint = state.speculative_cache.clone();
-        let result = (|| {
-            let (output, captures) = self.forward_with_session_pass(
-                state,
-                input,
-                seq_len,
-                start_pos,
-                ForwardPass::Standard {
-                    layer_ids: &layer_ids,
-                    all_logits: false,
-                },
-            )?;
+        anyhow::ensure!(
+            state.speculative_cache.is_some(),
+            "session has no DFlash cache"
+        );
+        anyhow::ensure!(seq_len > 0, "forward sequence length must be positive");
+        self.validate_token_input(&input, seq_len)?;
+        anyhow::ensure!(
+            start_pos == state.next_position,
+            "non-contiguous forward position: expected {}, received {start_pos}",
+            state.next_position
+        );
+        // A scalar probe keeps a rollback checkpoint; it is cheap at one row.
+        // A prompt chunk does not: the checkpoint would keep every layer's
+        // pre-chunk recurrent state, and any KV lane the chunk outgrows,
+        // alive until the pass ends, so a long chunk would pay for two
+        // copies. A failed chunk invalidates the session only if target state
+        // was mutated: both caches drop their tokens together so they can
+        // never be left out of step, while pre-mutation rejections preserve
+        // the live session intact.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut keep_checkpoint = seq_len == 1;
+        if keep_checkpoint {
+            if let Ok(desired) = state
+                .kv_cache_tokens
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("KV length overflow"))
+                && self.max_kv_tokens.is_none_or(|max| desired <= max)
+                && desired > state.kv_cache_lane_capacity_tokens
+                && let Ok(next_alloc) = self.predicted_allocation_for_cache(
+                    desired,
+                    false,
+                    state.kv_cache_lane_capacity_tokens,
+                    state.kv_cache_allocation_tokens,
+                )
+                && self.can_admit_additional_state(
+                    next_alloc.saturating_sub(state.kv_cache_allocation_tokens),
+                    self.fixed_cache_budget_tokens()
+                        .saturating_sub(state.fixed_cache_allocation_tokens),
+                )
+            {
+                self.pregrow_preallocated_attention(state, 1)?;
+            }
+            // A lane that is full and cannot grow drops its oldest row and
+            // moves to a new backing inside the pass. A checkpoint would
+            // keep every layer's old backing alive until the pass ends, a
+            // second copy of the whole cache, so that row goes without one.
+            #[cfg(target_os = "macos")]
+            if self.device.is_metal()
+                && architectures::attention_append_moves_storage(&state.cache, 1)
+            {
+                keep_checkpoint = false;
+            }
+        }
+        let checkpoint = if keep_checkpoint {
+            Some((
+                self.checkpoint_session_state(state)?,
+                state.speculative_cache.clone(),
+            ))
+        } else {
+            None
+        };
+        let before_next_position = state.next_position;
+        let before_kv_cache_tokens = state.kv_cache_tokens;
+        // A prompt chunk longer than the draft's rolling window only feeds
+        // its newest rows to the draft, so only those rows are captured.
+        let retained_rows = self
+            .speculative
+            .as_ref()
+            .and_then(|draft| draft.retained_past())
+            .filter(|_| seq_len > 1);
+        let (output, captures) = match self.forward_with_session_pass(
+            state,
+            input,
+            seq_len,
+            start_pos,
+            ForwardPass::Standard {
+                layer_ids: &layer_ids,
+                all_logits: false,
+                retained_rows,
+            },
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                match checkpoint {
+                    Some((checkpoint, draft_checkpoint)) => {
+                        self.restore_session_checkpoint(state, checkpoint);
+                        state.speculative_cache = draft_checkpoint;
+                    }
+                    None => {
+                        // Only drop both caches if the target pass mutated or
+                        // reset the session. Pre-mutation validation errors
+                        // leave both target and draft caches aligned and intact.
+                        if state.next_position != before_next_position
+                            || state.kv_cache_tokens != before_kv_cache_tokens
+                        {
+                            self.clear_session_state(state);
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let inject_result = (|| -> Result<()> {
+            if seq_len > 1 {
+                // Return the target pass's temporaries before the draft
+                // projects the captured rows.
+                self.device.synchronize()?;
+            }
             let draft = self.speculative.as_ref().unwrap();
             let cache = state
                 .speculative_cache
                 .as_mut()
                 .context("session has no DFlash cache")?;
-            draft.inject(cache, &captures, start_pos)?;
-            Ok(output)
+            draft.inject_tail(cache, &captures, start_pos, seq_len)?;
+            Ok(())
         })();
-        if result.is_err() {
-            // Target features are local to this pass; neither cache may keep
-            // their tokens when the draft rejects or cannot store them.
-            self.restore_session_checkpoint(state, checkpoint);
-            state.speculative_cache = draft_checkpoint;
+        if let Err(error) = inject_result {
+            match checkpoint {
+                Some((checkpoint, draft_checkpoint)) => {
+                    // Target features are local to this pass; neither cache
+                    // may keep the token when the draft rejects or cannot
+                    // store it.
+                    self.restore_session_checkpoint(state, checkpoint);
+                    state.speculative_cache = draft_checkpoint;
+                }
+                None => self.clear_session_state(state),
+            }
+            return Err(error);
         }
-        result
+        Ok(output)
     }
 
     /// Draft and verify one block. The target state remains tentative until
@@ -2325,6 +2975,10 @@ impl PipelineStage {
         inputs.push(anchor);
         inputs.extend_from_slice(&proposed);
         let target_started = Instant::now();
+        // Pre-grow preallocated F16 attention buffers before taking the
+        // checkpoint so the checkpoint clones the already-grown storage and
+        // never keeps all layers' old buffers alive during verification growth.
+        self.pregrow_preallocated_attention(state, inputs.len())?;
         let checkpoint = self.checkpoint_session_state(state)?;
         // After an image, text positions carry the prompt's M-RoPE delta, as
         // in scalar decode.
@@ -2344,6 +2998,7 @@ impl PipelineStage {
                 ForwardPass::Standard {
                     layer_ids: &layer_ids,
                     all_logits: true,
+                    retained_rows: None,
                 },
             )
         };
@@ -2393,6 +3048,8 @@ impl PipelineStage {
             accepted_drafts <= verification.proposed.len(),
             "cannot commit more DFlash tokens than were proposed"
         );
+        let proposed_tokens = verification.proposed.len();
+        let pass_elapsed = verification.draft_time + verification.target_started.elapsed();
         let replay_len = accepted_drafts + 1;
         let total_rows = verification.inputs.len();
         let discarded_rows = total_rows - replay_len;
@@ -2451,6 +3108,7 @@ impl PipelineStage {
                 .as_mut()
                 .context("session has no DFlash cache")?;
             draft.inject(cache, &captures, start_pos)?;
+            draft.observe_pass_timing(proposed_tokens, pass_elapsed);
             Ok(())
         })();
 
@@ -2474,6 +3132,85 @@ impl PipelineStage {
     pub fn clear_session_state(&mut self, state: &mut PipelineStageSessionState) {
         self.detach_decode_batch(state);
         state.clear();
+        self.kv_token_budget.mark_idle_release_pending();
+    }
+
+    /// Return device memory freed by finished requests, dropped sessions, or
+    /// pruned/cleared prompt-cache entries while no work runs.
+    ///
+    /// Metal frees a dropped tensor's pooled buffer only at the next queue
+    /// wait, encoder `addCompletedHandler` blocks release retained buffer
+    /// clones asynchronously after `waitUntilCompleted`, and deferred
+    /// residency-set removals commit only with the following command buffer.
+    /// Synchronizing, allowing async completion handlers to drain, and
+    /// committing the residency set releases that memory deterministically
+    /// without swallowing command-buffer errors. Call this only when the stage
+    /// is idle; it does nothing unless cache state was dropped since the
+    /// previous call.
+    pub fn release_idle_device_memory(&mut self) -> Result<()> {
+        if !self.kv_token_budget.take_idle_release_pending() {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            #[cfg(target_os = "macos")]
+            if let Ok(metal) = self.device.as_metal_device() {
+                // Wait #1: finish GPU work and sweep dropped buffers from
+                // Candle's pools, then drain idle global Metal scratch pools.
+                self.device.synchronize()?;
+                architectures::drain_metal_scratch_pools(&self.device);
+                // Yield so Metal's async completion handlers from the drained
+                // command buffers can drop their retained `Buffer` clones
+                // before the second sync sweeps any remaining pooled entries.
+                std::thread::yield_now();
+                // Wait #2: sweep any pool entries whose last reference just
+                // dropped in async completion handlers.
+                self.device.synchronize()?;
+                let mut settled = metal.device().current_allocated_size();
+                let start = Instant::now();
+                let deadline = start + Duration::from_millis(20);
+                let quiet_window = Duration::from_millis(2);
+                let mut last_change = start;
+                let mut drained_async = false;
+                loop {
+                    let now_alloc = metal.device().current_allocated_size();
+                    if now_alloc < settled {
+                        settled = now_alloc;
+                        drained_async = true;
+                        last_change = Instant::now();
+                    }
+                    let now = Instant::now();
+                    if now >= deadline || now.saturating_duration_since(last_change) >= quiet_window
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+                if drained_async {
+                    architectures::drain_metal_scratch_pools(&self.device);
+                    self.device.synchronize()?;
+                }
+                return Ok(());
+            }
+            #[cfg(feature = "cuda")]
+            if let Ok(cuda) = self.device.as_cuda_device() {
+                candle_core::cuda_backend::cudarc::driver::capture_window::trim_idle_pool(
+                    &cuda.cuda_stream(),
+                )
+                .map_err(|error| anyhow::anyhow!("trimming idle CUDA capture pool: {error}"))?;
+                return Ok(());
+            }
+            if self.device.is_metal() {
+                self.device.synchronize()?;
+                self.device.synchronize()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            // Preserve the pending flag so a subsequent recovery attempt does
+            // not skip cleanup, and propagate the real device error.
+            self.kv_token_budget.mark_idle_release_pending();
+        }
+        result
     }
 
     fn detach_decode_batch(&mut self, state: &mut PipelineStageSessionState) {
@@ -2628,20 +3365,54 @@ impl PipelineStage {
             }
         }
         anyhow::ensure!(!states.is_empty(), "decode batch cannot be empty");
-        // Batch packing can keep several lane allocations alive. Drop optional
-        // snapshots first if there is not room for the next batch allocation.
-        let additional = states
-            .iter()
-            .map(|state| state.kv_cache_lane_capacity_tokens.saturating_add(64))
-            .fold(0usize, usize::saturating_add)
-            .saturating_mul(states.len())
-            .saturating_add(states.iter().fold(0usize, |total, state| {
-                total.saturating_add(
-                    self.fixed_cache_budget_tokens()
-                        .saturating_sub(state.fixed_cache_allocation_tokens),
-                )
-            }));
-        self.release_prompt_cache_under_pressure(additional);
+        // Charge only the actual incremental attention slots this batched step
+        // may allocate (0 for independent per-lane caches that already have
+        // capacity; linear packed delta above current allocations for packed
+        // batch caches) so concurrent decode does not needlessly wipe RAM
+        // prompt snapshots on every tick.
+        let additional_attn = if self.arch.decode_batch_uses_packed_cache() {
+            let max_next_cap = states
+                .iter()
+                .map(|state| {
+                    let needed = state.kv_cache_tokens.saturating_add(1);
+                    self.predicted_allocation_for_cache(
+                        needed,
+                        false,
+                        state.kv_cache_lane_capacity_tokens,
+                        state.kv_cache_allocation_tokens,
+                    )
+                    .unwrap_or(needed)
+                })
+                .max()
+                .unwrap_or(0);
+            let packed_target = max_next_cap
+                .saturating_mul(states.len())
+                .saturating_mul(states.len());
+            let current_sum = states.iter().fold(0usize, |sum, state| {
+                sum.saturating_add(state.kv_cache_allocation_tokens)
+            });
+            packed_target.saturating_sub(current_sum)
+        } else {
+            states.iter().fold(0usize, |total, state| {
+                let needed = state.kv_cache_tokens.saturating_add(1);
+                let predicted = self
+                    .predicted_allocation_for_cache(
+                        needed,
+                        false,
+                        state.kv_cache_lane_capacity_tokens,
+                        state.kv_cache_allocation_tokens,
+                    )
+                    .unwrap_or(needed);
+                total.saturating_add(predicted.saturating_sub(state.kv_cache_allocation_tokens))
+            })
+        };
+        let additional_fixed = states.iter().fold(0usize, |total, state| {
+            total.saturating_add(
+                self.fixed_cache_budget_tokens()
+                    .saturating_sub(state.fixed_cache_allocation_tokens),
+            )
+        });
+        self.release_prompt_cache_under_pressure_for(additional_attn, additional_fixed);
         let positions = states
             .iter()
             .map(|state| state.next_position)
@@ -2660,11 +3431,15 @@ impl PipelineStage {
                 .all(|state| Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)),
             "decode batch contains a session from another pipeline stage"
         );
-        let previous_allocated = states.iter().try_fold(0usize, |total, state| {
+        let previous_attn_allocated = states.iter().try_fold(0usize, |total, state| {
             total
                 .checked_add(state.kv_cache_allocation_tokens)
-                .and_then(|total| total.checked_add(state.fixed_cache_allocation_tokens))
                 .ok_or_else(|| anyhow::anyhow!("decode batch KV allocation overflow"))
+        })?;
+        let previous_fixed_allocated = states.iter().try_fold(0usize, |total, state| {
+            total
+                .checked_add(state.fixed_cache_allocation_tokens)
+                .ok_or_else(|| anyhow::anyhow!("decode batch fixed allocation overflow"))
         })?;
         let fixed_per_state = self.fixed_cache_budget_tokens();
         let fixed_selected = fixed_per_state
@@ -2679,19 +3454,31 @@ impl PipelineStage {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("decode batch KV position overflow"))?;
-        if let Some(max) = self.max_total_kv_tokens {
+        let other_fixed_allocated = self
+            .kv_token_budget
+            .fixed_allocated()
+            .checked_sub(previous_fixed_allocated)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "aggregate fixed KV allocation accounting is smaller than the decode batch"
+                )
+            })?;
+        let total_fixed_after = other_fixed_allocated
+            .checked_add(fixed_selected)
+            .ok_or_else(|| anyhow::anyhow!("decode batch fixed state allocation overflow"))?;
+        if let Some(max_attn) = self.max_attention_allocation_slots_for_fixed(total_fixed_after)? {
             let required = self
                 .total_kv_cache_tokens()
                 .checked_add(states.len())
                 .ok_or_else(|| anyhow::anyhow!("aggregate KV cache length overflow"))?;
             anyhow::ensure!(
-                required <= max,
+                required <= max_attn,
                 "decode batch requires per-session KV eviction"
             );
 
-            let total_allocated = self.kv_token_budget.allocated();
+            let total_attn_allocated = self.kv_token_budget.attention_allocated();
             anyhow::ensure!(
-                total_allocated >= previous_allocated,
+                total_attn_allocated >= previous_attn_allocated,
                 "aggregate KV allocation accounting is smaller than the decode batch"
             );
             let target_selected = if self.arch.decode_batch_uses_packed_cache() {
@@ -2742,14 +3529,13 @@ impl PipelineStage {
                         .ok_or_else(|| anyhow::anyhow!("decode batch KV allocation overflow"))
                 })?
             };
-            let required_allocated = total_allocated
-                .checked_sub(previous_allocated)
+            let required_allocated = total_attn_allocated
+                .checked_sub(previous_attn_allocated)
                 .and_then(|other| other.checked_add(target_selected))
-                .and_then(|other| other.checked_add(fixed_selected))
                 .ok_or_else(|| anyhow::anyhow!("decode batch KV allocation overflow"))?;
             anyhow::ensure!(
-                required_allocated <= max,
-                "decode batch needs {required_allocated} resident KV slots but the limit is {max}; retry with scalar decode"
+                required_allocated <= max_attn,
+                "decode batch needs {required_allocated} resident KV slots but the limit is {max_attn}; retry with scalar decode"
             );
         }
         let cache_ids = states
@@ -2855,26 +3641,32 @@ impl PipelineStage {
                         return Err(error.context("could not measure decode batch KV allocation"));
                     }
                 };
-                let next_allocated =
-                    match measured
-                        .iter()
-                        .try_fold(fixed_selected, |total, (_, slots)| {
-                            total.checked_add(*slots).ok_or_else(|| {
-                                anyhow::anyhow!("decode batch KV allocation overflow")
-                            })
-                        }) {
+                let next_attn_allocated =
+                    match measured.iter().try_fold(0usize, |total, (_, slots)| {
+                        total
+                            .checked_add(*slots)
+                            .ok_or_else(|| anyhow::anyhow!("decode batch KV allocation overflow"))
+                    }) {
                         Ok(total) => total,
                         Err(error) => {
                             self.discard_decode_batch_states(states);
                             return Err(error);
                         }
                     };
-                if let Some(max) = self.max_total_kv_tokens {
+                let max_attn_after =
+                    match self.max_attention_allocation_slots_for_fixed(total_fixed_after) {
+                        Ok(max_attn) => max_attn,
+                        Err(error) => {
+                            self.discard_decode_batch_states(states);
+                            return Err(error);
+                        }
+                    };
+                if let Some(max_attn) = max_attn_after {
                     let required = match self
                         .kv_token_budget
-                        .allocated()
-                        .checked_sub(previous_allocated)
-                        .and_then(|other| other.checked_add(next_allocated))
+                        .attention_allocated()
+                        .checked_sub(previous_attn_allocated)
+                        .and_then(|other| other.checked_add(next_attn_allocated))
                     {
                         Some(required) => required,
                         None => {
@@ -2882,7 +3674,7 @@ impl PipelineStage {
                             anyhow::bail!("decode batch KV allocation overflow");
                         }
                     };
-                    if required > max {
+                    if required > max_attn {
                         self.discard_decode_batch_states(states);
                         anyhow::bail!(
                             "decode batch exceeded the resident KV allocation limit after execution"
@@ -2891,7 +3683,9 @@ impl PipelineStage {
                 }
                 self.kv_token_budget.add(states.len());
                 self.kv_token_budget
-                    .replace_allocated(previous_allocated, next_allocated);
+                    .replace_allocated(previous_attn_allocated, next_attn_allocated);
+                self.kv_token_budget
+                    .replace_fixed_allocated(previous_fixed_allocated, fixed_selected);
                 for ((state, position), (lane_capacity, allocation_tokens)) in
                     states.iter_mut().zip(&positions).zip(measured)
                 {
@@ -2932,16 +3726,40 @@ impl PipelineStage {
         }
     }
 
-    /// Clear all layer caches (KV cache, DeltaNet state, etc.).
+    /// Clear all layer caches (KV cache, DeltaNet state, etc.) and drop all
+    /// published RAM prompt-cache snapshots.
     pub fn clear_cache(&mut self) {
+        let had_prompt_cache = !self.prompt_cache.entries.is_empty();
         self.prompt_cache.entries.clear();
+        self.clear_active_cache();
+        if had_prompt_cache {
+            self.kv_token_budget.mark_idle_release_pending();
+        }
+    }
+
+    /// Clear the stage's active sequential layer cache (KV cache, DeltaNet
+    /// state, speculative state, etc.) while preserving published RAM prompt
+    /// snapshots in `prompt_cache`.
+    pub fn clear_active_cache(&mut self) {
+        let had_state = self.cache.iter().any(Option::is_some)
+            || self
+                .speculative_cache
+                .as_ref()
+                .is_some_and(|cache| cache.live_bytes() > 0)
+            || self.kv_cache_tokens > 0
+            || self.kv_cache_allocation_tokens > 0
+            || self.fixed_cache_allocation_tokens > 0;
         self.kv_token_budget.release(self.kv_cache_tokens);
-        self.kv_token_budget.release_allocated(
-            self.kv_cache_allocation_tokens + self.fixed_cache_allocation_tokens,
-        );
+        self.kv_token_budget
+            .release_allocated(self.kv_cache_allocation_tokens);
+        self.kv_token_budget
+            .release_fixed_allocated(self.fixed_cache_allocation_tokens);
         self.clear_cache_storage();
         if let Some(cache) = self.speculative_cache.as_mut() {
             cache.clear();
+        }
+        if had_state {
+            self.kv_token_budget.mark_idle_release_pending();
         }
         self.next_position = 0;
         self.mrope_decode_delta = None;
@@ -2965,7 +3783,7 @@ impl PipelineStage {
     pub fn validate_cached_prefix(&mut self, tokens: &[u32], requested: usize) -> usize {
         if requested == 0 {
             if self.next_position != 0 || self.kv_cache_tokens != 0 {
-                self.clear_cache();
+                self.clear_active_cache();
             }
             return 0;
         }
@@ -2987,7 +3805,7 @@ impl PipelineStage {
             recorded_tokens = self.cache_token_ids.len(),
             "rejecting unverified KV prefix; restarting with a cold prefill"
         );
-        self.clear_cache();
+        self.clear_active_cache();
         0
     }
 
@@ -3196,6 +4014,11 @@ impl PipelineStage {
         self.position
     }
 
+    /// Inclusive-start, exclusive-end layer range loaded on this stage.
+    pub fn layer_range(&self) -> LayerRange {
+        self.layer_range.clone()
+    }
+
     /// Model hidden-state width carried by this stage.
     pub fn hidden_dim(&self) -> usize {
         self.hidden_dim
@@ -3276,6 +4099,24 @@ impl PipelineStage {
         self.kv_bytes_per_token
     }
 
+    /// Prompt rows per prefill pass for a request with the GPU to itself,
+    /// as chosen by the architecture (see
+    /// [`architectures::ModelArchitecture::uncontended_prefill_chunk_tokens`]).
+    pub fn uncontended_prefill_chunk_tokens(&self) -> usize {
+        self.arch
+            .uncontended_prefill_chunk_tokens()
+            .clamp(1, DEFAULT_PREFILL_CHUNK_TOKENS)
+    }
+
+    /// Accelerator scratch one prefill pass of `rows` prompt rows needs on
+    /// this stage's device (see
+    /// [`architectures::ModelArchitecture::prefill_scratch_bytes_per_row`]).
+    pub fn prefill_scratch_bytes(&self, rows: usize) -> u64 {
+        u64::try_from(self.arch.prefill_scratch_bytes_per_row())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(rows).unwrap_or(u64::MAX))
+    }
+
     /// Per-slot budget multiplier used for cache admission, before the stage's
     /// additional copy reserve. This is not a measurement of peak residency.
     pub fn kv_budget_bytes_per_token(&self) -> u64 {
@@ -3320,7 +4161,8 @@ impl PipelineStage {
         self.kv_token_budget.allocated()
     }
 
-    /// Resident half of the configured KV headroom, after the copy reserve.
+    /// Resident portion of the configured KV headroom, after the copy-on-grow
+    /// and stage-wide verification rollback reserves.
     pub fn max_resident_kv_allocation_tokens(&self) -> Option<usize> {
         self.max_total_kv_tokens
     }
@@ -3341,21 +4183,45 @@ impl PipelineStage {
 
     /// Set total KV allocation headroom shared by the stage and all sessions.
     ///
-    /// Half remains available for resident KV and fixed request state. The other half is held
-    /// for copy-on-grow, compaction, and batch packing because those paths keep
-    /// old and new buffers live during one forward pass.
+    /// Fixed recurrent/draft request state and stage-wide speculative
+    /// verification rollback are deducted at 1x (never doubled by attention
+    /// copy-on-grow, except on full-checkpoint transactional architectures).
+    /// The remaining attention headroom holds a copy-on-grow reserve: 1/8
+    /// (12.5%) on Metal stages with non-packed exact private KV caches that
+    /// synchronize on rare per-layer growth, and 1/2 (50%) on packed-batch or
+    /// non-Metal stages.
     pub fn set_max_total_kv_tokens(&mut self, max: usize) -> Result<()> {
         anyhow::ensure!(
             max >= 2,
             "aggregate KV allocation headroom must hold at least two token slots"
         );
-        let resident_limit = max / 2;
+        let rollback = self.speculative_rollback_reserve_tokens();
         let retained = self.total_kv_cache_tokens();
-        let allocated = self.total_kv_cache_allocation_tokens();
+        let attn_allocated = self.kv_token_budget.attention_allocated();
+        let fixed_allocated = self.kv_token_budget.fixed_allocated();
+        let total_fixed = fixed_allocated
+            .checked_add(rollback)
+            .context("fixed request state reservation overflow")?;
+        let max_attn_for_live = if self.fixed_state_uses_copy_reserve() {
+            (max / 2).checked_sub(total_fixed)
+        } else {
+            max.checked_sub(total_fixed)
+                .map(|headroom| self.resident_attention_limit_for_headroom(headroom))
+        };
+        let Some(max_attn_for_live) = max_attn_for_live else {
+            anyhow::bail!(
+                "cannot set KV allocation headroom to {max} with {total_fixed} fixed request state slots reserved"
+            );
+        };
         anyhow::ensure!(
-            retained <= resident_limit && allocated <= resident_limit,
-            "cannot set resident KV allocation limit to {resident_limit} with {retained} tokens retained and {allocated} slots allocated"
+            retained <= max_attn_for_live && attn_allocated <= max_attn_for_live,
+            "cannot set resident KV allocation limit to {max_attn_for_live} with {retained} tokens retained and {attn_allocated} attention slots allocated"
         );
+        let resident_limit = if self.fixed_state_uses_copy_reserve() {
+            max / 2
+        } else {
+            self.resident_attention_limit_for_headroom(max.saturating_sub(rollback))
+        };
         self.max_total_kv_tokens = Some(resident_limit);
         self.max_total_kv_headroom_tokens = Some(max);
         self.configure_prompt_cache_headroom(resident_limit);
@@ -3622,7 +4488,7 @@ impl PipelineStage {
                 );
                 mrope_decode_delta = Some(positions.decode_delta(prompt_len)?);
             }
-            self.clear_cache();
+            self.clear_active_cache();
         }
 
         let text_context = if embedded_prompt.is_none() {
@@ -3823,7 +4689,7 @@ impl PipelineStage {
         if result.is_err() {
             // Earlier chunks may already have advanced the cache. Never
             // expose a partial prompt as reusable state after an error.
-            self.clear_cache();
+            self.clear_active_cache();
         }
         result
     }
@@ -3867,6 +4733,25 @@ mod session_state_tests {
         assert!(super::resolve_speculative_block_size(8, 8, Some(0)).is_err());
         assert!(super::resolve_speculative_block_size(8, 8, Some(usize::MAX)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn prefill_scratch_defaults_to_the_generic_runtime_reserve() {
+        // Architectures without a measured per-row cost withhold nothing
+        // beyond the generic reserve already charged at admission.
+        let stage = test_stage();
+        assert_eq!(stage.prefill_scratch_bytes(512), 0);
+        assert_eq!(stage.prefill_scratch_bytes(0), 0);
+    }
+
+    #[test]
+    fn qwen35_metal_uncontended_scratch_reserve_is_bounded() {
+        // The scratch reserve for one uncontended Metal pass must be positive
+        // and bounded so KV cache retains the majority of available headroom.
+        let reserve = crate::architectures::qwen35::PREFILL_SCRATCH_BYTES_PER_ROW
+            * crate::architectures::qwen35::METAL_UNCONTENDED_PREFILL_CHUNK_TOKENS;
+        assert!(reserve > 0);
+        assert!(reserve <= 1 << 30);
     }
 
     #[test]
@@ -4331,6 +5216,10 @@ mod session_state_tests {
         preallocated: bool,
     }
 
+    pub(crate) fn independent_batch_test_architecture() -> impl ModelArchitecture {
+        IndependentBatchCacheArchitecture { preallocated: true }
+    }
+
     impl ModelArchitecture for IndependentBatchCacheArchitecture {
         fn forward(
             &self,
@@ -4644,7 +5533,9 @@ mod session_state_tests {
             device: Device::Cpu,
             kv_bytes_per_token: 4,
             kv_budget_bytes_per_token: 4,
+            draft_kv_bytes_per_token: 0,
             fixed_cache_bytes: 0,
+            speculative_rollback_bytes: 0,
             next_position: 0,
             mrope_decode_delta: None,
             text_arithmetic: None,
@@ -4660,8 +5551,12 @@ mod session_state_tests {
             max_total_kv_tokens: None,
             max_total_kv_headroom_tokens: None,
             preallocated_kv_cache: false,
+            packed_q8_attention: false,
             decode_batch_caches: std::collections::HashMap::new(),
             prompt_cache: crate::prompt_cache::PromptCache::default(),
+            disk_model_fingerprint: None,
+            disk_draft_fingerprint: None,
+            layer_range: crate::LayerRange::solo(1),
             options: crate::EngineOptions::default(),
             #[cfg(feature = "cuda")]
             cuda_decode_graph: crate::cuda_graph::DecodeGraph::default(),
@@ -5268,7 +6163,9 @@ mod session_state_tests {
             broken_output: false,
         });
         stage.fixed_cache_bytes = 32;
-        stage.set_max_total_kv_tokens(34)?; // Seventeen resident slots.
+        // Fixed state (2 * 8 = 16 slots) is charged at 1x while attention (2 slots)
+        // holds a 1/2 copy reserve (4 headroom slots), requiring 20 total slots.
+        stage.set_max_total_kv_tokens(19)?;
         let input =
             || StageInput::activations(Tensor::zeros((1, 1), DType::F32, &Device::Cpu).unwrap());
         let mut first = stage.new_session_state();
@@ -5285,7 +6182,7 @@ mod session_state_tests {
         assert!(second.cache.iter().all(Option::is_none));
         assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
 
-        stage.set_max_total_kv_tokens(40)?;
+        stage.set_max_total_kv_tokens(24)?;
         stage.forward_pipeline_decode_batch_with_sessions(
             &mut [&mut first, &mut second],
             &[input(), input()],
@@ -6164,6 +7061,40 @@ mod session_state_tests {
         Ok(())
     }
 
+    #[test]
+    fn speculative_prefill_chunk_injection_error_invalidates_both_caches() -> Result<()> {
+        let (mut stage, calls) = speculative_boundary_stage(32, Some(32))?;
+        let mut state = stage.new_session_state();
+        stage.speculative_prefill_with_session(&mut state, StageInput::Tokens(vec![2, 1]), 2, 0)?;
+        assert!(stage.total_kv_cache_allocation_tokens() > 0);
+        // A chunk keeps no rollback checkpoint: an injection failure after
+        // the target pass drops both caches instead of leaving them apart.
+        stage.arch = Box::new(SpeculativeBoundaryArchitecture {
+            context_length: 32,
+            forwards: calls,
+            capture_width: 63,
+        });
+        let error = stage
+            .speculative_prefill_with_session(&mut state, StageInput::Tokens(vec![0, 1]), 2, 2)
+            .err()
+            .expect("bad captured feature must reject draft injection");
+        assert!(error.to_string().contains("feature shape"));
+        assert_eq!(state.next_position, 0);
+        assert_eq!(state.kv_cache_tokens, 0);
+        assert!(state.cache.iter().all(Option::is_none));
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        let draft = state.speculative_cache.as_ref().unwrap();
+        assert_eq!(draft.next_position(), 0);
+        assert_eq!(draft.live_bytes(), 0);
+        // The invalidated session refuses to resume mid-prompt.
+        assert!(
+            stage
+                .speculative_prefill_with_session(&mut state, StageInput::Tokens(vec![0]), 1, 2)
+                .is_err()
+        );
+        Ok(())
+    }
+
     fn boundary_params(max_tokens: usize) -> SamplingParams {
         SamplingParams {
             temperature: 0.8,
@@ -6256,7 +7187,13 @@ mod session_state_tests {
         let mut session =
             GenerationSession::new(&drafted, vec![2, 0, 0], boundary_params(4), vec![]);
         session.step(&mut drafted)?;
-        drafted.set_max_total_kv_tokens((drafted.total_kv_cache_allocation_tokens() + 1) * 2)?;
+        // Leave room for one additional scalar attention token (2 headroom slots)
+        // on top of current attention + 1x fixed state so a 2-token speculative
+        // verification falls back to scalar decode.
+        let headroom = (drafted.kv_token_budget.attention_allocated() + 1) * 2
+            + drafted.kv_token_budget.fixed_allocated()
+            + drafted.speculative_rollback_reserve_tokens();
+        drafted.set_max_total_kv_tokens(headroom)?;
         finish_boundary_session(&mut drafted, &mut session)?;
         assert_eq!(session.generated(), reference.generated());
         assert_eq!(session.speculative_stats().passes, 0);
@@ -6953,6 +7890,49 @@ mod session_state_tests {
         assert_eq!(stage.total_kv_cache_allocation_tokens(), 64);
         assert_eq!(stage.max_resident_kv_allocation_tokens(), Some(64));
         assert_eq!(stage.max_total_kv_allocation_headroom_tokens(), Some(128));
+    }
+
+    #[test]
+    fn rolling_decode_at_large_cap_amortizes_eviction_and_compaction() {
+        let mut stage = preallocated_test_stage();
+        // Resident cap = 1,024 slots (headroom = 2,048 on CPU 1/2 copy reserve).
+        stage.set_max_total_kv_tokens(2_048).unwrap();
+        let mut session = stage.new_session_state();
+        let prompt = (0..1_024).map(|i| (i % 256) as u32).collect::<Vec<u32>>();
+        stage
+            .forward_with_session(&mut session, StageInput::Tokens(prompt), 1_024, 0)
+            .unwrap();
+        assert_eq!(stage.session_kv_cache_tokens(&session), 1_024);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 1_024);
+
+        // Rolling 128 tokens past the 1,024-token cap should evict in amortized
+        // 64-token blocks (2 compactions across 128 tokens) rather than 128
+        // per-token compactions.
+        let mut evictions = 0usize;
+        let mut prev_tokens = stage.session_kv_cache_tokens(&session);
+        for step in 0..128 {
+            let pos = 1_024 + step;
+            stage
+                .forward_with_session(
+                    &mut session,
+                    StageInput::Tokens(vec![(pos % 256) as u32]),
+                    1,
+                    pos,
+                )
+                .unwrap();
+            let now_tokens = stage.session_kv_cache_tokens(&session);
+            if now_tokens <= prev_tokens {
+                evictions += 1;
+            }
+            prev_tokens = now_tokens;
+            assert_eq!(stage.session_next_position(&session), pos + 1);
+            assert_eq!(stage.total_kv_cache_allocation_tokens(), 1_024);
+            assert!(now_tokens <= 1_024);
+        }
+        assert_eq!(
+            evictions, 2,
+            "expected 2 amortized rolling compactions across 128 tokens at cap=1024, got {evictions}"
+        );
     }
 
     #[test]
@@ -7678,6 +8658,370 @@ mod session_state_tests {
         assert_eq!(seen[2].as_ref().unwrap().temporal(), &[4]);
         assert_eq!(seen[2].as_ref().unwrap().height(), &[4]);
         assert_eq!(seen[2].as_ref().unwrap().width(), &[4]);
+    }
+
+    #[test]
+    fn speculative_prefill_chunk_rejects_foreign_and_pre_mutation_errors_without_clearing()
+    -> Result<()> {
+        let (mut stage, _) = speculative_boundary_stage(32, Some(32))?;
+        let (mut foreign_stage, _) = speculative_boundary_stage(32, Some(32))?;
+        let mut foreign = foreign_stage.new_session_state();
+        foreign_stage.speculative_prefill_with_session(
+            &mut foreign,
+            StageInput::Tokens(vec![1, 2]),
+            2,
+            0,
+        )?;
+        let foreign_values = session_cached_values(&foreign);
+        let foreign_allocated = foreign_stage.total_kv_cache_allocation_tokens();
+        let foreign_draft_bytes = foreign.speculative_cache.as_ref().unwrap().live_bytes();
+
+        // Foreign stage rejection with seq_len > 1 must never clear foreign caches.
+        let err = stage
+            .speculative_prefill_with_session(&mut foreign, StageInput::Tokens(vec![0, 1]), 2, 2)
+            .err()
+            .expect("foreign session must be rejected");
+        assert!(err.to_string().contains("different pipeline stage"));
+        assert_eq!(foreign.next_position, 2);
+        assert_eq!(foreign.kv_cache_tokens, 2);
+        assert_eq!(session_cached_values(&foreign), foreign_values);
+        assert_eq!(
+            foreign.speculative_cache.as_ref().unwrap().next_position(),
+            2
+        );
+        assert_eq!(
+            foreign.speculative_cache.as_ref().unwrap().live_bytes(),
+            foreign_draft_bytes
+        );
+        assert_eq!(
+            foreign_stage.total_kv_cache_allocation_tokens(),
+            foreign_allocated
+        );
+
+        // Pre-mutation validation errors on own session (bad token ID, wrong
+        // start_pos, KV budget exceeded) with seq_len > 1 must preserve state.
+        let mut live = stage.new_session_state();
+        stage.speculative_prefill_with_session(&mut live, StageInput::Tokens(vec![2, 1]), 2, 0)?;
+        let live_values = session_cached_values(&live);
+        let live_allocated = stage.total_kv_cache_allocation_tokens();
+
+        // Invalid token ID outside vocab (vocab_size == 3).
+        assert!(
+            stage
+                .speculative_prefill_with_session(&mut live, StageInput::Tokens(vec![0, 99]), 2, 2)
+                .is_err()
+        );
+        assert_eq!(live.next_position, 2);
+        assert_eq!(live.kv_cache_tokens, 2);
+        assert_eq!(session_cached_values(&live), live_values);
+        assert_eq!(live.speculative_cache.as_ref().unwrap().next_position(), 2);
+
+        // Non-contiguous start_pos.
+        assert!(
+            stage
+                .speculative_prefill_with_session(&mut live, StageInput::Tokens(vec![0, 1]), 2, 5)
+                .is_err()
+        );
+        assert_eq!(live.next_position, 2);
+        assert_eq!(session_cached_values(&live), live_values);
+
+        // KV budget rejection before mutation: set tight max_kv_tokens = 1 so a
+        // 2-token chunk fails in required_eviction without touching live state.
+        stage.set_max_kv_tokens(1);
+        assert!(
+            stage
+                .speculative_prefill_with_session(&mut live, StageInput::Tokens(vec![0, 1]), 2, 2)
+                .is_err()
+        );
+        assert_eq!(live.next_position, 2);
+        assert_eq!(live.kv_cache_tokens, 2);
+        assert_eq!(session_cached_values(&live), live_values);
+        assert_eq!(live.speculative_cache.as_ref().unwrap().next_position(), 2);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), live_allocated);
+
+        stage.clear_session_state(&mut live);
+        foreign_stage.clear_session_state(&mut foreign);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        assert_eq!(foreign_stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_release_pending_marks_all_cache_drop_and_prompt_cache_paths() -> Result<()> {
+        let mut stage = test_stage();
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+
+        // Dropping an untouched session does not mark idle release pending.
+        let unused = stage.new_session_state();
+        drop(unused);
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+
+        // Dropping a populated session marks idle release pending.
+        let mut session = stage.new_session_state();
+        stage.forward_with_session(&mut session, StageInput::Tokens(vec![1, 2]), 2, 0)?;
+        drop(session);
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+
+        // clear_cache marks idle release pending when state was held.
+        stage.forward(StageInput::Tokens(vec![1]), 1, 0)?;
+        stage.clear_cache();
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+
+        // prune_prompt_cache marks idle release pending when entries expire.
+        let scope = "reserved:idle-test";
+        assert!(stage.register_reserved_prompt_scope(scope.into()));
+        let mut g = GenerationSession::new(
+            &stage,
+            vec![0, 1],
+            SamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            },
+            vec![],
+        );
+        g.enable_prompt_cache("owner".into());
+        g.step(&mut stage)?;
+        g.publish_prompt_cache(&mut stage);
+        g.discard_cache(&mut stage);
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+        for entry in &mut stage.prompt_cache.entries {
+            entry.last_used -= Duration::from_secs(3600);
+        }
+        stage.prune_prompt_cache();
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+
+        // clear_prompt_cache marks idle release pending.
+        let mut g2 = GenerationSession::new(
+            &stage,
+            vec![0, 1],
+            SamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            },
+            vec![],
+        );
+        g2.enable_prompt_cache("owner".into());
+        g2.step(&mut stage)?;
+        g2.publish_prompt_cache(&mut stage);
+        g2.discard_cache(&mut stage);
+        stage.release_idle_device_memory()?;
+        stage.clear_prompt_cache();
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+
+        // revoke_reserved_prompt_scope marks idle release pending.
+        let mut g3 = GenerationSession::new(
+            &stage,
+            vec![0, 1],
+            SamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            },
+            vec![],
+        );
+        g3.enable_prompt_cache(scope.into());
+        g3.step(&mut stage)?;
+        g3.publish_prompt_cache(&mut stage);
+        g3.discard_cache(&mut stage);
+        stage.release_idle_device_memory()?;
+        stage.revoke_reserved_prompt_scope(scope);
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn release_idle_device_memory_reclaims_metal_session_buffers() -> Result<()> {
+        if crate::test_in_subprocess(concat!(
+            module_path!(),
+            "::release_idle_device_memory_reclaims_metal_session_buffers"
+        )) {
+            return Ok(());
+        }
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let mut stage = preallocated_test_stage();
+        stage.device = device.clone();
+        stage.kv_token_budget.mark_idle_release_pending();
+        stage.release_idle_device_memory()?;
+        let baseline = device.as_metal_device()?.device().current_allocated_size();
+
+        let mut session = stage.new_session_state();
+        // Store a non-trivial pooled + exact private Metal buffer in the session
+        // and run a compute op so encoder completion handlers also retain them.
+        let k = Tensor::ones((1, 4, 256, 256), DType::F16, &device)?;
+        let v = Tensor::ones((1, 4, 256, 256), DType::F16, &device)?;
+        drop((&k + &v)?);
+        session.cache[0] = Some(LayerCache::Attention(KvCache::PreallocatedF16(
+            super::architectures::PreallocatedKvCache::from_f16(k, v)?,
+        )));
+        session.kv_cache_tokens = 256;
+        session.kv_cache_allocation_tokens = 256;
+        session.kv_token_budget.add(256);
+        session.kv_token_budget.add_allocated(256);
+        device.synchronize()?;
+        let peak = device.as_metal_device()?.device().current_allocated_size();
+        assert!(peak > baseline);
+
+        drop(session);
+        assert!(stage.kv_token_budget.is_idle_release_pending());
+        stage.release_idle_device_memory()?;
+        assert!(!stage.kv_token_budget.is_idle_release_pending());
+        let idle = device.as_metal_device()?.device().current_allocated_size();
+        assert!(
+            idle <= baseline,
+            "idle Metal allocation ({idle}) should return to baseline ({baseline}); peak was {peak}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_state_not_halved_and_speculative_rollback_charged_once_per_stage() -> Result<()> {
+        let (mut stage, _) = speculative_boundary_stage(64, Some(64))?;
+        // 1 KiB/tok budget: per-session fixed = 10 slots, stage rollback = 20 slots.
+        stage.kv_budget_bytes_per_token = 1024;
+        stage.fixed_cache_bytes = 10 * 1024;
+        stage.speculative_rollback_bytes = 20 * 1024;
+        // Total headroom = 60 slots:
+        // - 1x rollback = 20 (stage-wide, NOT per-session)
+        // - 2x sessions fixed = 20 (charged at 1x, NOT halved)
+        // - remaining attention headroom = 20 -> 10 resident attention slots (1/2 on CPU).
+        stage.set_max_total_kv_tokens(60)?;
+        assert_eq!(stage.speculative_rollback_reserve_tokens(), 20);
+        assert_eq!(stage.max_resident_kv_allocation_tokens(), Some(20));
+
+        let mut a = stage.new_session_state();
+        let mut b = stage.new_session_state();
+        stage.forward_with_session(&mut a, StageInput::Tokens(vec![0; 5]), 5, 0)?;
+        stage.forward_with_session(&mut b, StageInput::Tokens(vec![1; 5]), 5, 0)?;
+        assert_eq!(stage.kv_token_budget.attention_allocated(), 10);
+        assert_eq!(stage.kv_token_budget.fixed_allocated(), 20);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 30);
+
+        // Adding a 3rd session needs +10 fixed (remaining attn headroom 10 -> max 5 < 10 live).
+        let mut c = stage.new_session_state();
+        assert!(
+            stage
+                .forward_with_session(&mut c, StageInput::Tokens(vec![2]), 1, 0)
+                .is_err()
+        );
+
+        // When the stage cannot run shared verification, toggling
+        // shared_verification must NOT waste 4x rollback reservation.
+        let mut shared = stage.options().clone();
+        shared.speculative.shared_verification = true;
+        assert!(!stage.supports_speculative_batch());
+        stage.set_options(shared.clone())?;
+        assert_eq!(stage.speculative_rollback_reserve_tokens(), 20);
+        let mut reset = stage.options().clone();
+        reset.speculative.shared_verification = false;
+        stage.set_options(reset)?;
+
+        // When the stage DOES support shared verification (8-token block +
+        // architecture support), enabling shared_verification charges 4x
+        // rollback (80 > 60) and must be rejected while keeping previous options.
+        struct SharedVerifyCapableArch(Box<dyn crate::architectures::ModelArchitecture>);
+        impl crate::architectures::ModelArchitecture for SharedVerifyCapableArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                self.0.forward(input, cache, seq_len, start_pos)
+            }
+            fn embed_tokens(&self, tokens: &[u32]) -> Result<Tensor> {
+                self.0.embed_tokens(tokens)
+            }
+            fn family(&self) -> &str {
+                self.0.family()
+            }
+            fn hidden_dim(&self) -> usize {
+                self.0.hidden_dim()
+            }
+            fn layer_count(&self) -> usize {
+                self.0.layer_count()
+            }
+            fn vocab_size(&self) -> usize {
+                self.0.vocab_size()
+            }
+            fn supports_speculative_batch(&self) -> bool {
+                true
+            }
+        }
+        let prev_arch = std::mem::replace(
+            &mut stage.arch,
+            Box::new(IndependentBatchCacheArchitecture { preallocated: true }),
+        );
+        stage.arch = Box::new(SharedVerifyCapableArch(prev_arch));
+        let draft8: crate::architectures::speculative_draft::SpeculativeDraft =
+            crate::architectures::dflash2::DFlash2Draft::test_zero_draft(8, 64)?.into();
+        stage.speculative = Some(draft8);
+        assert!(stage.set_options(shared).is_err());
+        assert!(!stage.options().speculative.shared_verification);
+
+        stage.clear_session_state(&mut a);
+        stage.clear_session_state(&mut b);
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_non_packed_stage_uses_one_eighth_copy_reserve_and_packed_keeps_half() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        // Packed-batch Metal stage keeps the 1/2 copy reserve.
+        let mut packed = preallocated_test_stage();
+        packed.device = device.clone();
+        packed.set_max_total_kv_tokens(1_000)?;
+        assert_eq!(packed.max_resident_kv_allocation_tokens(), Some(500));
+
+        // Non-packed Metal stage with preallocated exact private KV uses 1/8 copy reserve.
+        let mut independent = preallocated_test_stage();
+        independent.device = device;
+        independent.arch = Box::new(IndependentBatchCacheArchitecture { preallocated: true });
+        independent.kv_budget_bytes_per_token = 65_536;
+        // Hybrid recurrent + draft geometry:
+        //   per-session fixed = 151.5 MiB + 39.84 MiB = 200,636,416 B (3,062 slots)
+        //   stage rollback    = 184.57 MiB            = 193,536,000 B (2,954 slots)
+        //   headroom          = 46,270 slots
+        independent.fixed_cache_bytes = 200_636_416;
+        independent.speculative_rollback_bytes = 193_536_000;
+        let draft: crate::architectures::speculative_draft::SpeculativeDraft =
+            crate::architectures::dflash2::DFlash2Draft::test_zero_draft(8, 2048)?.into();
+        independent.speculative = Some(draft);
+        independent.set_max_total_kv_tokens(46_270)?;
+
+        // Stage resident limit: (46,270 - 2,954) * 7 / 8 = 37,901 slots.
+        assert_eq!(independent.speculative_rollback_reserve_tokens(), 2_954);
+        assert_eq!(
+            independent.max_resident_kv_allocation_tokens(),
+            Some(43_316 - 43_316usize.div_ceil(8))
+        );
+        // 1x session: 46,270 - 2,954 - 3,062 = 40,254 attn headroom -> 35,222 usable attention slots.
+        assert_eq!(
+            independent.max_attention_allocation_slots_for_fixed(3_062)?,
+            Some(40_254 - 40_254usize.div_ceil(8))
+        );
+        // 2x sessions: 46,270 - 2,954 - 6,124 = 37,192 attn headroom -> 32,543 usable attention slots.
+        assert_eq!(
+            independent.max_attention_allocation_slots_for_fixed(6_124)?,
+            Some(37_192 - 37_192usize.div_ceil(8))
+        );
+        Ok(())
     }
 }
 

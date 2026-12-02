@@ -17,8 +17,16 @@
 //! DINF_ALLOW_APPROXIMATE_SPECULATIVE=1 is also set, which this example turns
 //! into `SpeculativeOptions::allow_approximate`.
 //!
+//! DINF_BENCH_KV_QUANT=8 loads the stage with 8-bit quantized KV instead of
+//! F16; the load line reports the bytes a cached token is then charged.
+//!
+//! DINF_BENCH_MAX_KV=SLOTS sets the stage's shared KV token budget
+//! (`set_max_total_kv_tokens`).
+//!
 //! DINF_BENCH_MEM=1 prints the Metal allocation (`currentAllocatedSize`)
-//! after load, warm-up, each prefill and each decode.
+//! and process footprint after load, warm-up, each prefill and each decode,
+//! and once idle after the request's cache is released. `interval_max` is
+//! the largest footprint since the previous line.
 //!
 //! DINF_PROFILE_LAYERS=1 turns on layer profiling and prints the Qwen3.5
 //! layer profile for prefill and decode.
@@ -46,25 +54,36 @@ fn report_memory(device: &Device, phase: &str) {
     #[cfg(target_os = "macos")]
     if let Ok(metal) = device.as_metal_device() {
         let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-        // SAFETY: proc_pid_rusage fills the caller's rusage_info_v2.
+        unsafe extern "C" {
+            fn proc_reset_footprint_interval(pid: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: proc_pid_rusage fills the caller's rusage_info_v4 and
+        // proc_reset_footprint_interval resets only the caller's interval peak.
         let footprint = unsafe {
             let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            let pid = libc::getpid();
             let ok = libc::proc_pid_rusage(
-                libc::getpid(),
+                pid,
                 libc::RUSAGE_INFO_V4,
                 (&mut info as *mut libc::rusage_info_v4).cast(),
             ) == 0;
+            if ok {
+                let _ = proc_reset_footprint_interval(pid);
+            }
             ok.then_some((
                 info.ri_phys_footprint as usize,
                 info.ri_lifetime_max_phys_footprint as usize,
+                info.ri_interval_max_phys_footprint as usize,
             ))
         };
-        let (footprint, max_footprint) = footprint.unwrap_or((0, 0));
+        let (footprint, max_footprint, interval_max) = footprint.unwrap_or((0, 0, 0));
+        // `interval_max` is the largest footprint since the previous report.
         eprintln!(
-            "mem {phase}: metal_allocated={:.0} MiB footprint={:.0} MiB max_footprint={:.0} MiB recommended_max={:.0} MiB",
+            "mem {phase}: metal_allocated={:.0} MiB footprint={:.0} MiB max_footprint={:.0} MiB interval_max={:.0} MiB recommended_max={:.0} MiB",
             mib(metal.device().current_allocated_size()),
             mib(footprint),
             mib(max_footprint),
+            mib(interval_max),
             mib(metal.device().recommended_max_working_set_size())
         );
     }
@@ -162,12 +181,17 @@ fn main() -> Result<()> {
         eprintln!("--- prompt ---\n{}\n--- end ---", tokenizer.decode(&prompt));
     }
 
+    // DINF_BENCH_KV_QUANT=BITS quantizes the KV cache; unset keeps F16.
+    let kv_quant_bits = std::env::var("DINF_BENCH_KV_QUANT")
+        .ok()
+        .map(|bits| bits.parse::<u8>().context("invalid DINF_BENCH_KV_QUANT"))
+        .transpose()?;
     let load = Instant::now();
     let mut stage = PipelineStage::from_gguf(
         &path,
         LayerRange::try_solo(metadata.num_layers)?,
         &device,
-        None,
+        kv_quant_bits,
     )?;
     if let Some(draft) = &draft {
         stage.attach_speculative_draft(draft)?;
@@ -194,8 +218,18 @@ fn main() -> Result<()> {
         options.cuda_graph_decode = false;
         stage.set_options(options)?;
     }
+    // DINF_BENCH_MAX_KV=SLOTS sets the stage's shared KV allocation budget
+    // (`set_max_total_kv_tokens`).
+    if let Some(max_kv) = std::env::var_os("DINF_BENCH_MAX_KV") {
+        stage.set_max_total_kv_tokens(max_kv.to_str().context("max kv")?.parse()?)?;
+    }
     device.synchronize()?;
-    eprintln!("load {:.1}s", load.elapsed().as_secs_f64());
+    eprintln!(
+        "load {:.1}s kv_quant_bits={kv_quant_bits:?} kv_bytes_per_token={} kv_budget_bytes_per_token={}",
+        load.elapsed().as_secs_f64(),
+        stage.kv_bytes_per_token(),
+        stage.kv_budget_bytes_per_token()
+    );
     report_memory(&device, "load");
 
     // DINF_BENCH_TEMPERATURE overrides the temperature either way.
@@ -344,6 +378,9 @@ fn main() -> Result<()> {
             );
         }
         session.discard_cache(&mut stage);
+        // A worker returns finished requests' buffers while it waits idle.
+        stage.release_idle_device_memory()?;
+        report_memory(&device, "idle");
         pp.push(prompt_tokens as f64 / prefill);
         tg.push((decode_tokens - 1) as f64 / decode);
         eprintln!(

@@ -719,8 +719,7 @@ fn serves(gate_up: &Bank<'_>, down: &Bank<'_>, device: &candle_core::MetalDevice
             .iter()
             .all(|g| bank.in_dim.is_multiple_of(block.max(g.k)))
     };
-    std::env::var_os("DINF_RAW_MOE_UNSORTED").is_none()
-        && super::raw_experts_metal::uses_metal4(device)
+    super::raw_experts_metal::uses_metal4(device)
         && gate_up.experts == down.experts
         && gate_up.experts > 0
         && gate_up.out_dim == 2 * down.in_dim
@@ -809,6 +808,28 @@ impl Scratch {
         let buffer = super::raw_experts_metal::exact_buffer(device, bytes)?;
         self.buffers[slot] = Some((buffer.clone(), bytes));
         Ok(buffer)
+    }
+}
+
+/// Release idle MoE prompt scratch buffers (~257 MiB at 2048-token chunks) for
+/// `device`. Call only after `device.synchronize()`.
+pub(crate) fn drain_scratch(device: &candle_core::MetalDevice) {
+    let Some(map) = SCRATCH.get() else {
+        return;
+    };
+    let entry = {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&device.id()).cloned()
+    };
+    if let Some(scratch) = entry {
+        let mut scratch = scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &mut scratch.buffers {
+            if let Some((buf, _)) = slot
+                && Arc::strong_count(buf) == 1
+            {
+                *slot = None;
+            }
+        }
     }
 }
 

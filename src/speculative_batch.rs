@@ -177,7 +177,7 @@ impl PipelineStage {
         rows: usize,
     ) -> Result<()> {
         anyhow::ensure!(
-            (2..=4).contains(&states.len())
+            (2..=crate::MAX_SHARED_VERIFICATION_LANES).contains(&states.len())
                 && states.len() == anchors.len()
                 && rows == 8
                 && anchors.iter().all(|&t| (t as usize) < self.vocab_size),

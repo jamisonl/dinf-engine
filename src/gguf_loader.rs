@@ -3652,18 +3652,34 @@ pub(crate) mod tensor_source {
         }
         #[cfg(windows)]
         {
+            use std::io::{Seek, SeekFrom};
+            use std::sync::Mutex;
+            // `FileExt::seek_read` mutates the OS file cursor on `Arc<File>`.
+            // Serialize Windows offset reads and restore the prior cursor so
+            // concurrent/sequential readers on the same handle never collide.
+            static WINDOWS_READ_LOCK: Mutex<()> = Mutex::new(());
+            let _guard = WINDOWS_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handle = file;
+            let cursor = handle.stream_position()?;
             let mut done = 0usize;
-            while done < buf.len() {
-                let n = std::os::windows::fs::FileExt::seek_read(
+            let result = loop {
+                if done == buf.len() {
+                    break Ok(());
+                }
+                match std::os::windows::fs::FileExt::seek_read(
                     file,
                     &mut buf[done..],
                     offset + done as u64,
-                )?;
-                if n == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                ) {
+                    Ok(0) => break Err(std::io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => done += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => break Err(error),
                 }
-                done += n;
-            }
+            };
+            let restore = handle.seek(SeekFrom::Start(cursor));
+            result?;
+            restore?;
             Ok(())
         }
     }

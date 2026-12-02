@@ -12,8 +12,8 @@ pub(crate) use super::dspark::{DSparkCache, DSparkDraft, DraftProposal, DraftSam
 
 /// A loaded drafter: DFlash 2 (Qwen targets) or DSpark (Inkling 2 Mini).
 pub(crate) enum SpeculativeDraft {
-    DFlash2(DFlash2Draft),
-    DSpark(DSparkDraft),
+    DFlash2(Box<DFlash2Draft>),
+    DSpark(Box<DSparkDraft>),
 }
 
 /// Per-request drafter state, matching its [`SpeculativeDraft`].
@@ -25,7 +25,7 @@ pub(crate) enum SpeculativeCache {
 
 impl From<DFlash2Draft> for SpeculativeDraft {
     fn from(draft: DFlash2Draft) -> Self {
-        Self::DFlash2(draft)
+        Self::DFlash2(Box::new(draft))
     }
 }
 
@@ -43,20 +43,29 @@ impl SpeculativeDraft {
         let content = gguf_file::Content::read(&mut file)
             .with_context(|| format!("failed to parse draft GGUF: {}", path.display()))?;
         if super::dspark::is_dspark(&content) {
-            return Ok(Self::DSpark(DSparkDraft::from_gguf(path, device, target)?));
+            return Ok(Self::DSpark(Box::new(DSparkDraft::from_gguf(
+                path, device, target,
+            )?)));
         }
         let shared = target
             .speculative_shared_weights()
             .ok_or_else(|| anyhow::anyhow!("{} cannot host a DFlash 2 draft", target.family()))?;
-        Ok(Self::DFlash2(DFlash2Draft::from_gguf(
+        Ok(Self::DFlash2(Box::new(DFlash2Draft::from_gguf(
             path, device, shared,
-        )?))
+        )?)))
     }
 
     pub(crate) fn target_layers(&self) -> &[usize] {
         match self {
             Self::DFlash2(draft) => draft.target_layers(),
             Self::DSpark(draft) => draft.target_layers(),
+        }
+    }
+
+    pub(crate) fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
+        match self {
+            Self::DFlash2(draft) => draft.rolling_evicted_kv_mask(),
+            Self::DSpark(draft) => draft.rolling_evicted_kv_mask(),
         }
     }
 
@@ -125,6 +134,14 @@ impl SpeculativeDraft {
         }
     }
 
+    /// Per-token KV bytes for any unbounded full-attention layers in the draft.
+    pub(crate) fn full_layer_bytes_per_token(&self) -> usize {
+        match self {
+            Self::DFlash2(_) => 0,
+            Self::DSpark(draft) => draft.full_layer_bytes_per_token(),
+        }
+    }
+
     pub(crate) fn new_cache(&self) -> SpeculativeCache {
         match self {
             Self::DFlash2(draft) => SpeculativeCache::DFlash2(draft.new_cache()),
@@ -147,6 +164,42 @@ impl SpeculativeDraft {
                 draft.inject(cache, features, start_pos)
             }
             _ => anyhow::bail!("draft cache belongs to another drafter"),
+        }
+    }
+
+    /// Newest rows of a multi-row target pass the drafter keeps, when it can
+    /// take only those rows through [`Self::inject_tail`].
+    pub(crate) fn retained_past(&self) -> Option<usize> {
+        match self {
+            Self::DFlash2(draft) => Some(draft.retained_past()),
+            Self::DSpark(_) => None,
+        }
+    }
+
+    /// [`Self::inject`] for a `seq_len`-row pass whose `features` may hold
+    /// only the newest [`Self::retained_past`] rows.
+    pub(crate) fn inject_tail(
+        &self,
+        cache: &mut SpeculativeCache,
+        features: &[Tensor],
+        start_pos: usize,
+        seq_len: usize,
+    ) -> Result<()> {
+        match (self, cache) {
+            (Self::DFlash2(draft), SpeculativeCache::DFlash2(cache)) => {
+                draft.inject_tail(cache, features, start_pos, seq_len)
+            }
+            (this, cache) => {
+                anyhow::ensure!(
+                    features
+                        .first()
+                        .map(|feature| feature.dim(0))
+                        .transpose()?
+                        .is_none_or(|rows| rows == seq_len),
+                    "this drafter needs every row of the target pass"
+                );
+                this.inject(cache, features, start_pos)
+            }
         }
     }
 
@@ -185,6 +238,16 @@ impl SpeculativeDraft {
                 draft.draft_with_sampling(cache, anchor, start_pos, block_size, target, sampling)
             }
             _ => anyhow::bail!("draft cache belongs to another drafter"),
+        }
+    }
+
+    pub(crate) fn observe_pass_timing(
+        &self,
+        proposed_tokens: usize,
+        pass_elapsed: std::time::Duration,
+    ) {
+        if let Self::DSpark(draft) = self {
+            draft.observe_pass_timing(proposed_tokens, pass_elapsed);
         }
     }
 }

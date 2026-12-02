@@ -317,7 +317,7 @@ kernel void dinf_scalar_q6k_r2_sg2(
         FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
             if (first_row + row < out_dim) {
                 device const block_q6_K *weight =
-                    weights + (first_row + row) * blocks_per_row + block_index;
+                    weights + ulong(first_row + row) * ulong(blocks_per_row) + ulong(block_index);
                 device const uchar *low1 = weight->ql + low_offset;
                 device const uchar *low2 = low1 + 32;
                 device const uchar *high = weight->qh + high_offset;
@@ -392,7 +392,7 @@ kernel void dinf_scalar_q6k_residual_r2_sg2(
         FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
             if (first_row + row < out_dim) {
                 device const block_q6_K *weight =
-                    weights + (first_row + row) * blocks_per_row + block_index;
+                    weights + ulong(first_row + row) * ulong(blocks_per_row) + ulong(block_index);
                 device const uchar *low1 = weight->ql + low_offset;
                 device const uchar *low2 = low1 + 32;
                 device const uchar *high = weight->qh + high_offset;
@@ -454,7 +454,7 @@ kernel void dinf_scalar_q8_0_residual_r4_sg2(
         FOR_UNROLL (ushort row = 0; row < output_rows; ++row) {
             if (first_row + row < out_dim) {
                 device const block_q8_0 *weight =
-                    weights + (first_row + row) * blocks_per_row + block;
+                    weights + ulong(first_row + row) * ulong(blocks_per_row) + ulong(block);
                 device const int8_t *quants = weight->qs + quant_offset;
                 float block_sum = 0.0f;
                 FOR_UNROLL (ushort index = 0; index < values_per_lane; ++index) {
@@ -521,7 +521,7 @@ kernel void dinf_scalar_q6k_swiglu_r2_sg2(
                 FOR_UNROLL (ushort projection = 0; projection < 2; ++projection) {
                     const uint weight_row = output_row + projection * intermediate_dim;
                     device const block_q6_K *weight =
-                        weights + weight_row * blocks_per_row + block_index;
+                        weights + ulong(weight_row) * ulong(blocks_per_row) + ulong(block_index);
                     device const uchar *low1 = weight->ql + low_offset;
                     device const uchar *low2 = low1 + 32;
                     device const uchar *high = weight->qh + high_offset;
@@ -634,7 +634,7 @@ kernel void dinf_tensor_qmatmul(
                 const int shared_base = step * tile_rows * tile_k + row * tile_k;
                 if (row_start + row < int(out_dim)) {
                     device const block_q *row_ptr =
-                        (device const block_q *)(weights + weight_row_bytes * (row_start + row));
+                        (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row_start + row));
                     half4x4 low, high;
                     dequantize_pair(row_ptr + k_pos / (16 * nl), (k_pos / 16) % nl, low, high);
                     FOR_UNROLL (short i = 0; i < 16; ++i) {
@@ -655,7 +655,7 @@ kernel void dinf_tensor_qmatmul(
                     const int block_index = k_pos / (16 * nl);
                     const short il = (k_pos / 16) % nl;
                     device const block_q *row_ptr =
-                        (device const block_q *)(weights + weight_row_bytes * (row_start + row));
+                        (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row_start + row));
                     half4x4 values;
                     dequantize(row_ptr + block_index, il, values);
                     FOR_UNROLL (short i = 0; i < 16; ++i) {
@@ -759,7 +759,7 @@ kernel void dinf_tensor_qmatmul_half_input(
     const int row = thread_index / k_chunks;
     const int k_chunk = thread_index % k_chunks;
     device const block_q *row_ptr =
-        (device const block_q *)(weights + weight_row_bytes * (row_start + row));
+        (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row_start + row));
     for (int loop_k = 0; loop_k < int(k_dim); loop_k += tile_k) {
         const int k_pos = loop_k + k_chunk * 16;
         const int shared_base = row * tile_k + k_chunk * 16;
@@ -842,7 +842,7 @@ kernel void dinf_tensor_qmatmul_verify_ksplit(
             const int row = row_start + int(output_row);
             if (row < int(out_dim)) {
                 device const block_q *row_ptr =
-                    (device const block_q *)(weights + weight_row_bytes * row);
+                    (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row));
                 dequantize(row_ptr + block_index, il, quantized[output_row]);
             } else {
                 FOR_UNROLL (short k = 0; k < chunk_width; ++k) {
@@ -934,7 +934,7 @@ kernel void dinf_tensor_qmatmul_verify_msg(
             const int row = row_start + int(output_row);
             if (row < int(out_dim)) {
                 device const block_q *row_ptr =
-                    (device const block_q *)(weights + weight_row_bytes * row);
+                    (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row));
                 dequantize(row_ptr + block_index, il, quantized[output_row]);
             } else {
                 FOR_UNROLL (short k = 0; k < chunk_width; ++k) {
@@ -1053,7 +1053,7 @@ kernel void dinf_tensor_qmatmul_ksplit(
             const int block_index = loop_k / (tile_k * int(nl));
             const short il = short((loop_k / tile_k) % int(nl));
             device const block_q *row_ptr =
-                (device const block_q *)(weights + weight_row_bytes * (row_start + row));
+                (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row_start + row));
             half4x4 values;
             dequantize(row_ptr + block_index, il, values);
             FOR_UNROLL (short i = 0; i < tile_k; ++i) {
@@ -1167,7 +1167,7 @@ kernel void dinf_tensor_qmatmul_ksplit_k32(
             const int block_index = loop_k / (16 * int(nl));
             const short il = short((loop_k / 16) % int(nl));
             device const block_q *row_ptr =
-                (device const block_q *)(weights + weight_row_bytes * (row_start + row));
+                (device const block_q *)(weights + ulong(weight_row_bytes) * ulong(row_start + row));
             half4x4 low;
             half4x4 high;
             dequantize_pair(row_ptr + block_index, il, low, high);
@@ -1280,7 +1280,7 @@ kernel void dinf_tensor_qmatmul_q4k_ksplit_k64(
         const int row = int(lane);
         const bool valid_row = row_start + row < int(out_dim);
         device const block_q4_K *row_ptr = (device const block_q4_K *)(
-            weights + weight_row_bytes * uint(valid_row ? row_start + row : 0));
+            weights + ulong(weight_row_bytes) * ulong(valid_row ? row_start + row : 0));
         threadgroup half4 *tile_row =
             (threadgroup half4 *)(weight_tiles[simdgroup_index] + row * tile_k);
         if (valid_row) {
@@ -1558,10 +1558,6 @@ pub(super) fn preferred_speculative_block_size(device: &Device, maximum: usize) 
     } else {
         Ok(maximum)
     }
-}
-
-pub(super) fn uses_pre_m5_speculative_policy(device: &Device) -> Result<bool> {
-    uses_pre_m5_decode_profile(device)
 }
 
 fn q4k_verify_kernel_name(tokens: usize, msg: bool) -> Option<&'static str> {

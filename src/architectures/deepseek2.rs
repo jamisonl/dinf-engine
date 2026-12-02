@@ -1140,6 +1140,9 @@ impl DeepSeek2Stage {
         };
 
         for (i, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(i);
+            }
             let profile = layer_profile_enabled();
             if profile {
                 PROFILE_CALLS.fetch_add(1, Ordering::Relaxed);

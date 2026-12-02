@@ -32,7 +32,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use candle_core::quantized::{QTensor, gguf_file};
@@ -105,6 +106,8 @@ impl Clone for DSparkCache {
     }
 }
 
+pub(crate) type ExportedDSparkTensors = (usize, Vec<Option<(Tensor, Tensor)>>, Option<Tensor>);
+
 impl DSparkCache {
     pub(crate) fn fork(&self) -> Result<Self> {
         Ok(Self {
@@ -133,9 +136,7 @@ impl DSparkCache {
     }
 
     /// Exports live K/V and `f_rnn` tensors for disk persistence.
-    pub(crate) fn export_tensors(
-        &self,
-    ) -> Result<(usize, Vec<Option<(Tensor, Tensor)>>, Option<Tensor>)> {
+    pub(crate) fn export_tensors(&self) -> Result<ExportedDSparkTensors> {
         let layers = self
             .layers
             .iter()
@@ -256,18 +257,20 @@ struct MetalDraftWeights {
     down: MetalQ8Linear,
 }
 
+struct GenericDraftWeights {
+    q: DraftQMatMul,
+    k: DraftQMatMul,
+    v: DraftQMatMul,
+    output: DraftQMatMul,
+    gate: DraftQMatMul,
+    up: DraftQMatMul,
+    down: DraftQMatMul,
+}
+
 enum DraftLayerWeights {
     #[cfg(target_os = "macos")]
     MetalQ8(MetalDraftWeights),
-    Generic {
-        q: DraftQMatMul,
-        k: DraftQMatMul,
-        v: DraftQMatMul,
-        output: DraftQMatMul,
-        gate: DraftQMatMul,
-        up: DraftQMatMul,
-        down: DraftQMatMul,
-    },
+    Generic(Box<GenericDraftWeights>),
 }
 
 struct DraftLayer {
@@ -287,17 +290,10 @@ struct DraftLayer {
 }
 
 #[cfg(target_os = "macos")]
-enum DraftHead {
-    Q4_0 {
-        bytes: Tensor,
-        vocab: usize,
-        hidden: usize,
-    },
-    Q8_0 {
-        bytes: Tensor,
-        vocab: usize,
-        hidden: usize,
-    },
+struct DraftHead {
+    bytes: Tensor,
+    vocab: usize,
+    hidden: usize,
 }
 
 /// Sampling parameters passed to DSpark when generating a block for exact
@@ -315,6 +311,84 @@ pub(crate) struct DraftSampling {
 pub(crate) struct DraftProposal {
     pub(crate) tokens: Vec<u32>,
     pub(crate) distributions: Option<Vec<Vec<(u32, f32)>>>,
+}
+
+/// Online linear cost model `T(k) = base_ms + slope_ms * k` for GPU-side
+/// confidence-based early stopping (`rate(k) = E[tokens(k)] / T(k)`).
+///
+/// Seeded with the baseline ratio (`17.5 / 4.0 = 4.375`) and calibrated online
+/// via exponentially weighted least squares as passes with varying draft
+/// lengths complete, so slower GPUs and longer contexts adapt automatically
+/// without hardcoding one hardware profile.
+struct AdaptiveCostModel {
+    base_ms: f32,
+    slope_ms: f32,
+    weight: f64,
+    sum_k: f64,
+    sum_kk: f64,
+    sum_t: f64,
+    sum_kt: f64,
+}
+
+impl AdaptiveCostModel {
+    const DEFAULT_BASE_MS: f32 = 17.5;
+    const DEFAULT_SLOPE_MS: f32 = 4.0;
+    const DECAY: f64 = 0.90;
+    const MIN_WEIGHT: f64 = 4.0;
+    const MIN_VAR_K: f64 = 0.5;
+    const MIN_RATIO: f32 = 1.5;
+    const MAX_RATIO: f32 = 16.0;
+    const BLEND: f32 = 0.25;
+
+    fn new() -> Self {
+        Self {
+            base_ms: Self::DEFAULT_BASE_MS,
+            slope_ms: Self::DEFAULT_SLOPE_MS,
+            weight: 0.0,
+            sum_k: 0.0,
+            sum_kk: 0.0,
+            sum_t: 0.0,
+            sum_kt: 0.0,
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn params(&self) -> (f32, f32) {
+        (self.base_ms, self.slope_ms)
+    }
+
+    fn observe(&mut self, proposed_tokens: usize, pass_ms: f64) {
+        if proposed_tokens == 0 || !pass_ms.is_finite() || !(0.5..=5_000.0).contains(&pass_ms) {
+            return;
+        }
+        let k = proposed_tokens as f64;
+        self.weight = self.weight * Self::DECAY + 1.0;
+        self.sum_k = self.sum_k * Self::DECAY + k;
+        self.sum_kk = self.sum_kk * Self::DECAY + k * k;
+        self.sum_t = self.sum_t * Self::DECAY + pass_ms;
+        self.sum_kt = self.sum_kt * Self::DECAY + k * pass_ms;
+
+        if self.weight < Self::MIN_WEIGHT {
+            return;
+        }
+        let mean_k = self.sum_k / self.weight;
+        let mean_t = self.sum_t / self.weight;
+        let var_k = (self.sum_kk / self.weight) - mean_k * mean_k;
+        if var_k < Self::MIN_VAR_K {
+            return;
+        }
+        let cov_kt = (self.sum_kt / self.weight) - mean_k * mean_t;
+        let raw_slope = cov_kt / var_k;
+        let raw_base = mean_t - raw_slope * mean_k;
+        if raw_slope <= 0.05 || raw_base <= 0.1 || !raw_slope.is_finite() || !raw_base.is_finite() {
+            return;
+        }
+        let ratio = ((raw_base / raw_slope) as f32).clamp(Self::MIN_RATIO, Self::MAX_RATIO);
+        let target_slope = raw_slope as f32;
+        let target_base = target_slope * ratio;
+        self.base_ms = self.base_ms * (1.0 - Self::BLEND) + target_base * Self::BLEND;
+        self.slope_ms = self.slope_ms * (1.0 - Self::BLEND) + target_slope * Self::BLEND;
+    }
 }
 
 /// Loaded DSpark drafter. The token embedding and output head are the
@@ -361,10 +435,9 @@ pub(crate) struct DSparkDraft {
     /// Compact draft-only quantized output head on Metal (target stays exact).
     #[cfg(target_os = "macos")]
     draft_head: Option<DraftHead>,
-    /// Linear verification cost model `(base_ms, slope_ms)` for GPU-side
+    /// Online linear verification cost model `(base_ms, slope_ms)` for GPU-side
     /// confidence-based early stopping (`slope_ms == 0` disables trimming).
-    #[cfg(target_os = "macos")]
-    adaptive_cost: (f32, f32),
+    adaptive_cost: Mutex<AdaptiveCostModel>,
     vocab: usize,
     device: Device,
 }
@@ -525,7 +598,7 @@ impl DSparkDraft {
                 };
                 let weights = match metal {
                     Some(m) => DraftLayerWeights::MetalQ8(m),
-                    None => DraftLayerWeights::Generic {
+                    None => DraftLayerWeights::Generic(Box::new(GenericDraftWeights {
                         q: DraftQMatMul::from_qtensor(q_qt, device)?,
                         k: DraftQMatMul::from_qtensor(k_qt, device)?,
                         v: DraftQMatMul::from_qtensor(v_qt, device)?,
@@ -533,12 +606,12 @@ impl DSparkDraft {
                         gate: DraftQMatMul::from_qtensor(gate_qt, device)?,
                         up: DraftQMatMul::from_qtensor(up_qt, device)?,
                         down: DraftQMatMul::from_qtensor(down_qt, device)?,
-                    },
+                    })),
                 };
                 (weights, kv_ctx_q8)
             };
             #[cfg(not(target_os = "macos"))]
-            let weights = DraftLayerWeights::Generic {
+            let weights = DraftLayerWeights::Generic(Box::new(GenericDraftWeights {
                 q: DraftQMatMul::from_qtensor(q_qt, device)?,
                 k: DraftQMatMul::from_qtensor(k_qt, device)?,
                 v: DraftQMatMul::from_qtensor(v_qt, device)?,
@@ -546,7 +619,7 @@ impl DSparkDraft {
                 gate: DraftQMatMul::from_qtensor(gate_qt, device)?,
                 up: DraftQMatMul::from_qtensor(up_qt, device)?,
                 down: DraftQMatMul::from_qtensor(down_qt, device)?,
-            };
+            }));
 
             layers.push(DraftLayer {
                 attn_norm: take_norm(t, &name("attn_norm"), device, eps)?,
@@ -618,24 +691,10 @@ impl DSparkDraft {
         let fold_t = if device.is_metal() && rank <= 256 {
             let f16_t = fold.t()?.contiguous()?;
             if rank == 256 {
-                let mode = std::env::var("DINF_DSPARK_FOLD_QUANT").unwrap_or_else(|_| {
-                    if std::env::var("DINF_DSPARK_FOLD_F16").as_deref() == Ok("1") {
-                        "f16".into()
-                    } else {
-                        "q4_0".into()
-                    }
-                });
-                match mode.as_str() {
-                    "f16" => Some((f16_t, super::dspark_metal::FoldFormat::F16)),
-                    "q8_0" => Some((
-                        super::dspark_metal::quantize_f16_to_q8_0(&f16_t)?,
-                        super::dspark_metal::FoldFormat::Q8_0,
-                    )),
-                    _ => Some((
-                        super::dspark_metal::quantize_f16_to_q4_0(&f16_t)?,
-                        super::dspark_metal::FoldFormat::Q4_0,
-                    )),
-                }
+                Some((
+                    super::dspark_metal::quantize_f16_to_q4_0(&f16_t)?,
+                    super::dspark_metal::FoldFormat::Q4_0,
+                ))
             } else {
                 Some((f16_t, super::dspark_metal::FoldFormat::F16))
             }
@@ -651,39 +710,15 @@ impl DSparkDraft {
             && hidden.is_multiple_of(32)
             && let Some(bf16_head) = target.speculative_output_bf16_weight()
         {
-            match std::env::var("DINF_DSPARK_HEAD_QUANT")
-                .unwrap_or_else(|_| "q4_0".into())
-                .as_str()
-            {
-                "bf16" | "none" => None,
-                "q8_0" => Some(DraftHead::Q8_0 {
-                    bytes: super::dspark_metal::quantize_bf16_to_q8_0(&bf16_head)?,
-                    vocab,
-                    hidden,
-                }),
-                _ => Some(DraftHead::Q4_0 {
-                    bytes: super::dspark_metal::quantize_bf16_to_q4_0(&bf16_head)?,
-                    vocab,
-                    hidden,
-                }),
-            }
+            Some(DraftHead {
+                bytes: super::dspark_metal::quantize_bf16_to_q4_0(&bf16_head)?,
+                vocab,
+                hidden,
+            })
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
-        let adaptive_cost = if std::env::var("DINF_DSPARK_ADAPTIVE").as_deref() == Ok("0") {
-            (0.0f32, 0.0f32)
-        } else {
-            let base: f32 = std::env::var("DINF_DSPARK_COST_BASE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(17.5);
-            let slope: f32 = std::env::var("DINF_DSPARK_COST_SLOPE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(4.0);
-            (base, slope)
-        };
+        let adaptive_cost = Mutex::new(AdaptiveCostModel::new());
         #[cfg(target_os = "macos")]
         if let Device::Metal(metal) = device {
             super::dspark_metal::precompile(metal)?;
@@ -726,7 +761,6 @@ impl DSparkDraft {
             fold_bias,
             #[cfg(target_os = "macos")]
             draft_head,
-            #[cfg(target_os = "macos")]
             adaptive_cost,
             vocab,
             device: device.clone(),
@@ -737,8 +771,31 @@ impl DSparkDraft {
         &self.target_layers
     }
 
+    pub(crate) fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
+        self.layers
+            .iter()
+            .map(|layer| layer.window.is_some())
+            .collect()
+    }
+
     pub(crate) fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    pub(crate) fn observe_pass_timing(&self, proposed_tokens: usize, pass_elapsed: Duration) {
+        let pass_ms = pass_elapsed.as_secs_f64() * 1_000.0;
+        self.adaptive_cost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(proposed_tokens, pass_ms);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn adaptive_cost_params(&self) -> (f32, f32) {
+        self.adaptive_cost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .params()
     }
 
     pub(crate) fn context_length(&self) -> usize {
@@ -758,6 +815,18 @@ impl DSparkDraft {
                     .and_then(|bytes| sum.checked_add(bytes))
             })
             .context("DSpark cache size overflow")
+    }
+
+    /// Per-token KV bytes for full-attention draft layers (`window: None`),
+    /// which grow linearly with sequence length alongside the target KV cache.
+    pub(crate) fn full_layer_bytes_per_token(&self) -> usize {
+        let row = 2 * self.kv_heads * self.head_dim * DType::F16.size_in_bytes();
+        let full_layers = self
+            .layers
+            .iter()
+            .filter(|layer| layer.window.is_none())
+            .count();
+        full_layers.saturating_mul(row)
     }
 
     pub(crate) fn new_cache(&self) -> DSparkCache {
@@ -1029,7 +1098,7 @@ impl DSparkDraft {
         let needs_rope = self
             .layers
             .iter()
-            .any(|layer| matches!(layer.weights, DraftLayerWeights::Generic { .. }));
+            .any(|layer| matches!(layer.weights, DraftLayerWeights::Generic(_)));
         let rope = if needs_rope {
             Some(self.rope(start_pos, block_size)?)
         } else {
@@ -1093,15 +1162,16 @@ impl DSparkDraft {
                     let activated = m.gate_up.forward(&h, None, true)?;
                     x = m.down.forward(&activated, Some(&x), false)?;
                 }
-                DraftLayerWeights::Generic {
-                    q,
-                    k,
-                    v,
-                    output,
-                    gate,
-                    up,
-                    down,
-                } => {
+                DraftLayerWeights::Generic(w) => {
+                    let GenericDraftWeights {
+                        q,
+                        k,
+                        v,
+                        output,
+                        gate,
+                        up,
+                        down,
+                    } = w.as_ref();
                     let rope = rope.as_ref().expect("rope table");
                     let q = self.heads(
                         &q.forward_rows(&h)?,
@@ -1138,19 +1208,12 @@ impl DSparkDraft {
         let steps = block_size - 1;
         #[cfg(target_os = "macos")]
         let base = match &self.draft_head {
-            Some(DraftHead::Q4_0 {
+            Some(DraftHead {
                 bytes,
                 vocab,
                 hidden: width,
             }) if steps <= 8 => {
                 super::dspark_metal::q4_0_matvec_rows(bytes, *vocab, *width, &hidden)?
-            }
-            Some(DraftHead::Q8_0 {
-                bytes,
-                vocab,
-                hidden: width,
-            }) if steps <= 8 => {
-                super::dspark_metal::q8_0_matvec_rows(bytes, *vocab, *width, &hidden, None, false)?
             }
             _ => target
                 .speculative_output_head(&hidden)?
@@ -1176,7 +1239,7 @@ impl DSparkDraft {
         #[cfg(target_os = "macos")]
         if let Some((fold_t, fold_format)) = &self.fold_t {
             let (cost_base, cost_slope) = if steps > 1 {
-                self.adaptive_cost
+                self.adaptive_cost_params()
             } else {
                 (0.0, 0.0)
             };
@@ -1619,8 +1682,8 @@ mod tests {
         let context = Tensor::from_vec(rand_vec(steps * 3 * rank, 0.5), (steps, 3 * rank), &metal)?;
         // Make steps 0 and 1 sharply peaked, step 2 flat/uncertain so early stopping triggers.
         let mut base_vec = vec![0.0f32; steps * vocab];
-        base_vec[0 * vocab + 11] = 12.0;
-        base_vec[1 * vocab + 23] = 12.0;
+        base_vec[11] = 12.0;
+        base_vec[vocab + 23] = 12.0;
         for step in 2..steps {
             base_vec[step * vocab + (step * 7) % vocab] = 0.2;
         }
@@ -1713,5 +1776,54 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_cost_calibrates_from_live_pass_timings() {
+        let mut model = AdaptiveCostModel::new();
+        let (init_base, init_slope) = model.params();
+        assert!((init_base / init_slope - 4.375).abs() < 1e-4);
+
+        // Constant-k passes cannot separate intercept from slope and keep the seed ratio.
+        for _ in 0..8 {
+            model.observe(4, 60.0);
+        }
+        let (b, s) = model.params();
+        assert!((b / s - 4.375).abs() < 1e-4);
+
+        // Outliers / invalid inputs are ignored.
+        model.observe(0, 20.0);
+        model.observe(4, f64::NAN);
+        model.observe(4, 0.1);
+        model.observe(4, 99_999.0);
+        assert_eq!(model.params(), (b, s));
+
+        // Varying-k observations on a higher-fixed-cost profile T(k) = 50 + 5*k (ratio = 10)
+        // smoothly calibrate the cost ratio toward 10.
+        let mut high_base = AdaptiveCostModel::new();
+        for i in 0..40 {
+            let k = [2usize, 3, 5, 7][i % 4];
+            high_base.observe(k, 50.0 + 5.0 * k as f64);
+        }
+        let (hb, hs) = high_base.params();
+        assert!(
+            (hb / hs - 10.0).abs() < 0.25,
+            "expected ratio ~10, got {}",
+            hb / hs
+        );
+        assert!((hs - 5.0).abs() < 0.25, "expected slope ~5, got {hs}");
+
+        // Steep-slope profile T(k) = 8 + 10*k (ratio = 0.8) clamps safely to MIN_RATIO.
+        let mut steep = AdaptiveCostModel::new();
+        for i in 0..40 {
+            let k = [2usize, 4, 6, 7][i % 4];
+            steep.observe(k, 8.0 + 10.0 * k as f64);
+        }
+        let (sb, ss) = steep.params();
+        assert!(
+            sb / ss >= AdaptiveCostModel::MIN_RATIO - 1e-3,
+            "ratio must stay >= MIN_RATIO, got {}",
+            sb / ss
+        );
     }
 }

@@ -2016,6 +2016,9 @@ impl Glm5NextStage {
 
         finish_prefill_work(&self.device, seq_len)?;
         for (layer, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(layer);
+            }
             // Metal decode keeps a long asynchronous branch between mHC pre
             // and post. Derive the tiny post controls only after that branch.
             // Retain the immutable projected mixes, not the final controls,

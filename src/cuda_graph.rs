@@ -110,6 +110,83 @@ fn begin_capture(stream: &CudaStream) -> Result<()> {
     .context("could not begin CUDA graph capture")
 }
 
+/// End an active capture without instantiating or launching the partial graph
+/// (used on step errors or unwinding so the stream is never left poisoned).
+fn abort_capture(active: &mut Active) {
+    if !active.capturing {
+        return;
+    }
+    active.capturing = false;
+    // SAFETY: A capture is in progress on this thread's stream; discard the
+    // partial graph via `Captured`'s Drop without launching it.
+    if let Ok(graph) = unsafe { result::stream::end_capture(active.stream.cu_stream()) }
+        && !graph.is_null()
+    {
+        let _graph = Captured(graph);
+    }
+}
+
+struct CaptureWindowGuard<'a> {
+    stream: &'a Arc<CudaStream>,
+    active: bool,
+}
+
+impl<'a> CaptureWindowGuard<'a> {
+    fn open(stream: &'a Arc<CudaStream>) -> Result<Self> {
+        capture_window::begin(stream).context("could not open a CUDA capture window")?;
+        Ok(Self {
+            stream,
+            active: true,
+        })
+    }
+
+    fn close(mut self) -> Result<()> {
+        self.active = false;
+        capture_window::end(self.stream).context("could not close the CUDA capture window")
+    }
+}
+
+impl Drop for CaptureWindowGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = capture_window::end(self.stream);
+        }
+    }
+}
+
+struct ActiveCaptureGuard<'a> {
+    segments_dest: &'a mut Vec<Option<Exec>>,
+    armed: bool,
+}
+
+impl<'a> ActiveCaptureGuard<'a> {
+    fn new(segments_dest: &'a mut Vec<Option<Exec>>) -> Self {
+        Self {
+            segments_dest,
+            armed: true,
+        }
+    }
+
+    fn finish(mut self) -> Active {
+        self.armed = false;
+        ACTIVE
+            .with(|active| active.borrow_mut().take())
+            .expect("the active step was installed above")
+    }
+}
+
+impl Drop for ActiveCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(mut active) = ACTIVE.with(|active| active.borrow_mut().take()) {
+            abort_capture(&mut active);
+            *self.segments_dest = std::mem::take(&mut active.segments);
+        }
+    }
+}
+
 /// End the capture in progress and run what it recorded.
 fn launch_segment(active: &mut Active) -> Result<()> {
     let started = Instant::now();
@@ -250,12 +327,11 @@ impl DecodeGraph {
         if unsafe { sys::cuStreamQuery(stream.cu_stream()) } == sys::CUresult::CUDA_SUCCESS {
             capture_window::mark_idle(&stream);
         }
-        capture_window::begin(&stream).context("could not open a CUDA capture window")?;
+        let window = CaptureWindowGuard::open(&stream)?;
         let started = Instant::now();
         let recorded = self.record(&stream, step);
         let elapsed = started.elapsed().as_nanos() as u64;
-        let closed =
-            capture_window::end(&stream).context("could not close the CUDA capture window");
+        let closed = window.close();
         let (value, stats) = recorded?;
         closed?;
         self.stats.steps += 1;
@@ -283,12 +359,16 @@ impl DecodeGraph {
                 failure: None,
             });
         });
+        let guard = ActiveCaptureGuard::new(&mut self.segments);
         let value = step();
-        let mut active = ACTIVE
-            .with(|active| active.borrow_mut().take())
-            .expect("the active step was installed above");
-        // Always end a capture in progress, so the stream is usable again.
-        let last = if active.capturing {
+        let mut active = guard.finish();
+        // Always end a capture in progress so the stream is usable again, but
+        // abort instead of launching a partial segment if `step` or an earlier
+        // segment failed.
+        let last = if value.is_err() || active.failure.is_some() {
+            abort_capture(&mut active);
+            Ok(())
+        } else if active.capturing {
             launch_segment(&mut active)
         } else {
             Ok(())

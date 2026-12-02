@@ -22,9 +22,12 @@ use super::{PipelineStage, PipelineStageSessionState, StagePosition, TextRequest
 #[path = "continuous_draft_tests.rs"]
 mod draft_sampling_tests;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "qwen35_q8_draft_tests.rs"]
+mod qwen35_q8_draft_tests;
+
 const SPECULATIVE_SPEED_WINDOW: usize = 8;
 const SPECULATIVE_SCALAR_PROBES: usize = 3;
-const PRE_M5_SPECULATIVE_MAX_PASSES: usize = 1;
 
 /// Compare useful tokens per wall-clock second, not acceptance percentage.
 /// Use the median of three scalar decodes to limit the effect of one slow
@@ -99,24 +102,15 @@ impl SpeculativeSpeedMonitor {
         }
     }
 
-    fn fallback_decision(
-        &self,
-        pre_m5: bool,
-        passes: usize,
-        disabled: bool,
-        elapsed_time_policy: bool,
-    ) -> (bool, bool) {
+    fn fallback_decision(&self, passes: usize, disabled: bool, elapsed_time_policy: bool) -> bool {
         if disabled {
-            return (false, false);
+            return false;
         }
-        (
-            pre_m5 && passes >= PRE_M5_SPECULATIVE_MAX_PASSES,
-            if elapsed_time_policy {
-                self.should_fallback()
-            } else {
-                self.acceptance_should_fallback(passes)
-            },
-        )
+        if elapsed_time_policy {
+            self.should_fallback()
+        } else {
+            self.acceptance_should_fallback(passes)
+        }
     }
 }
 
@@ -206,8 +200,12 @@ pub struct GenerationSession {
     finished: bool,
     rng: SamplingRng,
     prompt_cache_scope: Option<String>,
+    // Caller-supplied names for prefixes of this prompt, kept with whatever
+    // state the prompt cache stores for it.
+    prompt_prefix_tags: Vec<crate::PromptPrefixTag>,
     prompt_cache_tickets: Vec<std::sync::Arc<()>>,
     shared_prompt_prefix: Option<usize>,
+    turn_prompt_prefix: Option<usize>,
     reused_prompt_tokens: usize,
     // Set only after a successful fenced text-input step. Any next step
     // invalidates it before work, including validation and device failures.
@@ -467,8 +465,10 @@ impl GenerationSession {
             finished: false,
             rng,
             prompt_cache_scope: None,
+            prompt_prefix_tags: Vec::new(),
             prompt_cache_tickets: Vec::new(),
             shared_prompt_prefix: None,
+            turn_prompt_prefix: None,
             reused_prompt_tokens: 0,
             completed_input_cursor: None,
             input_prefix_trusted: effective_skip == 0,
@@ -600,13 +600,15 @@ impl GenerationSession {
         self.cache.mrope_decode_delta = self.mrope_decode_delta;
         if first_step
             && let Some(scope) = self.prompt_cache_scope.as_deref()
-            && let Some(ticket) = stage.capture_prompt(
+            && let Some(ticket) = stage.capture_prompt_with_images(
                 scope,
                 &self.prompt_tokens,
+                &[],
                 !self.speculative_disabled,
                 &self.cache,
                 &logits,
                 false,
+                &self.stored_prefix_tags(self.prompt_tokens.len()),
             )?
         {
             self.prompt_cache_tickets.push(ticket);
@@ -716,10 +718,20 @@ impl GenerationSession {
             let mut end = start
                 .saturating_add(remaining.min(crate::DEFAULT_PREFILL_CHUNK_TOKENS))
                 .min(self.prompt_tokens.len());
-            if self.prompt_cache_scope.is_some()
-                && let Some(boundary) = self.shared_prompt_prefix
-                && boundary > start
-            {
+            if self.prompt_cache_scope.is_some() {
+                if let Some(boundary) = self.shared_prompt_prefix
+                    && boundary > start
+                {
+                    end = end.min(boundary);
+                }
+                if let Some(boundary) = self.turn_prompt_prefix
+                    && boundary > start
+                {
+                    end = end.min(boundary);
+                }
+            }
+            let disk_checkpoint = self.next_disk_checkpoint(stage, start);
+            if let Some(boundary) = disk_checkpoint {
                 end = end.min(boundary);
             }
             if !self.prompt_image_spans.is_empty() {
@@ -735,7 +747,10 @@ impl GenerationSession {
             let input = self.build_prefill_chunk_input(stage, start, end)?;
             let complete = end == self.prompt_tokens.len();
             let shared = self.shared_prompt_prefix == Some(end);
-            let needs_logits = complete || (shared && self.prompt_cache_scope.is_some());
+            let turn_prefix = !shared && self.turn_prompt_prefix == Some(end);
+            let capture_boundary = complete || shared || turn_prefix;
+            let needs_logits =
+                complete || ((shared || turn_prefix) && self.prompt_cache_scope.is_some());
             let speculative_eligible = self.speculative_for_input(stage, len);
             // Partial chunks need only decoder cache state. Keep real logits
             // at sampling/checkpoint boundaries, and leave draft captures on
@@ -754,6 +769,9 @@ impl GenerationSession {
                 }
                 self.effective_skip = end;
                 self.prune_consumed_image_spans(end);
+                if disk_checkpoint == Some(end) {
+                    self.persist_disk_checkpoint(stage, end);
+                }
                 remaining = remaining.saturating_sub(len);
                 if remaining > 0 {
                     // Metal retains a pass's temporary buffers until a device
@@ -774,8 +792,8 @@ impl GenerationSession {
             };
             let can_capture_text = !self.has_prompt_images && !self.cache.has_embedded_prompt;
             let can_capture_multimodal =
-                (complete || shared) && self.has_prompt_images && self.prompt_image_keys.is_some();
-            if (complete || shared)
+                capture_boundary && self.has_prompt_images && self.prompt_image_keys.is_some();
+            if capture_boundary
                 && (can_capture_text || can_capture_multimodal)
                 && self.mrope_decode_delta.is_none()
                 && let Some(scope) = self.prompt_cache_scope.as_deref()
@@ -800,9 +818,12 @@ impl GenerationSession {
                     &self.cache,
                     &logits,
                     shared,
+                    &self.stored_prefix_tags(end),
                 )? {
                     self.prompt_cache_tickets.push(ticket);
                 }
+            } else if disk_checkpoint == Some(end) {
+                self.persist_disk_checkpoint(stage, end);
             }
             self.effective_skip = end;
             self.prune_consumed_image_spans(end);
@@ -825,12 +846,87 @@ impl GenerationSession {
                 }
                 return Ok(Some(self.accept_token(token)));
             }
+            if remaining > 0 {
+                // As for cache-only chunks: release this pass's temporaries
+                // (and a draft injection's) before queuing the next chunk.
+                stage.device().synchronize()?;
+            }
         }
         // Bound completed work, not just command submission. This also exposes
         // GPU failures before a sibling lane's token leaves this scheduler tick.
         stage.device().synchronize()?;
         self.completed_input_cursor = (!self.has_prompt_images).then_some(self.effective_skip);
         Ok(None)
+    }
+
+    /// Whether this prompt's state may be saved part-way: the same rule as
+    /// the captures at a shared prefix and at the end of the prompt.
+    fn disk_checkpoints_allowed(&self) -> bool {
+        self.prompt_cache_scope.is_some()
+            && self.mrope_decode_delta.is_none()
+            && if self.has_prompt_images {
+                // An image prompt with its own positions is never resumed.
+                self.prompt_image_keys.is_some() && self.prompt_positions.is_none()
+            } else {
+                !self.cache.has_embedded_prompt
+            }
+    }
+
+    /// The next position after `start` at which to save this prompt's state
+    /// to disk, short of the end of the prompt, which is captured anyway.
+    fn next_disk_checkpoint(&self, stage: &PipelineStage, start: usize) -> Option<usize> {
+        if !self.disk_checkpoints_allowed() {
+            return None;
+        }
+        let boundary = stage.next_disk_checkpoint(start)?;
+        if boundary >= self.prompt_tokens.len() {
+            return None;
+        }
+        // A state that ends inside an image cannot be matched to its digest.
+        // Stop in front of the image instead.
+        match self
+            .prompt_image_keys
+            .iter()
+            .flatten()
+            .find(|key| key.start < boundary && boundary < key.start.saturating_add(key.len))
+        {
+            Some(key) => (key.start > start).then_some(key.start),
+            None => Some(boundary),
+        }
+    }
+
+    fn persist_disk_checkpoint(&self, stage: &PipelineStage, end: usize) {
+        let Some(scope) = self.prompt_cache_scope.as_deref() else {
+            return;
+        };
+        let images: Vec<crate::architectures::ImageSpanKey> = self
+            .prompt_image_keys
+            .iter()
+            .flatten()
+            .filter(|key| key.start.saturating_add(key.len) <= end)
+            .cloned()
+            .collect();
+        stage.persist_disk_checkpoint(
+            scope,
+            &self.prompt_tokens[..end],
+            &images,
+            !self.speculative_disabled,
+            &self.cache,
+            &self.stored_prefix_tags(end),
+        );
+    }
+
+    /// The prefix tags that state saved after `end` prompt tokens covers,
+    /// each with the number of tokens its prefix is estimated to span.
+    fn stored_prefix_tags(&self, end: usize) -> Vec<crate::disk_kv_cache::StoredPrefixTag> {
+        self.prompt_prefix_tags
+            .iter()
+            .map(|tag| crate::disk_kv_cache::StoredPrefixTag {
+                tag: tag.tag,
+                tokens: tag.estimated_tokens(self.prompt_tokens.len()),
+            })
+            .filter(|tag| tag.tokens > 0 && tag.tokens <= end)
+            .collect()
     }
 
     fn align_chunk_end_for_image_spans(
@@ -1011,13 +1107,11 @@ impl GenerationSession {
         } else if remaining < block_size {
             return Ok(None);
         }
-        let pre_m5 = stage.uses_pre_m5_speculative_policy()?;
         let draft_sampling = if stage.speculative_supports_rejection_sampling()
             && self.params.temperature > 0.0
             && self.params.seed.is_none()
             && !self.params.has_penalty_controls()
             && self.params.tool_constraint.is_none()
-            && std::env::var("DINF_DSPARK_REJECTION_SAMPLING").as_deref() != Ok("0")
         {
             let mut step_u = [0.0f32; 8];
             for u in &mut step_u {
@@ -1041,7 +1135,7 @@ impl GenerationSession {
         else {
             return Ok(None);
         };
-        self.finish_speculative(stage, anchor, verification, Some(pass_started), pre_m5)
+        self.finish_speculative(stage, anchor, verification, Some(pass_started))
             .map(Some)
     }
 
@@ -1051,7 +1145,6 @@ impl GenerationSession {
         anchor: u32,
         verification: super::SpeculativeVerification,
         pass_started: Option<Instant>,
-        pre_m5: bool,
     ) -> Result<GenerationStep> {
         #[cfg(test)]
         draft_sampling_tests::capture_target_rows(&verification.logits, true);
@@ -1205,25 +1298,23 @@ impl GenerationSession {
         let policy = stage.options().speculative;
         let elapsed_time_policy = policy.elapsed_time_fallback;
         self.speculative_speed.floor_tenths = stage.speculative_fallback_floor_tenths();
-        let (reached_hardware_limit, adaptive_fallback) = self.speculative_speed.fallback_decision(
-            pre_m5,
+        let adaptive_fallback = self.speculative_speed.fallback_decision(
             self.speculative_stats.passes,
             !policy.fallback,
             elapsed_time_policy,
         );
-        if reached_hardware_limit || adaptive_fallback {
+        if adaptive_fallback {
             self.speculative_disabled = true;
             self.speculative_stats.fell_back = true;
             tracing::debug!(
                 total_passes = self.speculative_stats.passes,
-                hardware_limit = reached_hardware_limit,
                 adaptive_fallback,
                 elapsed_time_policy,
                 scalar_ms_per_token = self
                     .speculative_speed
                     .scalar_token_time()
                     .map(|time| time.as_secs_f64() * 1_000.0),
-                "DFlash disabled for this generation session"
+                "Speculative drafting disabled for this generation session"
             );
         }
         self.speculative_stats.wall_time += wall_time;
@@ -1352,9 +1443,6 @@ impl GenerationSession {
             .effective_speculative_block_size()
             .map_err(RetryScalar)?
             .unwrap();
-        let pre_m5 = stage
-            .uses_pre_m5_speculative_policy()
-            .map_err(RetryScalar)?;
         let anchors = sessions
             .iter()
             .map(|s| s.next_input_token.unwrap())
@@ -1372,7 +1460,7 @@ impl GenerationSession {
             .zip(anchors)
             .zip(verifications)
             .map(|((s, anchor), verification)| {
-                s.finish_speculative(stage, anchor, verification, None, pre_m5)
+                s.finish_speculative(stage, anchor, verification, None)
             })
             .collect())
     }
@@ -1569,21 +1657,71 @@ impl GenerationSession {
             && scope.len() <= 128
         {
             self.prompt_cache_scope = Some(scope);
+        } else {
+            tracing::info!(
+                generated = self.generated.len(),
+                embedded_prompt =
+                    self.prompt_embeddings.is_some() || self.cache.has_embedded_prompt,
+                mrope = self.mrope_decode_delta.is_some(),
+                images = self.has_prompt_images,
+                scope_len = scope.len(),
+                "Prompt cache scope refused for this session"
+            );
         }
     }
 
-    /// Save a shared system/tool prefix before processing the variable suffix.
-    /// This is a token boundary in the actual encoded prompt, not a text length.
-    pub fn set_shared_prompt_prefix(&mut self, tokens: usize) {
-        if self.generated.is_empty()
+    /// Name prefixes of this prompt for the prompt cache. Each tag is kept
+    /// with any state cached at or after its prefix and comes back from
+    /// [`PipelineStage::prompt_cache_inventory`]. Ignored unless
+    /// [`Self::enable_prompt_cache`] accepted a scope first.
+    pub fn set_prompt_prefix_tags(&mut self, tags: Vec<crate::PromptPrefixTag>) {
+        if self.prompt_cache_scope.is_some() && self.generated.is_empty() {
+            self.prompt_prefix_tags = tags;
+        }
+    }
+
+    /// Prompt tokens this request has still to process before it can
+    /// generate, or zero once it is generating.
+    pub fn pending_prompt_tokens(&self) -> usize {
+        if self.next_input_token.is_none() && !self.finished {
+            self.prompt_tokens.len().saturating_sub(self.effective_skip)
+        } else {
+            0
+        }
+    }
+
+    fn prefix_boundary_allowed(&self, tokens: usize) -> bool {
+        let image_prefix_allowed = !self.has_prompt_images
+            || self.prompt_image_keys.as_deref().is_some_and(|keys| {
+                !keys
+                    .iter()
+                    .any(|key| key.start < tokens && tokens < key.start.saturating_add(key.len))
+            });
+        self.generated.is_empty()
             && self.prompt_embeddings.is_none()
-            && !self.has_prompt_images
+            && image_prefix_allowed
             && !self.cache.has_embedded_prompt
             && self.mrope_decode_delta.is_none()
             && tokens >= 64
             && tokens < self.prompt_tokens.len()
-        {
+    }
+
+    /// Save a cross-request shared system/tool prefix before processing the
+    /// variable suffix. Captured with `shared_prefix = true` (protected in RAM
+    /// and written as `CheckpointKind::Shared` on disk).
+    pub fn set_shared_prompt_prefix(&mut self, tokens: usize) {
+        if self.prefix_boundary_allowed(tokens) {
             self.shared_prompt_prefix = Some(tokens);
+        }
+    }
+
+    /// Save a per-turn prefix boundary (such as right before a dynamic trailing
+    /// `<system-reminder>`). Captured as a normal turn snapshot
+    /// (`shared_prefix = false`, `CheckpointKind::Turn`) so it supersedes older
+    /// turns without displacing cross-request shared prefixes.
+    pub fn set_turn_prompt_prefix(&mut self, tokens: usize) {
+        if self.prefix_boundary_allowed(tokens) {
+            self.turn_prompt_prefix = Some(tokens);
         }
     }
 
@@ -1883,7 +2021,7 @@ mod tests {
             (2, 3),
             &Device::Cpu,
         )?;
-        let step = session.finish_speculative(&mut stage, anchor, verification, None, false)?;
+        let step = session.finish_speculative(&mut stage, anchor, verification, None)?;
         assert_eq!(step.token, 0);
         // The session grammar must now be past the call: only EOS remains.
         // A grammar left before the call would pick prose or the call here.
@@ -1995,7 +2133,7 @@ mod tests {
             verification.logits = Tensor::from_vec(scores, (2, 3), &Device::Cpu)?;
         }
         let error = session
-            .finish_speculative(&mut stage, anchor, verification, None, false)
+            .finish_speculative(&mut stage, anchor, verification, None)
             .unwrap_err();
         assert!(error.to_string().contains(if commit_error {
             "could not commit"
@@ -2634,6 +2772,43 @@ mod tests {
     }
 
     #[test]
+    fn prefix_tags_are_kept_with_the_published_prompt_snapshot() -> anyhow::Result<()> {
+        let tag = |tag, weight_ppm| crate::PromptPrefixTag { tag, weight_ppm };
+        let mut stage = crate::session_state_tests::test_stage();
+        let mut session = GenerationSession::new(
+            &stage,
+            vec![0; 40],
+            SamplingParams {
+                temperature: 0.,
+                seed: Some(42),
+                max_tokens: 1,
+                ..Default::default()
+            },
+            vec![],
+        );
+        // Tags name prefixes within a scope, so they need one first.
+        session.set_prompt_prefix_tags(vec![tag(1, 500_000)]);
+        assert!(session.prompt_prefix_tags.is_empty());
+        session.enable_prompt_cache("owner".into());
+        session.set_prompt_prefix_tags(vec![tag(1, 500_000), tag(2, 1_000_000), tag(3, 0)]);
+        assert_eq!(session.pending_prompt_tokens(), 40);
+        while !session.is_finished() {
+            session.step(&mut stage)?;
+        }
+        assert_eq!(session.pending_prompt_tokens(), 0);
+        session.publish_prompt_cache(&mut stage);
+        // Half the prompt and all of it; a prefix of no tokens names nothing.
+        let listed: Vec<(u64, usize)> = stage
+            .prompt_cache_memory_inventory()
+            .into_iter()
+            .map(|entry| (entry.tag, entry.tokens))
+            .collect();
+        assert_eq!(listed, [(1, 20), (2, 40)]);
+        session.discard_cache(&mut stage);
+        Ok(())
+    }
+
+    #[test]
     fn bounded_prefill_resumes_an_existing_session_prefix() -> anyhow::Result<()> {
         let mut stage = crate::session_state_tests::test_stage();
         let mut cache = stage.new_session_state();
@@ -2746,37 +2921,30 @@ mod tests {
     }
 
     #[test]
-    fn pre_m5_fallback_caps_speculation_after_one_pass() {
-        let monitor = speed_monitor([40; 3]);
-        assert_eq!(
-            monitor.fallback_decision(true, 1, false, true),
-            (true, false)
-        );
-        assert_eq!(
-            monitor.fallback_decision(true, 0, false, true),
-            (false, false)
-        );
+    fn high_acceptance_speculation_is_not_capped_after_one_pass() {
+        let mut monitor = speed_monitor([40; 3]);
+        for pass in 1..=32 {
+            monitor.record_pass(4, Duration::from_millis(60));
+            assert!(
+                !monitor.fallback_decision(pass, false, false),
+                "acceptance policy should keep speculating on pass {pass}"
+            );
+            assert!(
+                !monitor.fallback_decision(pass, false, true),
+                "elapsed-time policy should keep speculating on pass {pass}"
+            );
+        }
     }
 
     #[test]
-    fn fallback_override_bypasses_pre_m5_hardware_limit() {
+    fn fallback_override_disables_adaptive_fallback() {
         let mut monitor = speed_monitor([40; 3]);
         for _ in 0..8 {
             monitor.record_pass(1, Duration::from_millis(150));
         }
         for speed_enabled in [true, false] {
-            assert_eq!(
-                monitor.fallback_decision(true, 8, false, speed_enabled),
-                (true, true)
-            );
-            assert_eq!(
-                monitor.fallback_decision(true, 8, true, speed_enabled),
-                (false, false)
-            );
-            assert_eq!(
-                monitor.fallback_decision(false, 8, true, speed_enabled),
-                (false, false)
-            );
+            assert!(monitor.fallback_decision(8, false, speed_enabled));
+            assert!(!monitor.fallback_decision(8, true, speed_enabled));
         }
     }
 
@@ -2793,10 +2961,7 @@ mod tests {
             for _ in 0..passes {
                 monitor.record_pass(tokens, Duration::from_millis(1));
             }
-            assert_eq!(
-                monitor.fallback_decision(false, passes, false, false),
-                (false, expected)
-            );
+            assert_eq!(monitor.fallback_decision(passes, false, false), expected);
         }
     }
 

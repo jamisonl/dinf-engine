@@ -1918,13 +1918,13 @@ fn native_tile_metal_backing_rows_hc_selection_leases_and_error_lifetime() -> Re
 fn attention_phase_metal_whole_tile_forced_loans_and_error_owners() -> Result<()> {
     let _packet_off = Iq1PacketGuard::set(false);
     use serde_json::json;
-    struct Restore;
+    struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ATTENTION_PHASED.with(|v| v.set(false));
+            ATTENTION_PHASED.with(|v| v.set(self.0));
         }
     }
-    let _restore = Restore;
+    let _restore = Restore(ATTENTION_PHASED.with(|v| v.get()));
     let d = Device::new_metal(0)?;
     let forced = |rows: usize, width: usize, value: f32| -> Result<Tensor> {
         let n = rows * width;

@@ -40,17 +40,15 @@ fn update(
     Ok(output)
 }
 
-fn buffer_pointer(tensor: &Tensor) -> usize {
+fn buffer_pointer(tensor: &Tensor) -> u64 {
+    use objc2_metal::MTLBuffer as _;
     let (storage, _) = tensor.storage_and_layout();
     let Storage::Metal(storage) = &*storage else {
         panic!("expected Metal tensor storage")
     };
-    let pointer = storage.buffer().contents() as usize;
-    assert_ne!(
-        pointer, 0,
-        "Metal buffer has no CPU-visible contents pointer"
-    );
-    pointer
+    let address = storage.buffer().as_ref().gpuAddress();
+    assert_ne!(address, 0, "Metal buffer has no GPU address");
+    address
 }
 
 fn buffer_bytes(tensor: &Tensor) -> usize {
@@ -61,7 +59,7 @@ fn buffer_bytes(tensor: &Tensor) -> usize {
     storage.buffer().length()
 }
 
-fn layout(cache: &QuantizedKvCache) -> Result<(usize, usize, usize)> {
+fn layout(cache: &QuantizedKvCache) -> Result<(u64, usize, usize)> {
     let state = cache
         .metal
         .as_ref()

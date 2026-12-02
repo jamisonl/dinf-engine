@@ -239,7 +239,8 @@ fn deepseek41_context_budget_and_unsupported_input_errors_are_preflight_only() -
             2,
             ForwardPass::Standard {
                 layer_ids: &[0],
-                all_logits: false
+                all_logits: false,
+                retained_rows: None,
             }
         )
         .is_err()

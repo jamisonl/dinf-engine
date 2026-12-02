@@ -1357,6 +1357,9 @@ impl MiniMaxM2Stage {
         let mut next_attn_normed = None;
         let mut tail_normed = None;
         for (i, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(i);
+            }
             let profile = seq_len == 1 && layer_profile_enabled();
             if profile {
                 PROFILE_CALLS.fetch_add(1, Ordering::Relaxed);

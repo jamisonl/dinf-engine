@@ -89,9 +89,9 @@ pub struct SpeculativeOptions {
     /// seed) decodes without its draft. Setting this changes those requests'
     /// output. Default `false`.
     pub allow_approximate: bool,
-    /// Stop speculating for the rest of a request when it stops paying off:
-    /// after the pre-M5 pass limit, or when the adaptive check says scalar
-    /// decoding is faster. Default `true`.
+    /// Stop speculating for the rest of a request when the adaptive check
+    /// says scalar decoding is faster or draft acceptance stays too low.
+    /// Default `true`.
     pub fallback: bool,
     /// Base the adaptive check on measured time per token, with occasional
     /// scalar probes, instead of the draft acceptance rate. Requests using it

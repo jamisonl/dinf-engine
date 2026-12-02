@@ -1372,6 +1372,9 @@ impl Phi3Stage {
         };
 
         for (i, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(i);
+            }
             hidden_states = with_kv_cache(&mut cache[i], |kv| {
                 if let Some(policy) = arithmetic {
                     block.forward_rows(

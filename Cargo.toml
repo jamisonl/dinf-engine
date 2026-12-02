@@ -11,7 +11,25 @@ repository = "https://github.com/jamisonl/dinf-engine"
 readme = "README.md"
 keywords = ["gguf", "inference", "machine-learning", "candle", "metal"]
 categories = ["science"]
-include = ["build.rs", "LICENSE", "README.md", "SAFETY.md", "src/**", "THIRD_PARTY_LICENSES/**", "tests/**", "examples/**", "fixtures/**", "!**/__pycache__/**", "!**/*.pyc", "!**/*.pyo"]
+include = [
+    "build.rs",
+    "docs/**",
+    "LICENSE",
+    "README.md",
+    "SAFETY.md",
+    "src/**",
+    "THIRD_PARTY_LICENSES/**",
+    "tests/**",
+    "examples/**",
+    "fixtures/**",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!**/*.pyo",
+    "!fixtures/text-coverage/basic-coverage.json",
+    "!fixtures/dflash-cpu-reference/validation-summary.json",
+    "!fixtures/dflash-cpu-reference/preparation.json",
+    "!fixtures/vision-hf-contract/CPU_W8A32.json",
+]
 
 [features]
 # CPU is the portable baseline. Metal is enabled automatically on macOS;

@@ -15,7 +15,102 @@ use crate::{
     KvTokenBudget, PipelineStage, PipelineStageSessionState, TextArithmeticPolicy,
     TextRequestContext,
     architectures::{self, ImageSpanKey},
+    disk_kv_cache::StoredPrefixTag,
 };
+
+/// A caller-supplied name for one prefix of a prompt. The engine keeps it
+/// with the state it caches for that prompt and lists it in
+/// [`PipelineStage::prompt_cache_inventory`], so a caller that no longer
+/// holds a prompt's tokens can still tell which cached state a new prompt
+/// could resume from. Tags never decide reuse: that is always an exact
+/// token match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PromptPrefixTag {
+    /// The caller's name for the prefix.
+    pub tag: u64,
+    /// The share of the whole prompt the prefix covers, in parts per
+    /// million. A value of 1,000,000 or more names the whole prompt.
+    pub weight_ppm: u32,
+}
+
+impl PromptPrefixTag {
+    const WHOLE_PROMPT_PPM: u32 = 1_000_000;
+
+    /// About how many of `prompt_tokens` the prefix covers.
+    pub(crate) fn estimated_tokens(&self, prompt_tokens: usize) -> usize {
+        if self.weight_ppm >= Self::WHOLE_PROMPT_PPM {
+            return prompt_tokens;
+        }
+        (prompt_tokens as u128 * u128::from(self.weight_ppm) / u128::from(Self::WHOLE_PROMPT_PPM))
+            as usize
+    }
+}
+
+/// One prefix a later prompt can resume from instead of processing it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptCacheInventoryEntry {
+    /// The scope the state was cached under.
+    pub scope: String,
+    /// The [`PromptPrefixTag::tag`] of the prefix.
+    pub tag: u64,
+    /// Prompt tokens a prompt with this prefix would not have to process.
+    pub tokens: usize,
+    /// The state is on disk only; `false` means it is held in memory.
+    pub on_disk: bool,
+    /// The speculative draft's state is cached with it.
+    pub has_draft: bool,
+}
+
+/// Combine prefixes held in memory with prefixes on disk, each newest first,
+/// into one list of at most `max_entries`. Plain and draft states are tracked
+/// separately so one never hides the other; a `(scope, tag, has_draft)` held
+/// by both is listed once, as held in memory, with the larger token count.
+pub fn merge_prompt_cache_inventory(
+    memory: Vec<PromptCacheInventoryEntry>,
+    disk: Vec<PromptCacheInventoryEntry>,
+    max_entries: usize,
+) -> Vec<PromptCacheInventoryEntry> {
+    let mut places: std::collections::HashMap<(String, u64, bool), usize> =
+        std::collections::HashMap::new();
+    let mut merged: Vec<PromptCacheInventoryEntry> = Vec::new();
+    for entry in memory.into_iter().chain(disk) {
+        let mut upsert = |candidate: PromptCacheInventoryEntry| match places.get(&(
+            candidate.scope.clone(),
+            candidate.tag,
+            candidate.has_draft,
+        )) {
+            Some(&place) => {
+                let held = &mut merged[place];
+                if candidate.tokens > held.tokens {
+                    held.tokens = candidate.tokens;
+                }
+            }
+            None => {
+                places.insert(
+                    (candidate.scope.clone(), candidate.tag, candidate.has_draft),
+                    merged.len(),
+                );
+                merged.push(candidate);
+            }
+        };
+        let also_plain_disk = entry.on_disk && entry.has_draft;
+        let plain_disk_copy = also_plain_disk.then(|| PromptCacheInventoryEntry {
+            scope: entry.scope.clone(),
+            tag: entry.tag,
+            tokens: entry.tokens,
+            on_disk: true,
+            has_draft: false,
+        });
+        upsert(entry);
+        // A drafted disk checkpoint can also restore a plain target state even
+        // when a drafted RAM entry merges the `has_draft = true` record to Ram.
+        if let Some(plain_disk) = plain_disk_copy {
+            upsert(plain_disk);
+        }
+    }
+    merged.truncate(max_entries);
+    merged
+}
 
 pub(crate) struct PromptEntry {
     scope: String,
@@ -23,20 +118,33 @@ pub(crate) struct PromptEntry {
     image_keys: Vec<ImageSpanKey>,
     draft: bool,
     shared_prefix: bool,
+    // Caller-supplied names for prefixes of `tokens`.
+    prefix_tags: Vec<StoredPrefixTag>,
     state: PipelineStageSessionState,
     logits: Option<Tensor>,
     bytes: usize,
-    last_used: Instant,
+    pub(crate) last_used: Instant,
     pending: Option<Weak<()>>,
+    // Active split-negotiation leases that prevent eviction between
+    // CACHE_PROPOSE and CACHE_COMMIT.
+    pins: Vec<Weak<()>>,
     // Session accounting already charges attention storage. Snapshots also
     // retain fixed recurrent/draft state, logits, and the token identity.
     extra_allocation_slots: usize,
     budget: Arc<KvTokenBudget>,
 }
 
+impl PromptEntry {
+    fn is_pinned(&self) -> bool {
+        self.pins.iter().any(|pin| pin.strong_count() > 0)
+    }
+}
+
 impl Drop for PromptEntry {
     fn drop(&mut self) {
-        self.budget.release_allocated(self.extra_allocation_slots);
+        self.budget
+            .release_fixed_allocated(self.extra_allocation_slots);
+        self.budget.mark_idle_release_pending();
     }
 }
 
@@ -153,6 +261,9 @@ impl PipelineStage {
         self.prompt_cache
             .entries
             .retain(|entry| entry.scope != scope);
+        if let Some(dir) = self.disk_prompt_cache_dir() {
+            crate::disk_kv_cache::purge_scope(&dir, scope);
+        }
     }
 
     /// Inspect published exact-prefix matches without copying GPU state,
@@ -232,7 +343,10 @@ impl PipelineStage {
             (None, None) => self.prompt_cache.max_bytes = PromptCache::default().max_bytes,
         }
         while self.prompt_cache_bytes() > self.prompt_cache.max_bytes {
-            self.prompt_cache.entries.pop_front();
+            let Some(victim) = self.select_pressure_eviction_victim() else {
+                break;
+            };
+            self.prompt_cache.entries.remove(victim);
         }
     }
 
@@ -240,18 +354,125 @@ impl PipelineStage {
         if !self.prompt_cache.automatic_bytes {
             return;
         }
-        // Scale with the machine: at most a quarter of admitted resident KV
-        // bytes (one eighth of total old/new allocation headroom), up to
-        // 16 GiB. A caller-chosen ceiling may use up to half. Never infer free
-        // RAM here: the caller's model-memory admission owns that.
+        // Scale with admitted resident KV bytes while leaving at least half
+        // for active sessions. High-fixed-state hybrid/speculative models
+        // include one snapshot's fixed state plus a quarter of the remaining
+        // resident bytes (still bounded by half of resident bytes) so their
+        // fixed recurrent/draft state does not lock them out of prompt reuse.
         let resident_bytes = resident_tokens
             .saturating_mul(usize::try_from(self.kv_budget_bytes_per_token).unwrap_or(usize::MAX));
+        let half_resident = resident_bytes / 2;
         self.prompt_cache.max_bytes = match self.prompt_cache.byte_ceiling {
-            Some(ceiling) => ceiling.min(resident_bytes / 2),
-            None => (resident_bytes / 4).min(AUTOMATIC_PROMPT_CACHE_CEILING_BYTES),
+            Some(ceiling) => ceiling.min(half_resident),
+            None => {
+                let auto = if self.fixed_cache_bytes > 0 && self.fixed_cache_bytes < half_resident {
+                    let remaining_after_fixed =
+                        resident_bytes.saturating_sub(self.fixed_cache_bytes);
+                    self.fixed_cache_bytes
+                        .saturating_add(remaining_after_fixed / 4)
+                        .min(half_resident)
+                } else {
+                    resident_bytes / 4
+                };
+                auto.min(AUTOMATIC_PROMPT_CACHE_CEILING_BYTES)
+            }
         };
         while self.prompt_cache_bytes() > self.prompt_cache.max_bytes {
-            self.prompt_cache.entries.pop_front();
+            let Some(victim) = self.select_pressure_eviction_victim() else {
+                break;
+            };
+            self.prompt_cache.entries.remove(victim);
+        }
+    }
+
+    /// Select the least-recently-used unpinned entry for eviction under byte or
+    /// KV pressure, preferring non-shared turn snapshots over shared prefixes.
+    fn select_pressure_eviction_victim(&self) -> Option<usize> {
+        self.prompt_cache
+            .entries
+            .iter()
+            .position(|entry| !entry.is_pinned() && !entry.shared_prefix)
+            .or_else(|| {
+                self.prompt_cache
+                    .entries
+                    .iter()
+                    .position(|entry| !entry.is_pinned())
+            })
+    }
+
+    /// Plan which entries to evict in LRU order (non-shared before shared,
+    /// respecting `is_eligible`) so a new snapshot fits both byte/entry limits
+    /// and aggregate KV headroom. Returns `None` if even evicting all eligible
+    /// entries cannot fit, leaving existing snapshots untouched.
+    fn plan_capture_evictions(
+        &self,
+        new_bytes: usize,
+        additional_attn: usize,
+        additional_fixed: usize,
+        is_eligible: impl Fn(&PromptEntry) -> bool,
+    ) -> Option<Vec<usize>> {
+        if self.prompt_cache.max_entries == 0 || new_bytes > self.prompt_cache.max_bytes {
+            return None;
+        }
+        let mut remaining_entries = self.prompt_cache.entries.len();
+        let mut remaining_bytes = self.prompt_cache_bytes();
+        let mut evicted_attn = 0usize;
+        let mut evicted_retained = 0usize;
+        let mut evicted_fixed = 0usize;
+        let mut victims = Vec::new();
+        let candidates = self
+            .prompt_cache
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.is_pinned() && !entry.shared_prefix && is_eligible(entry))
+            .chain(
+                self.prompt_cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        !entry.is_pinned() && entry.shared_prefix && is_eligible(entry)
+                    }),
+            );
+        for (index, entry) in candidates {
+            let fits_limits = remaining_entries < self.prompt_cache.max_entries
+                && remaining_bytes.saturating_add(new_bytes) <= self.prompt_cache.max_bytes;
+            let fits_headroom = self.can_admit_additional_state_after_eviction(
+                additional_attn,
+                additional_fixed,
+                evicted_attn,
+                evicted_retained,
+                evicted_fixed,
+            );
+            if fits_limits && fits_headroom {
+                return Some(victims);
+            }
+            victims.push(index);
+            remaining_entries -= 1;
+            remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+            evicted_attn = evicted_attn.saturating_add(entry.state.kv_cache_allocation_tokens);
+            evicted_retained = evicted_retained.saturating_add(entry.state.kv_cache_tokens);
+            evicted_fixed = evicted_fixed
+                .saturating_add(entry.state.fixed_cache_allocation_tokens)
+                .saturating_add(entry.extra_allocation_slots);
+        }
+        let fits_limits = remaining_entries < self.prompt_cache.max_entries
+            && remaining_bytes.saturating_add(new_bytes) <= self.prompt_cache.max_bytes;
+        let fits_headroom = self.can_admit_additional_state_after_eviction(
+            additional_attn,
+            additional_fixed,
+            evicted_attn,
+            evicted_retained,
+            evicted_fixed,
+        );
+        (fits_limits && fits_headroom).then_some(victims)
+    }
+
+    fn evict_planned_entries(&mut self, mut victims: Vec<usize>) {
+        victims.sort_unstable_by(|a, b| b.cmp(a));
+        for index in victims {
+            self.prompt_cache.entries.remove(index);
         }
     }
 
@@ -260,7 +481,8 @@ impl PipelineStage {
     pub fn prune_prompt_cache(&mut self) {
         let (ttl, reserved_ttl) = (self.prompt_cache.ttl, self.prompt_cache.reserved_ttl);
         let scopes = &self.prompt_cache.reserved_scopes;
-        self.prompt_cache.entries.retain(|entry| {
+        self.prompt_cache.entries.retain_mut(|entry| {
+            entry.pins.retain(|pin| pin.strong_count() > 0);
             let ttl = if entry.scope.starts_with(RESERVED_PROMPT_SCOPE_PREFIX) {
                 reserved_ttl
             } else {
@@ -268,10 +490,11 @@ impl PipelineStage {
             };
             (!entry.scope.starts_with(RESERVED_PROMPT_SCOPE_PREFIX)
                 || scopes.iter().any(|scope| scope == &entry.scope))
-                && match &entry.pending {
-                    Some(ticket) => ticket.strong_count() > 0,
-                    None => entry.last_used.elapsed() < ttl,
-                }
+                && (entry.is_pinned()
+                    || match &entry.pending {
+                        Some(ticket) => ticket.strong_count() > 0,
+                        None => entry.last_used.elapsed() < ttl,
+                    })
         });
     }
 
@@ -285,18 +508,29 @@ impl PipelineStage {
     }
 
     /// Free reusable state before it could force an active request to evict KV.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_prompt_cache_under_pressure(&mut self, additional_slots: usize) {
+        self.release_prompt_cache_under_pressure_for(additional_slots, 0);
+    }
+
+    /// Free reusable state before admitting `additional_attn` attention slots
+    /// and `additional_fixed` fixed-state slots would exceed KV headroom.
+    pub(crate) fn release_prompt_cache_under_pressure_for(
+        &mut self,
+        additional_attn: usize,
+        additional_fixed: usize,
+    ) {
         self.prune_prompt_cache();
-        if let Some(max) = self.max_total_kv_tokens {
-            while !self.prompt_cache.entries.is_empty()
-                && self
-                    .total_kv_cache_allocation_tokens()
-                    .max(self.total_kv_cache_tokens())
-                    .saturating_add(additional_slots)
-                    > max
-            {
-                self.prompt_cache.entries.pop_front();
-            }
+        if self.max_total_kv_tokens.is_none() {
+            return;
+        }
+        while !self.prompt_cache.entries.is_empty()
+            && !self.can_admit_additional_state(additional_attn, additional_fixed)
+        {
+            let Some(victim) = self.select_pressure_eviction_victim() else {
+                break;
+            };
+            self.prompt_cache.entries.remove(victim);
         }
     }
 
@@ -304,7 +538,7 @@ impl PipelineStage {
         self.can_fork_prompt_state_with_embedded(state, false)
     }
 
-    fn can_fork_prompt_state_with_embedded(
+    fn can_fork_prompt_state_structurally(
         &self,
         state: &PipelineStageSessionState,
         allow_embedded: bool,
@@ -314,13 +548,26 @@ impl PipelineStage {
             && state.mrope_decode_delta.is_none()
             && state.next_position > 0
             && state.next_position == state.kv_cache_tokens
-            && self.max_total_kv_tokens.is_none_or(|max| {
+    }
+
+    fn can_fork_prompt_state_with_embedded(
+        &self,
+        state: &PipelineStageSessionState,
+        allow_embedded: bool,
+    ) -> bool {
+        if !self.can_fork_prompt_state_structurally(state, allow_embedded) {
+            return false;
+        }
+        if self.fixed_state_uses_copy_reserve() {
+            return self.max_total_kv_tokens.is_none_or(|max| {
                 self.total_kv_cache_allocation_tokens()
                     .max(self.total_kv_cache_tokens())
-                    .saturating_add(state.kv_cache_tokens)
-                    .saturating_add(state.fixed_cache_allocation_tokens)
-                    <= max / 2
-            })
+                    .checked_add(state.kv_cache_tokens)
+                    .and_then(|tokens| tokens.checked_add(state.fixed_cache_allocation_tokens))
+                    .is_some_and(|needed| needed <= max / 2)
+            });
+        }
+        self.can_admit_additional_state(state.kv_cache_tokens, state.fixed_cache_allocation_tokens)
     }
 
     fn fork_prompt_state(
@@ -352,8 +599,9 @@ impl PipelineStage {
         let (capacity, allocated) = architectures::kv_cache_allocation_tokens(&fork.cache)?;
         // Charge only after every copy succeeds; Drop releases exactly this charge.
         fork.kv_token_budget.replace(0, state.kv_cache_tokens);
+        fork.kv_token_budget.replace_allocated(0, allocated);
         fork.kv_token_budget
-            .replace_allocated(0, allocated + state.fixed_cache_allocation_tokens);
+            .replace_fixed_allocated(0, state.fixed_cache_allocation_tokens);
         fork.next_position = state.next_position;
         fork.kv_cache_tokens = state.kv_cache_tokens;
         fork.kv_cache_lane_capacity_tokens = capacity;
@@ -637,6 +885,7 @@ impl PipelineStage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn capture_prompt(
         &mut self,
         scope: &str,
@@ -646,7 +895,16 @@ impl PipelineStage {
         logits: &Tensor,
         shared_prefix: bool,
     ) -> Result<Option<Arc<()>>> {
-        self.capture_prompt_with_images(scope, tokens, &[], draft, state, logits, shared_prefix)
+        self.capture_prompt_with_images(
+            scope,
+            tokens,
+            &[],
+            draft,
+            state,
+            logits,
+            shared_prefix,
+            &[],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -659,20 +917,61 @@ impl PipelineStage {
         state: &PipelineStageSessionState,
         logits: &Tensor,
         shared_prefix: bool,
+        prefix_tags: &[StoredPrefixTag],
     ) -> Result<Option<Arc<()>>> {
         self.prune_prompt_cache();
+        // The disk copy is taken from the live state, so it does not depend
+        // on this snapshot also fitting in memory.
+        self.persist_state_to_disk(
+            scope,
+            tokens,
+            image_keys,
+            draft,
+            state,
+            prefix_tags,
+            Some(logits),
+            if shared_prefix {
+                crate::disk_kv_cache::CheckpointKind::Shared
+            } else {
+                crate::disk_kv_cache::CheckpointKind::Turn
+            },
+        );
         let allow_embedded = !image_keys.is_empty();
-        if !self.prompt_scope_allowed(scope)
-            || self.prompt_cache.max_entries == 0
-            || self.prompt_cache.max_bytes == 0
-            || !self.can_fork_prompt_state_with_embedded(state, allow_embedded)
-            || state.next_position != tokens.len()
-            || (draft
-                && state
-                    .speculative_cache
-                    .as_ref()
-                    .is_some_and(|cache| cache.next_position() != state.next_position))
+        let refusal = if !self.prompt_scope_allowed(scope) {
+            Some("scope not allowed")
+        } else if self.prompt_cache.max_entries == 0 || self.prompt_cache.max_bytes == 0 {
+            Some("prompt cache disabled (zero entries or bytes)")
+        } else if !self.can_fork_prompt_state_structurally(state, allow_embedded) {
+            Some("session state cannot be forked")
+        } else if state.next_position != tokens.len() {
+            Some("cache position does not match prompt length")
+        } else if draft
+            && state
+                .speculative_cache
+                .as_ref()
+                .is_some_and(|cache| cache.next_position() != state.next_position)
         {
+            Some("draft cache position does not match target")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            tracing::info!(
+                prompt_tokens = tokens.len(),
+                next_position = state.next_position,
+                kv_cache_tokens = state.kv_cache_tokens,
+                fixed_cache_allocation_tokens = state.fixed_cache_allocation_tokens,
+                same_budget = Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget),
+                embedded_prompt = state.has_embedded_prompt,
+                mrope = state.mrope_decode_delta.is_some(),
+                stage_allocated_tokens = self.total_kv_cache_allocation_tokens(),
+                stage_kv_tokens = self.total_kv_cache_tokens(),
+                max_total_kv_tokens = self.max_total_kv_tokens.unwrap_or(0),
+                max_bytes = self.prompt_cache.max_bytes,
+                max_entries = self.prompt_cache.max_entries,
+                reason,
+                "Prompt snapshot not captured"
+            );
             return Ok(None);
         }
         let mut bytes = tokens
@@ -718,30 +1017,603 @@ impl PipelineStage {
             }
             return Ok(None);
         }
-        while self.prompt_cache.entries.len() >= self.prompt_cache.max_entries
-            || self.prompt_cache_bytes().saturating_add(bytes) > self.prompt_cache.max_bytes
-        {
-            // Do not let a one-off question evict its shared system/tool prefix.
-            // Qwen may only fit one of these snapshots under the byte limit.
-            let victim = self.prompt_cache.entries.iter().position(|entry| {
+        let extra_allocation_slots = bytes
+            .saturating_sub(attention_bytes)
+            .saturating_sub(fixed_state_bytes)
+            .div_ceil(
+                usize::try_from(self.kv_budget_bytes_per_token)
+                    .unwrap_or(usize::MAX)
+                    .max(1),
+            );
+        // Do not let a one-off question evict its shared system/tool prefix.
+        // Plan evictions before mutating so an un-admittable snapshot never
+        // drops existing cached entries.
+        let Some(victims) = self.plan_capture_evictions(
+            bytes,
+            state.kv_cache_tokens,
+            state
+                .fixed_cache_allocation_tokens
+                .saturating_add(extra_allocation_slots),
+            |entry| {
                 shared_prefix
                     || !entry.shared_prefix
                     || entry.scope != scope
                     || entry.draft != draft
                     || !tokens.starts_with(&entry.tokens)
-            });
-            let Some(victim) = victim else {
-                if tokens.len() >= 1024 {
-                    tracing::info!(
-                        prompt_tokens = tokens.len(),
-                        bytes,
-                        max_bytes = self.prompt_cache.max_bytes,
-                        "Prompt snapshot rejected: no evictable victim"
-                    );
+            },
+        ) else {
+            if tokens.len() >= 1024 {
+                tracing::info!(
+                    prompt_tokens = tokens.len(),
+                    bytes,
+                    max_bytes = self.prompt_cache.max_bytes,
+                    allocated = self.total_kv_cache_allocation_tokens(),
+                    kv_cache_tokens = state.kv_cache_tokens,
+                    max_total_kv_tokens = self.max_total_kv_tokens.unwrap_or(0),
+                    "Prompt snapshot rejected: exceeds cache or KV headroom"
+                );
+            }
+            return Ok(None);
+        };
+        self.evict_planned_entries(victims);
+        let snapshot = self.fork_prompt_state(state)?;
+        let logits = architectures::copy_persistent_tensor(logits)?;
+        // Control cannot interleave with this exclusive stage borrow. Keep the
+        // fence at the actual insert as well as at capture admission.
+        if !self.prompt_scope_allowed(scope) {
+            return Ok(None);
+        }
+        let ticket = Arc::new(());
+        self.kv_token_budget
+            .replace_fixed_allocated(0, extra_allocation_slots);
+        self.prompt_cache.entries.push_back(PromptEntry {
+            scope: scope.to_owned(),
+            tokens: tokens.to_vec(),
+            image_keys: image_keys.to_vec(),
+            draft,
+            shared_prefix,
+            prefix_tags: prefix_tags.to_vec(),
+            state: snapshot,
+            logits: Some(logits),
+            bytes,
+            last_used: Instant::now(),
+            pending: Some(Arc::downgrade(&ticket)),
+            pins: Vec::new(),
+            extra_allocation_slots,
+            budget: self.kv_token_budget.clone(),
+        });
+        Ok(Some(ticket))
+    }
+
+    /// Whether this stage's KV format is supported by the disk-backed KV store.
+    ///
+    /// Quantized KV stages keep snapshots in RAM only: the on-disk block format
+    /// stores dense F16 K/V rows, and restoring large dense caches on tight
+    /// unified-memory hosts would defeat the memory savings of quantized KV.
+    pub fn supports_disk_kv_cache(&self) -> bool {
+        self.quant_config.is_none()
+    }
+
+    fn disk_cache_model_key(&self) -> String {
+        let mut key = format!(
+            "{}_l{}_h{}_v{}_d{}",
+            self.family(),
+            self.cache.len(),
+            self.hidden_dim,
+            self.vocab_size,
+            usize::from(self.speculative.is_some()),
+        );
+        if let Some(config) = &self.quant_config {
+            key.push_str(&format!("_q{}", config.bits));
+        }
+        if let Some(fp) = &self.disk_model_fingerprint {
+            key.push_str("_m");
+            key.push_str(fp);
+        }
+        if let Some(fp) = &self.disk_draft_fingerprint {
+            key.push_str("_s");
+            key.push_str(fp);
+        }
+        // A stage that holds part of a model caches state for its own layers
+        // only. The whole-model key is left as it was.
+        if !self.layer_range.is_solo() {
+            key.push_str(&format!(
+                "_r{}_{}",
+                self.layer_range.start, self.layer_range.end
+            ));
+        }
+        key
+    }
+
+    /// The folder this stage's prompt state is saved to, when saving to disk
+    /// is on and supported by the stage's KV format.
+    pub fn disk_prompt_cache_dir(&self) -> Option<std::path::PathBuf> {
+        if !self.supports_disk_kv_cache() {
+            return None;
+        }
+        crate::disk_kv_cache::cache_dir(&self.disk_cache_model_key())
+    }
+
+    fn listed_prompt_entries(&self) -> impl Iterator<Item = &PromptEntry> {
+        self.prompt_cache.entries.iter().rev().filter(|entry| {
+            entry.pending.is_none()
+                && !entry.prefix_tags.is_empty()
+                && entry.last_used.elapsed() < self.prompt_cache.ttl_for(&entry.scope)
+                && self.prompt_scope_allowed(&entry.scope)
+        })
+    }
+
+    /// Prefix tags of the published prompt snapshots held in memory, most
+    /// recently used first.
+    pub fn prompt_cache_memory_inventory(&self) -> Vec<PromptCacheInventoryEntry> {
+        self.listed_prompt_entries()
+            .flat_map(|entry| {
+                let has_draft = entry.draft && entry.state.speculative_cache.is_some();
+                entry
+                    .prefix_tags
+                    .iter()
+                    .map(move |tag| PromptCacheInventoryEntry {
+                        scope: entry.scope.clone(),
+                        tag: tag.tag,
+                        tokens: tag.tokens,
+                        on_disk: false,
+                        has_draft,
+                    })
+            })
+            .collect()
+    }
+
+    /// Every tagged prefix a later prompt can resume from, newest first and
+    /// at most `max_entries`: what is held in memory, then what is on disk.
+    /// Reads checkpoint descriptions from disk, so call
+    /// [`Self::prompt_cache_memory_inventory`] and
+    /// [`crate::disk_prompt_cache_inventory`] separately to keep that read
+    /// off the thread that runs the model.
+    pub fn prompt_cache_inventory(&self, max_entries: usize) -> Vec<PromptCacheInventoryEntry> {
+        let disk = self
+            .disk_prompt_cache_dir()
+            .map(|dir| crate::disk_kv_cache::disk_prompt_cache_inventory(&dir, max_entries))
+            .unwrap_or_default();
+        merge_prompt_cache_inventory(self.prompt_cache_memory_inventory(), disk, max_entries)
+    }
+
+    /// A number that changes whenever [`Self::prompt_cache_inventory`] may
+    /// return something else: a snapshot is published, used, evicted or
+    /// expires, or a checkpoint is written or removed. Cheap enough to
+    /// compare on every scheduling step.
+    pub fn prompt_cache_revision(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        // Another model, draft or range of layers lists other prefixes.
+        self.family().hash(&mut hasher);
+        self.quant_config.as_ref().map(|c| c.bits).hash(&mut hasher);
+        self.disk_model_fingerprint.hash(&mut hasher);
+        self.disk_draft_fingerprint.hash(&mut hasher);
+        (self.layer_range.start, self.layer_range.end).hash(&mut hasher);
+        for entry in self.listed_prompt_entries() {
+            entry.scope.hash(&mut hasher);
+            (entry.draft && entry.state.speculative_cache.is_some()).hash(&mut hasher);
+            entry.prefix_tags.hash(&mut hasher);
+        }
+        if self.supports_disk_kv_cache() {
+            crate::disk_kv_cache::store_revision().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Where the next disk checkpoint falls after `start` prompt tokens, if
+    /// the disk cache is on. Prompt processing stops there to save its state.
+    pub(crate) fn next_disk_checkpoint(&self, start: usize) -> Option<usize> {
+        let dir = self.disk_prompt_cache_dir()?;
+        let interval = crate::disk_kv_cache::checkpoint_interval(&dir, self.speculative.is_some());
+        let next = (start / interval + 1).checked_mul(interval)?;
+        (next >= crate::disk_kv_cache::min_tokens()).then_some(next)
+    }
+
+    /// Save the state reached part-way through a prompt, so a later prompt
+    /// that shares only this much can resume here. Nothing is kept in memory.
+    pub(crate) fn persist_disk_checkpoint(
+        &self,
+        scope: &str,
+        tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        draft: bool,
+        state: &PipelineStageSessionState,
+        prefix_tags: &[StoredPrefixTag],
+    ) {
+        self.persist_state_to_disk(
+            scope,
+            tokens,
+            image_keys,
+            draft,
+            state,
+            prefix_tags,
+            None,
+            crate::disk_kv_cache::CheckpointKind::Grid,
+        );
+    }
+
+    /// Save a state positioned right after `tokens` to the disk cache, if it
+    /// is on and the state is one a later prompt could resume from.
+    #[allow(clippy::too_many_arguments)]
+    fn persist_state_to_disk(
+        &self,
+        scope: &str,
+        tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        draft: bool,
+        state: &PipelineStageSessionState,
+        prefix_tags: &[StoredPrefixTag],
+        logits: Option<&Tensor>,
+        kind: crate::disk_kv_cache::CheckpointKind,
+    ) {
+        if tokens.len() < crate::disk_kv_cache::min_tokens() {
+            return;
+        }
+        let Some(dir) = self.disk_prompt_cache_dir() else {
+            return;
+        };
+        if !self.prompt_scope_allowed(scope)
+            || scope.starts_with(RESERVED_PROMPT_SCOPE_PREFIX)
+            || self.prompt_cache.max_entries == 0
+            || self.prompt_cache.max_bytes == 0
+            || !Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)
+            || (state.has_embedded_prompt && image_keys.is_empty())
+            || state.mrope_decode_delta.is_some()
+            // Rows computed under a prompt-length-dependent arithmetic rule
+            // are not a prefix of any other prompt's rows.
+            || state.text_arithmetic.is_some()
+            || state.next_position != tokens.len()
+            || state.next_position != state.kv_cache_tokens
+            || (draft
+                && state
+                    .speculative_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.next_position() != state.next_position))
+        {
+            return;
+        }
+        let sliding_layers = self.arch.rolling_evicted_kv_mask();
+        let sliding_draft_layers = self
+            .speculative
+            .as_ref()
+            .map_or_else(Vec::new, |draft| draft.rolling_evicted_kv_mask());
+        if let Err(error) = crate::disk_kv_cache::save_snapshot(
+            &dir,
+            crate::disk_kv_cache::max_disk_bytes(),
+            crate::disk_kv_cache::SnapshotSource {
+                scope,
+                draft,
+                tokens,
+                image_keys,
+                cache: &state.cache,
+                speculative: state.speculative_cache.as_ref(),
+                sliding_layers: &sliding_layers,
+                sliding_draft_layers: &sliding_draft_layers,
+                prefix_tags,
+                logits,
+                has_embedded_prompt: state.has_embedded_prompt,
+                fixed_cache_allocation_tokens: state.fixed_cache_allocation_tokens,
+                kind,
+            },
+        ) {
+            tracing::warn!(%error, "Could not save a disk KV snapshot");
+        }
+    }
+
+    /// Publish a previously captured split-stage prompt snapshot.
+    pub fn publish_split_prompt(&mut self, ticket: &Arc<()>) {
+        self.publish_prompt(ticket);
+    }
+
+    /// Next disk checkpoint boundary for a split stage during prefill.
+    pub fn split_next_disk_checkpoint(&self, start: usize, prompt_len: usize) -> Option<usize> {
+        let boundary = self.next_disk_checkpoint(start)?;
+        (boundary < prompt_len).then_some(boundary)
+    }
+
+    /// Sorted ascending prompt positions this split stage can restore for
+    /// `(scope, tokens)` from RAM or disk. Tail stages require logits when
+    /// resuming at `tokens.len()`; non-tail stages never hold logits.
+    pub fn split_cache_positions(&self, scope: &str, tokens: &[u32]) -> Vec<usize> {
+        if !self.prompt_scope_allowed(scope) || tokens.is_empty() {
+            return Vec::new();
+        }
+        let Ok(context) = TextRequestContext::new(tokens.len()) else {
+            return Vec::new();
+        };
+        if self.desired_text_arithmetic(context).is_some() {
+            return Vec::new();
+        }
+        let is_tail = self.position == crate::StagePosition::Tail;
+        let mut positions = std::collections::BTreeSet::new();
+        for entry in &self.prompt_cache.entries {
+            if entry.pending.is_none()
+                && entry.last_used.elapsed() < self.prompt_cache.ttl_for(scope)
+                && entry.scope == scope
+                && !entry.draft
+                && entry.image_keys.is_empty()
+                && entry.state.text_arithmetic.is_none()
+                && tokens.starts_with(&entry.tokens)
+                && self.can_fork_prompt_state_with_embedded(&entry.state, false)
+            {
+                let pos = entry.tokens.len();
+                if pos > 0 && (!is_tail || pos < tokens.len() || entry.logits.is_some()) {
+                    positions.insert(pos);
                 }
+            }
+        }
+        if tokens.len() >= crate::disk_kv_cache::min_tokens()
+            && let Some(dir) = self.disk_prompt_cache_dir()
+        {
+            for pos in crate::disk_kv_cache::available_resume_positions(
+                &dir,
+                scope,
+                tokens,
+                &[],
+                false,
+                is_tail,
+            ) {
+                positions.insert(pos);
+            }
+        }
+        positions.into_iter().collect()
+    }
+
+    /// Like [`Self::split_cache_positions`], and pins every matched RAM entry
+    /// for the lifetime of the returned lease so concurrent traffic cannot
+    /// evict a proposed prefix between `CACHE_PROPOSE` and `CACHE_COMMIT`.
+    pub fn pin_split_cache_positions(
+        &mut self,
+        scope: &str,
+        tokens: &[u32],
+    ) -> (Vec<usize>, Arc<()>) {
+        let lease = Arc::new(());
+        if !self.prompt_scope_allowed(scope) || tokens.is_empty() {
+            return (Vec::new(), lease);
+        }
+        let Ok(context) = TextRequestContext::new(tokens.len()) else {
+            return (Vec::new(), lease);
+        };
+        if self.desired_text_arithmetic(context).is_some() {
+            return (Vec::new(), lease);
+        }
+        let is_tail = self.position == crate::StagePosition::Tail;
+        let ttl = self.prompt_cache.ttl_for(scope);
+        let mut positions = std::collections::BTreeSet::new();
+        let mut matched_indices = Vec::new();
+        for (index, entry) in self.prompt_cache.entries.iter().enumerate() {
+            if entry.pending.is_none()
+                && entry.last_used.elapsed() < ttl
+                && entry.scope == scope
+                && !entry.draft
+                && entry.image_keys.is_empty()
+                && entry.state.text_arithmetic.is_none()
+                && tokens.starts_with(&entry.tokens)
+                && self.can_fork_prompt_state_with_embedded(&entry.state, false)
+            {
+                let pos = entry.tokens.len();
+                if pos > 0 && (!is_tail || pos < tokens.len() || entry.logits.is_some()) {
+                    positions.insert(pos);
+                    matched_indices.push(index);
+                }
+            }
+        }
+        let weak = Arc::downgrade(&lease);
+        for index in matched_indices {
+            let entry = &mut self.prompt_cache.entries[index];
+            entry.pins.retain(|pin| pin.strong_count() > 0);
+            entry.pins.push(weak.clone());
+        }
+        if tokens.len() >= crate::disk_kv_cache::min_tokens()
+            && let Some(dir) = self.disk_prompt_cache_dir()
+        {
+            for pos in crate::disk_kv_cache::available_resume_positions(
+                &dir,
+                scope,
+                tokens,
+                &[],
+                false,
+                is_tail,
+            ) {
+                positions.insert(pos);
+            }
+        }
+        (positions.into_iter().collect(), lease)
+    }
+
+    /// Restore this split stage's session state at the exact agreed position
+    /// `target_position`, checking RAM first and falling back to disk.
+    pub fn restore_split_session(
+        &mut self,
+        scope: &str,
+        tokens: &[u32],
+        target_position: usize,
+    ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>)>> {
+        self.prune_prompt_cache();
+        if !self.prompt_scope_allowed(scope)
+            || target_position == 0
+            || target_position > tokens.len()
+        {
+            return Ok(None);
+        }
+        let Ok(context) = TextRequestContext::new(tokens.len()) else {
+            return Ok(None);
+        };
+        if self.desired_text_arithmetic(context).is_some() {
+            return Ok(None);
+        }
+        let is_tail = self.position == crate::StagePosition::Tail;
+        let find_ram_match = |stage: &Self, check_budget: bool| {
+            stage
+                .prompt_cache
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| {
+                    entry.pending.is_none()
+                        && entry.scope == scope
+                        && !entry.draft
+                        && entry.image_keys.is_empty()
+                        && entry.state.text_arithmetic.is_none()
+                        && entry.tokens.len() == target_position
+                        && tokens.starts_with(&entry.tokens)
+                        && (!is_tail || target_position < tokens.len() || entry.logits.is_some())
+                        && if check_budget {
+                            stage.can_fork_prompt_state_with_embedded(&entry.state, false)
+                        } else {
+                            stage.can_fork_prompt_state_structurally(&entry.state, false)
+                        }
+                })
+                .map(|(index, _)| index)
+        };
+        let mut ram_idx = find_ram_match(self, true);
+        if ram_idx.is_none()
+            && let Some(structural_idx) = find_ram_match(self, false)
+        {
+            // Evict other unpinned idle snapshots if concurrent allocations
+            // tightened headroom between CACHE_PROPOSE and CACHE_COMMIT.
+            let needed_tokens = self.prompt_cache.entries[structural_idx]
+                .state
+                .kv_cache_tokens;
+            let needed_fixed = self.prompt_cache.entries[structural_idx]
+                .state
+                .fixed_cache_allocation_tokens;
+            if self.prepare_kv_budget_for_restore(needed_tokens, needed_fixed) {
+                ram_idx = find_ram_match(self, true);
+            }
+        }
+        if let Some(index) = ram_idx {
+            let entry = &self.prompt_cache.entries[index];
+            let state = self.fork_prompt_state(&entry.state)?;
+            let logits = entry.logits.clone();
+            let mut entry = self
+                .prompt_cache
+                .entries
+                .remove(index)
+                .expect("entry exists");
+            entry.last_used = Instant::now();
+            self.prompt_cache.entries.push_back(entry);
+            tracing::info!(
+                reused_prompt_tokens = target_position,
+                stage_position = ?self.position,
+                "Split stage prompt cache hit (RAM)"
+            );
+            return Ok(Some((state, logits)));
+        }
+        if tokens.len() < crate::disk_kv_cache::min_tokens() {
+            return Ok(None);
+        }
+        let Some(dir) = self.disk_prompt_cache_dir() else {
+            return Ok(None);
+        };
+        let device = self.device.clone();
+        let restored = match crate::disk_kv_cache::load_snapshot_at_admitted(
+            &dir,
+            scope,
+            tokens,
+            &[],
+            false,
+            target_position,
+            is_tail,
+            &device,
+            |reused, fixed_slots| self.prepare_kv_budget_for_restore(reused, fixed_slots),
+        ) {
+            Ok(Some(restored)) => restored,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::warn!(%error, "Could not restore split stage disk KV snapshot");
+                return Ok(None);
+            }
+        };
+        let reused = restored.reused;
+        let (capacity, allocated) = architectures::kv_cache_allocation_tokens(&restored.cache)?;
+        let mut state = self.new_session_state();
+        self.kv_token_budget.replace(0, reused);
+        self.kv_token_budget.replace_allocated(0, allocated);
+        self.kv_token_budget
+            .replace_fixed_allocated(0, restored.fixed_cache_allocation_tokens);
+        state.cache = restored.cache;
+        state.speculative_cache = restored.speculative_cache;
+        state.next_position = reused;
+        state.kv_cache_tokens = reused;
+        state.kv_cache_lane_capacity_tokens = capacity;
+        state.kv_cache_allocation_tokens = allocated;
+        state.fixed_cache_allocation_tokens = restored.fixed_cache_allocation_tokens;
+        state.has_embedded_prompt = restored.has_embedded_prompt;
+        Ok(Some((state, restored.logits)))
+    }
+
+    /// Persist a split stage's layer slice at `tokens` (to disk, and to RAM
+    /// when `is_turn_end`). Non-tail stages pass `logits = None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_split_prompt(
+        &mut self,
+        scope: &str,
+        tokens: &[u32],
+        full_prompt_tokens: usize,
+        state: &PipelineStageSessionState,
+        logits: Option<&Tensor>,
+        prefix_tags: &[PromptPrefixTag],
+        is_turn_end: bool,
+    ) -> Result<Option<Arc<()>>> {
+        self.prune_prompt_cache();
+        let stored_tags: Vec<StoredPrefixTag> = prefix_tags
+            .iter()
+            .map(|tag| StoredPrefixTag {
+                tag: tag.tag,
+                tokens: tag.estimated_tokens(full_prompt_tokens),
+            })
+            .filter(|tag| tag.tokens > 0 && tag.tokens <= tokens.len())
+            .collect();
+        self.persist_state_to_disk(
+            scope,
+            tokens,
+            &[],
+            false,
+            state,
+            &stored_tags,
+            logits,
+            if is_turn_end {
+                crate::disk_kv_cache::CheckpointKind::Turn
+            } else {
+                crate::disk_kv_cache::CheckpointKind::Grid
+            },
+        );
+        if !is_turn_end {
+            return Ok(None);
+        }
+        if !self.prompt_scope_allowed(scope)
+            || self.prompt_cache.max_entries == 0
+            || self.prompt_cache.max_bytes == 0
+            || !self.can_fork_prompt_state_structurally(state, false)
+            || state.next_position != tokens.len()
+        {
+            return Ok(None);
+        }
+        let logits_bytes = logits.map_or(0, |l| {
+            l.elem_count().saturating_mul(l.dtype().size_in_bytes())
+        });
+        let mut bytes = tokens
+            .len()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(scope.len())
+            .saturating_add(logits_bytes);
+        let mut attention_bytes = 0usize;
+        let mut fixed_state_bytes = 0usize;
+        for layer in state.cache.iter().flatten() {
+            let Ok(layer_bytes) = architectures::live_layer_cache_bytes(layer) else {
                 return Ok(None);
             };
-            self.prompt_cache.entries.remove(victim);
+            bytes = bytes.saturating_add(layer_bytes);
+            if matches!(layer, architectures::LayerCache::Attention(_)) {
+                attention_bytes = attention_bytes.saturating_add(layer_bytes);
+            } else {
+                fixed_state_bytes = fixed_state_bytes.saturating_add(layer_bytes);
+            }
+        }
+        if bytes > self.prompt_cache.max_bytes {
+            return Ok(None);
         }
         let extra_allocation_slots = bytes
             .saturating_sub(attention_bytes)
@@ -751,98 +1623,72 @@ impl PipelineStage {
                     .unwrap_or(usize::MAX)
                     .max(1),
             );
-        if self.max_total_kv_tokens.is_some_and(|max| {
-            self.total_kv_cache_allocation_tokens()
-                .saturating_add(state.kv_cache_tokens)
-                .saturating_add(state.fixed_cache_allocation_tokens)
-                .saturating_add(extra_allocation_slots)
-                > max / 2
-        }) {
-            if tokens.len() >= 1024 {
-                tracing::info!(
-                    prompt_tokens = tokens.len(),
-                    allocated = self.total_kv_cache_allocation_tokens(),
-                    kv_cache_tokens = state.kv_cache_tokens,
-                    max_total_kv_tokens = self.max_total_kv_tokens.unwrap_or(0),
-                    "Prompt snapshot rejected: exceeds half of KV token budget"
-                );
-            }
+        let Some(victims) = self.plan_capture_evictions(
+            bytes,
+            state.kv_cache_tokens,
+            state
+                .fixed_cache_allocation_tokens
+                .saturating_add(extra_allocation_slots),
+            |_| true,
+        ) else {
             return Ok(None);
-        }
+        };
+        self.evict_planned_entries(victims);
         let snapshot = self.fork_prompt_state(state)?;
-        let logits = architectures::copy_persistent_tensor(logits)?;
-        // Control cannot interleave with this exclusive stage borrow. Keep the
-        // fence at the actual insert as well as at capture admission.
+        let copied_logits = logits
+            .map(architectures::copy_persistent_tensor)
+            .transpose()?;
         if !self.prompt_scope_allowed(scope) {
             return Ok(None);
         }
-        self.maybe_persist_snapshot_to_disk(scope, draft, tokens, image_keys, &snapshot, &logits);
         let ticket = Arc::new(());
         self.kv_token_budget
-            .replace_allocated(0, extra_allocation_slots);
+            .replace_fixed_allocated(0, extra_allocation_slots);
         self.prompt_cache.entries.push_back(PromptEntry {
             scope: scope.to_owned(),
             tokens: tokens.to_vec(),
-            image_keys: image_keys.to_vec(),
-            draft,
-            shared_prefix,
+            image_keys: Vec::new(),
+            draft: false,
+            shared_prefix: false,
+            prefix_tags: stored_tags,
             state: snapshot,
-            logits: Some(logits),
+            logits: copied_logits,
             bytes,
             last_used: Instant::now(),
             pending: Some(Arc::downgrade(&ticket)),
+            pins: Vec::new(),
             extra_allocation_slots,
             budget: self.kv_token_budget.clone(),
         });
         Ok(Some(ticket))
     }
 
-    fn disk_cache_model_key(&self) -> String {
-        format!(
-            "{}_l{}_h{}_v{}_d{}",
-            self.family(),
-            self.cache.len(),
-            self.hidden_dim,
-            self.vocab_size,
-            usize::from(self.speculative.is_some()),
-        )
-    }
-
-    fn maybe_persist_snapshot_to_disk(
-        &self,
-        scope: &str,
-        draft: bool,
-        tokens: &[u32],
-        image_keys: &[ImageSpanKey],
-        snapshot: &PipelineStageSessionState,
-        logits: &Tensor,
-    ) {
-        if tokens.len() < crate::disk_kv_cache::min_tokens() {
-            return;
-        }
-        let Some(dir) = crate::disk_kv_cache::cache_dir(&self.disk_cache_model_key()) else {
-            return;
+    /// Check whether restoring `restored_tokens` + `fixed_slots` from disk
+    /// fits within the stage's KV budget, evicting idle RAM prompt snapshots
+    /// (and flushing Metal buffers) if needed before any disk I/O starts.
+    fn prepare_kv_budget_for_restore(
+        &mut self,
+        restored_tokens: usize,
+        fixed_slots: usize,
+    ) -> bool {
+        let Ok(needed_attn) =
+            self.predicted_allocation_for_cache(restored_tokens.max(1), true, 0, 0)
+        else {
+            return false;
         };
-        if let Err(error) = crate::disk_kv_cache::save_snapshot_async(
-            dir,
-            crate::disk_kv_cache::max_disk_bytes(),
-            scope.to_owned(),
-            draft,
-            tokens.to_vec(),
-            image_keys.to_vec(),
-            &snapshot.cache,
-            snapshot.speculative_cache.as_ref(),
-            logits,
-            snapshot.next_position,
-            snapshot.kv_cache_tokens,
-            snapshot.kv_cache_lane_capacity_tokens,
-            snapshot.fixed_cache_allocation_tokens,
-            snapshot.has_embedded_prompt,
-        ) {
-            tracing::warn!(%error, "Could not schedule disk KV snapshot save");
+        let needed_fixed = fixed_slots.max(self.fixed_cache_budget_tokens());
+        if !self.can_admit_additional_state(needed_attn, needed_fixed) {
+            let before = self.prompt_cache.entries.len();
+            self.release_prompt_cache_under_pressure_for(needed_attn, needed_fixed);
+            if self.prompt_cache.entries.len() < before && self.device.is_metal() {
+                let _ = self.device.synchronize();
+            }
         }
+        self.can_admit_additional_state(needed_attn, needed_fixed)
     }
 
+    /// Restore the longest stored prefix of `tokens`. Returns the state, the
+    /// logits when the whole prompt was stored, and how many tokens it covers.
     fn try_restore_from_disk(
         &mut self,
         scope: &str,
@@ -850,42 +1696,51 @@ impl PipelineStage {
         image_keys: &[ImageSpanKey],
         draft: bool,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
-        if tokens.len() < crate::disk_kv_cache::min_tokens() {
+        if !self.prompt_scope_allowed(scope) || tokens.len() < crate::disk_kv_cache::min_tokens() {
             return Ok(None);
         }
-        let Some(dir) = crate::disk_kv_cache::cache_dir(&self.disk_cache_model_key()) else {
+        if TextRequestContext::new(tokens.len())
+            .is_ok_and(|context| self.desired_text_arithmetic(context).is_some())
+        {
+            return Ok(None);
+        }
+        let Some(dir) = self.disk_prompt_cache_dir() else {
             return Ok(None);
         };
-        let Some(restored) = crate::disk_kv_cache::load_best_snapshot(
+        let device = self.device.clone();
+        let restored = match crate::disk_kv_cache::load_best_snapshot_admitted(
             &dir,
             scope,
             tokens,
             image_keys,
             draft,
-            &self.device,
-        )?
-        else {
-            return Ok(None);
+            &device,
+            |reused, fixed_slots| self.prepare_kv_budget_for_restore(reused, fixed_slots),
+        ) {
+            Ok(Some(restored)) => restored,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                // A damaged cache file costs a cold prefill, not the request.
+                tracing::warn!(%error, "Could not restore a disk KV snapshot");
+                return Ok(None);
+            }
         };
-        let reused = restored.tokens.len();
+        let reused = restored.reused;
+        let (capacity, allocated) = architectures::kv_cache_allocation_tokens(&restored.cache)?;
         let mut state = self.new_session_state();
-        let kv_alloc = restored
-            .kv_cache_lane_capacity_tokens
-            .max(restored.kv_cache_tokens);
-        self.kv_token_budget.replace(0, restored.kv_cache_tokens);
-        self.kv_token_budget.replace_allocated(
-            0,
-            kv_alloc.saturating_add(restored.fixed_cache_allocation_tokens),
-        );
+        self.kv_token_budget.replace(0, reused);
+        self.kv_token_budget.replace_allocated(0, allocated);
+        self.kv_token_budget
+            .replace_fixed_allocated(0, restored.fixed_cache_allocation_tokens);
         state.cache = restored.cache;
         state.speculative_cache = restored.speculative_cache;
-        state.next_position = restored.next_position;
-        state.kv_cache_tokens = restored.kv_cache_tokens;
-        state.kv_cache_lane_capacity_tokens = restored.kv_cache_lane_capacity_tokens;
-        state.kv_cache_allocation_tokens = kv_alloc;
+        state.next_position = reused;
+        state.kv_cache_tokens = reused;
+        state.kv_cache_lane_capacity_tokens = capacity;
+        state.kv_cache_allocation_tokens = allocated;
         state.fixed_cache_allocation_tokens = restored.fixed_cache_allocation_tokens;
         state.has_embedded_prompt = restored.has_embedded_prompt;
-        Ok(Some((state, Some(restored.logits), reused)))
+        Ok(Some((state, restored.logits, reused)))
     }
 
     /// Transfer a fenced input boundary for an explicit caller cancellation in
@@ -904,7 +1759,7 @@ impl PipelineStage {
             || self.prompt_cache.max_bytes == 0
             || state.resume_invalidated
             || state.speculative_cache.is_some()
-            || !self.can_fork_prompt_state(state)
+            || !self.can_fork_prompt_state_structurally(state, false)
             || state.next_position != tokens.len()
         {
             return false;
@@ -923,46 +1778,42 @@ impl PipelineStage {
         if bytes > self.prompt_cache.max_bytes {
             return false;
         }
-        while self.prompt_cache.entries.len() >= self.prompt_cache.max_entries
-            || self.prompt_cache_bytes().saturating_add(bytes) > self.prompt_cache.max_bytes
-        {
-            let victim = self.prompt_cache.entries.iter().position(|entry| {
-                !entry.shared_prefix
-                    || entry.scope != scope
-                    || entry.draft != draft
-                    || !tokens.starts_with(&entry.tokens)
-            });
-            let Some(victim) = victim else { return false };
-            self.prompt_cache.entries.remove(victim);
-        }
         let extra_allocation_slots = metadata_bytes.div_ceil(
             usize::try_from(self.kv_budget_bytes_per_token)
                 .unwrap_or(usize::MAX)
                 .max(1),
         );
         // KV and fixed-state charges move with the state. Only identity is new.
-        if self.max_total_kv_tokens.is_some_and(|max| {
-            self.total_kv_cache_allocation_tokens()
-                .saturating_add(extra_allocation_slots)
-                > max / 2
-        }) || !self.reserved_prompt_scope_registered(scope)
-        {
+        let Some(victims) =
+            self.plan_capture_evictions(bytes, 0, extra_allocation_slots, |entry| {
+                !entry.shared_prefix
+                    || entry.scope != scope
+                    || entry.draft != draft
+                    || !tokens.starts_with(&entry.tokens)
+            })
+        else {
+            return false;
+        };
+        if !self.reserved_prompt_scope_registered(scope) {
             return false;
         }
+        self.evict_planned_entries(victims);
         let snapshot = std::mem::replace(state, self.new_session_state());
         self.kv_token_budget
-            .replace_allocated(0, extra_allocation_slots);
+            .replace_fixed_allocated(0, extra_allocation_slots);
         self.prompt_cache.entries.push_back(PromptEntry {
             scope: scope.to_owned(),
             tokens: tokens.to_vec(),
             image_keys: Vec::new(),
             draft,
             shared_prefix: false,
+            prefix_tags: Vec::new(),
             state: snapshot,
             logits: None,
             bytes,
             last_used: Instant::now(),
             pending: None,
+            pins: Vec::new(),
             extra_allocation_slots,
             budget: self.kv_token_budget.clone(),
         });
@@ -971,22 +1822,34 @@ impl PipelineStage {
 
     pub(crate) fn publish_prompt(&mut self, ticket: &Arc<()>) -> bool {
         self.prune_prompt_cache();
-        for entry in &mut self.prompt_cache.entries {
-            if entry
+        let index = self.prompt_cache.entries.iter().position(|entry| {
+            entry
                 .pending
                 .as_ref()
                 .is_some_and(|pending| pending.ptr_eq(&Arc::downgrade(ticket)))
-            {
-                entry.pending = None;
-                entry.last_used = Instant::now();
-                tracing::debug!(
-                    prompt_tokens = entry.tokens.len(),
-                    bytes = entry.bytes,
-                    "Retained continuous prompt cache"
-                );
-                return true;
-            }
+        });
+        if let Some(index) = index {
+            let mut entry = self
+                .prompt_cache
+                .entries
+                .remove(index)
+                .expect("entry exists");
+            entry.pending = None;
+            entry.last_used = Instant::now();
+            tracing::info!(
+                prompt_tokens = entry.tokens.len(),
+                bytes = entry.bytes,
+                "Retained continuous prompt cache"
+            );
+            // Move the newly published snapshot to the MRU back so LRU eviction
+            // tracks actual publication/use order rather than capture order.
+            self.prompt_cache.entries.push_back(entry);
+            return true;
         }
+        tracing::info!(
+            entries = self.prompt_cache.entries.len(),
+            "Prompt snapshot not retained: its pending entry was already pruned"
+        );
         false
     }
 }
@@ -1000,6 +1863,129 @@ mod tests {
     use crate::session_state_tests::{preallocated_test_stage, test_stage};
 
     include!("prompt_cache_model_audit_tests.rs");
+
+    #[test]
+    fn a_stage_holding_part_of_a_model_has_its_own_disk_cache_key() {
+        let mut stage = test_stage();
+        let whole = stage.disk_cache_model_key();
+        stage.layer_range = crate::LayerRange::new(0, 20, 40);
+        let head = stage.disk_cache_model_key();
+        stage.layer_range = crate::LayerRange::new(20, 40, 40);
+        let tail = stage.disk_cache_model_key();
+        assert_eq!(head, format!("{whole}_r0_20"));
+        assert_eq!(tail, format!("{whole}_r20_40"));
+        // Another whole model keeps the key it always had.
+        stage.layer_range = crate::LayerRange::solo(40);
+        assert_eq!(stage.disk_cache_model_key(), whole);
+    }
+
+    #[test]
+    fn quantized_kv_stage_disables_disk_cache_and_isolates_model_key() -> Result<()> {
+        let mut stage = test_stage();
+        let f16_key = stage.disk_cache_model_key();
+        assert!(stage.supports_disk_kv_cache());
+
+        stage.quant_config = Some(Arc::new(crate::turboquant::TurboQuantConfig::try_new(
+            8, 64, 42,
+        )?));
+        let q8_key = stage.disk_cache_model_key();
+        assert_ne!(q8_key, f16_key);
+        assert!(q8_key.contains("_q8"), "expected _q8 in key: {q8_key}");
+        assert!(!stage.supports_disk_kv_cache());
+        assert!(stage.disk_prompt_cache_dir().is_none());
+        assert!(stage.next_disk_checkpoint(0).is_none());
+        let tokens = vec![1u32; crate::disk_kv_cache::min_tokens() + 64];
+        assert!(
+            stage
+                .try_restore_from_disk("owner", &tokens, &[], false)?
+                .is_none()
+        );
+        assert!(
+            stage
+                .restore_split_session("owner", &tokens, tokens.len())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_snapshots_are_listed_once_published_and_change_the_revision() -> Result<()> {
+        use candle_core::{DType, Device};
+        let mut stage = test_stage();
+        stage.kv_budget_bytes_per_token = 1;
+        stage.vocab_size = 256;
+        stage.set_max_total_kv_tokens(32768)?;
+        let mut state = stage.new_session_state();
+        let row = Tensor::ones((1, 1, 1, 1), DType::F16, &Device::Cpu)?;
+        state.cache[0] = Some(LayerCache::Attention(KvCache::F16 {
+            k: row.clone(),
+            v: row,
+        }));
+        state.next_position = 1;
+        state.kv_cache_tokens = 1;
+        state.kv_cache_lane_capacity_tokens = 1;
+        state.kv_cache_allocation_tokens = 1;
+        state.kv_token_budget.add(1);
+        state.kv_token_budget.replace_allocated(0, 1);
+        let logits = Tensor::zeros(256, DType::F32, &Device::Cpu)?;
+
+        let empty = stage.prompt_cache_revision();
+        let tags = [StoredPrefixTag { tag: 9, tokens: 1 }];
+        let ticket = stage
+            .capture_prompt_with_images("owner", &[0], &[], false, &state, &logits, false, &tags)?
+            .expect("the snapshot fits");
+        // A snapshot cannot be resumed from until its request has finished.
+        assert!(stage.prompt_cache_memory_inventory().is_empty());
+        stage.publish_prompt(&ticket);
+        assert_eq!(
+            stage.prompt_cache_memory_inventory(),
+            [PromptCacheInventoryEntry {
+                scope: "owner".into(),
+                tag: 9,
+                tokens: 1,
+                on_disk: false,
+                has_draft: false,
+            }]
+        );
+        let published = stage.prompt_cache_revision();
+        assert_ne!(published, empty);
+        stage.clear_prompt_cache();
+        assert!(stage.prompt_cache_memory_inventory().is_empty());
+        assert_ne!(stage.prompt_cache_revision(), published);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_inventory_lists_each_prefix_once_as_held_in_memory() {
+        let entry = |tag, tokens, on_disk| PromptCacheInventoryEntry {
+            scope: "s".into(),
+            tag,
+            tokens,
+            on_disk,
+            has_draft: false,
+        };
+        let merged = merge_prompt_cache_inventory(
+            vec![entry(1, 100, false)],
+            vec![entry(1, 120, true), entry(2, 50, true), entry(3, 10, true)],
+            2,
+        );
+        assert_eq!(merged, [entry(1, 120, false), entry(2, 50, true)]);
+
+        let plain = PromptCacheInventoryEntry {
+            scope: "s".into(),
+            tag: 9,
+            tokens: 80,
+            on_disk: false,
+            has_draft: false,
+        };
+        let draft = PromptCacheInventoryEntry {
+            has_draft: true,
+            tokens: 150,
+            ..plain.clone()
+        };
+        let distinct = merge_prompt_cache_inventory(vec![plain.clone()], vec![draft.clone()], 8);
+        assert_eq!(distinct, [plain, draft]);
+    }
 
     #[test]
     fn automatic_snapshot_admission_tracks_bounded_headroom_and_explicit_disable() -> Result<()> {
@@ -1221,7 +2207,7 @@ mod tests {
             .max(stage.total_kv_cache_tokens())
             + short.kv_cache_tokens
             + short.fixed_cache_allocation_tokens;
-        stage.max_total_kv_tokens = Some(available * 2);
+        stage.max_total_kv_tokens = Some(available);
         assert!(stage.can_fork_prompt_state(&stage.prompt_cache.entries[0].state));
         assert!(!stage.can_fork_prompt_state(&stage.prompt_cache.entries[1].state));
         let prompt = [0, 1, 0, 1, 0];
@@ -2269,6 +3255,392 @@ mod tests {
         assert!(oversized.step_with_prefill_budget(&mut stage, 2)?.is_none());
         assert!(!oversized.retain_cancelled_input_prefix(&mut stage, scope));
         assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn high_fixed_state_prompt_cache_captures_evicts_and_reuses_without_half_lockout() -> Result<()>
+    {
+        let mut stage = crate::session_state_tests::recurrent_stage(false);
+        // Simulate a high-fixed-state hybrid stage: 64 KiB/tok, 192 MiB fixed
+        // per session (3,072 slots), 16,384 headroom slots (8,192 resident on CPU).
+        // Under the legacy max/2 gate (4,096 slots), two copies of fixed state
+        // (6,144 slots) locked out even a 1-token prompt snapshot.
+        stage.kv_budget_bytes_per_token = 65_536;
+        stage.fixed_cache_bytes = 3_072 * 65_536;
+        stage.set_max_total_kv_tokens(16_384)?;
+        // Automatic byte limit accounts for one fixed-state footprint while
+        // staying capped at half of resident bytes.
+        let resident_bytes = stage.max_resident_kv_allocation_tokens().unwrap() * 65_536;
+        assert!(stage.prompt_cache_max_bytes() > stage.fixed_cache_bytes);
+        assert!(stage.prompt_cache_max_bytes() <= resident_bytes / 2);
+
+        let mut first = generation(&stage, "owner", &[0, 1, 0, 1]);
+        finish(&mut stage, &mut first)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert_eq!(
+            stage.prompt_cache_match_tokens("owner", &[0, 1, 0, 1, 0]),
+            (0, 4)
+        );
+
+        let mut warm = generation(&stage, "owner", &[0, 1, 0, 1, 0]);
+        finish(&mut stage, &mut warm)?;
+        assert_eq!(warm.reused_prompt_tokens(), 4);
+
+        // Tight headroom that fits 1 live session + 1 snapshot (2 * 3,072 fixed
+        // + 2 * 4 attn) but NOT 1 live session + 2 snapshots (3 * 3,072 fixed)
+        // must evict the older LRU snapshot to capture the newer prompt cleanly.
+        stage.clear_prompt_cache();
+        stage.set_max_total_kv_tokens(9_000)?;
+        let mut a = generation(&stage, "owner", &[0, 0, 0, 0]);
+        finish(&mut stage, &mut a)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        let mut b = generation(&stage, "owner", &[1, 1, 1, 1]);
+        finish(&mut stage, &mut b)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert_eq!(stage.prompt_cache.entries[0].tokens, vec![1, 1, 1, 1]);
+        assert!(stage.reuse_prompt("owner", &[1, 1, 1, 1], true)?.is_some());
+
+        // An un-admittable capture (both by byte ceiling and by KV headroom)
+        // must not evict the existing good snapshot.
+        stage.set_prompt_cache_byte_ceiling(Some(stage.prompt_cache.entries[0].bytes));
+        let mut too_many_bytes = generation(&stage, "owner", &[0; 16]);
+        finish(&mut stage, &mut too_many_bytes)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert_eq!(stage.prompt_cache.entries[0].tokens, vec![1, 1, 1, 1]);
+
+        stage.set_prompt_cache_byte_ceiling(None);
+        stage.set_max_total_kv_tokens(6_300)?;
+        let mut too_much_kv = generation(&stage, "owner", &[0; 64]);
+        finish(&mut stage, &mut too_much_kv)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert_eq!(stage.prompt_cache.entries[0].tokens, vec![1, 1, 1, 1]);
+
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_prompt_updates_lru_order_and_pressure_prefers_non_shared_victims() -> Result<()> {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 2, Duration::from_secs(300));
+        // Request A captures first, then Request B captures and publishes first,
+        // then Request A publishes last -> Request A must become MRU so a third
+        // capture evicts Request B rather than Request A.
+        let mut req_a = generation(&stage, "owner", &[0, 0]);
+        req_a.step(&mut stage)?;
+        let mut req_b = generation(&stage, "owner", &[0, 1]);
+        finish(&mut stage, &mut req_b)?;
+        finish(&mut stage, &mut req_a)?;
+
+        let mut req_c = generation(&stage, "owner", &[1, 1]);
+        finish(&mut stage, &mut req_c)?;
+        assert!(stage.reuse_prompt("owner", &[0, 1], true)?.is_none());
+        assert!(stage.reuse_prompt("owner", &[0, 0], true)?.is_some());
+        assert!(stage.reuse_prompt("owner", &[1, 1], true)?.is_some());
+
+        // Under KV pressure, non-shared turn entries evict before shared prefixes
+        // even when the shared prefix was captured earlier.
+        stage.clear_prompt_cache();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let mut shared = generation(&stage, "owner", &vec![0; 70]);
+        shared.set_shared_prompt_prefix(64);
+        finish(&mut stage, &mut shared)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 2);
+        assert!(stage.prompt_cache.entries[0].shared_prefix);
+        assert!(!stage.prompt_cache.entries[1].shared_prefix);
+
+        let shared_attn = stage.prompt_cache.entries[0]
+            .state
+            .kv_cache_allocation_tokens;
+        let shared_extra = stage.prompt_cache.entries[0].extra_allocation_slots;
+        let turn_attn = stage.prompt_cache.entries[1]
+            .state
+            .kv_cache_allocation_tokens;
+        let turn_extra = stage.prompt_cache.entries[1].extra_allocation_slots;
+        // Pick headroom that fits the shared prefix + 1 new slot, requiring
+        // eviction of only one entry: the non-shared turn must go first.
+        let headroom = 2 * (shared_attn + turn_attn) + shared_extra + turn_extra;
+        stage.set_max_total_kv_tokens(headroom)?;
+        stage.release_prompt_cache_under_pressure_for(1, 0);
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        assert!(stage.prompt_cache.entries[0].shared_prefix);
+
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multimodal_shared_prompt_prefix_captures_covered_images_and_reuses_next_turn() -> Result<()>
+    {
+        use crate::architectures::ImageEmbeddingSpan;
+        use candle_core::{DType, Device};
+
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 1,
+            ..Default::default()
+        };
+        let prompt = vec![0u32; 80];
+        let img1 = ImageEmbeddingSpan {
+            start: 10,
+            embeddings: Tensor::ones((4, stage.hidden_dim), DType::F32, &Device::Cpu)?,
+            bidirectional: false,
+            digest: Some([1u8; 32]),
+        };
+        let img2 = ImageEmbeddingSpan {
+            start: 70,
+            embeddings: Tensor::ones((4, stage.hidden_dim), DType::F32, &Device::Cpu)?,
+            bidirectional: false,
+            digest: Some([2u8; 32]),
+        };
+
+        let mut first = GenerationSession::new_with_image_spans(
+            &stage,
+            prompt.clone(),
+            vec![img1.clone(), img2],
+            params.clone(),
+            Vec::new(),
+        )?;
+        first.enable_prompt_cache("owner".to_string());
+        // Mid-image boundary (inside 10..14) must be ignored.
+        first.set_shared_prompt_prefix(12);
+        // Valid boundary at 64 covers img1 (10..14) and excludes img2 (70..74).
+        first.set_shared_prompt_prefix(64);
+        finish(&mut stage, &mut first)?;
+
+        assert_eq!(
+            stage.prompt_cache.entries.len(),
+            2,
+            "multimodal session should publish both the shared prefix and full prompt"
+        );
+        let shared_entry = stage
+            .prompt_cache
+            .entries
+            .iter()
+            .find(|entry| entry.shared_prefix)
+            .expect("shared multimodal prefix snapshot should be captured");
+        assert_eq!(shared_entry.tokens.len(), 64);
+        assert_eq!(shared_entry.image_keys.len(), 1);
+        assert_eq!(shared_entry.image_keys[0].digest, [1u8; 32]);
+
+        // Next turn keeps the same 64-token prefix + img1 and changes the suffix.
+        let mut next_prompt = vec![0u32; 64];
+        next_prompt.extend(vec![1u32; 10]);
+        let mut second = GenerationSession::new_with_image_spans(
+            &stage,
+            next_prompt,
+            vec![img1],
+            params,
+            Vec::new(),
+        )?;
+        second.enable_prompt_cache("owner".to_string());
+        finish(&mut stage, &mut second)?;
+        assert_eq!(second.reused_prompt_tokens(), 64);
+
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_active_cache_and_sequential_generate_preserve_published_prompt_cache() -> Result<()> {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let mut first = generation(&stage, "owner", &[0, 1, 0, 1]);
+        finish(&mut stage, &mut first)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        // Simulate a same-model solo side-request running on the sequential
+        // path (`stage.generate`) followed by re-entering continuous runtime
+        // (`stage.clear_active_cache`).
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 2,
+            ..Default::default()
+        };
+        stage.clear_active_cache();
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+        let _ = stage.generate(vec![1, 0], &params, &[], 0, |_| true)?;
+        assert!(stage.kv_cache_tokens() > 0);
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        stage.clear_active_cache();
+        assert_eq!(stage.kv_cache_tokens(), 0);
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        // Follow-up continuous session still hits the preserved RAM snapshot.
+        let mut warm = generation(&stage, "owner", &[0, 1, 0, 1, 0]);
+        finish(&mut stage, &mut warm)?;
+        assert_eq!(warm.reused_prompt_tokens(), 4);
+
+        // Explicit `clear_cache` still clears both active cache and prompt cache.
+        stage.clear_cache();
+        assert!(stage.prompt_cache.entries.is_empty());
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_prompt_prefix_captures_non_shared_separately_from_shared_prefix() -> Result<()> {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let prompt: Vec<u32> = (0..192).map(|i| (i % 2) as u32).collect();
+        let mut session = generation(&stage, "owner", &prompt);
+        session.set_shared_prompt_prefix(64);
+        session.set_turn_prompt_prefix(128);
+        finish(&mut stage, &mut session)?;
+
+        // Shared prefix (len 64) is protected as shared_prefix=true; the
+        // pre-reminder turn boundary (len 128) and full prompt (len 192) are
+        // captured with shared_prefix=false so they evict before shared prefixes.
+        let shared = stage
+            .prompt_cache
+            .entries
+            .iter()
+            .find(|entry| entry.tokens.len() == 64)
+            .expect("shared prefix snapshot");
+        assert!(shared.shared_prefix);
+        let turn = stage
+            .prompt_cache
+            .entries
+            .iter()
+            .find(|entry| entry.tokens.len() == 128)
+            .expect("turn pre-reminder snapshot");
+        assert!(!turn.shared_prefix);
+        assert!(
+            stage
+                .prompt_cache
+                .entries
+                .iter()
+                .any(|entry| entry.tokens.len() == 192 && !entry.shared_prefix)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_prompt_cache_inventory_preserves_plain_disk_entry_when_draft_ram_merges() {
+        let memory = vec![PromptCacheInventoryEntry {
+            scope: "owner".into(),
+            tag: 42,
+            tokens: 4_096,
+            on_disk: false,
+            has_draft: true,
+        }];
+        let disk = vec![PromptCacheInventoryEntry {
+            scope: "owner".into(),
+            tag: 42,
+            tokens: 4_096,
+            on_disk: true,
+            has_draft: true,
+        }];
+        let merged = merge_prompt_cache_inventory(memory, disk, 16);
+        assert!(merged.iter().any(|entry| {
+            entry.tag == 42 && entry.has_draft && !entry.on_disk && entry.tokens == 4_096
+        }));
+        assert!(merged.iter().any(|entry| {
+            entry.tag == 42 && !entry.has_draft && entry.on_disk && entry.tokens == 4_096
+        }));
+    }
+
+    #[test]
+    fn pin_split_cache_positions_protects_ram_entry_until_lease_drops() -> Result<()> {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 2, Duration::from_secs(300));
+        let mut first = generation(&stage, "owner", &[0, 1, 0, 1]);
+        first.set_speculative_decoding_enabled(&stage, false);
+        finish(&mut stage, &mut first)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        let (positions, lease) = stage.pin_split_cache_positions("owner", &[0, 1, 0, 1, 0]);
+        assert_eq!(positions, vec![4]);
+
+        // Under extreme KV pressure, the pinned entry must not be evicted.
+        stage.set_max_total_kv_tokens(stage.fixed_cache_budget_tokens() + 16)?;
+        stage.release_prompt_cache_under_pressure_for(100, 0);
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        // Once the negotiation lease drops, normal pressure eviction resumes.
+        drop(lease);
+        stage.release_prompt_cache_under_pressure_for(100, 0);
+        assert!(stage.prompt_cache.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_kv_budget_for_restore_evicts_idle_ram_and_declines_when_active_exhausts_budget()
+    -> Result<()> {
+        let mut stage = test_stage();
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let mut first = generation(&stage, "owner", &[0, 1, 0, 1]);
+        first.set_speculative_decoding_enabled(&stage, false);
+        finish(&mut stage, &mut first)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        // Pick a restore size and resident ceiling where the restore fits only
+        // after evicting the idle RAM snapshot.
+        let one_restore = stage.predicted_allocation_for_cache(64, true, 0, 0)?;
+        let fixed = stage.fixed_cache_budget_tokens();
+        let tight_total = one_restore * 2 + fixed;
+        stage.set_max_total_kv_tokens(tight_total)?;
+        assert!(!stage.can_admit_additional_state(one_restore, fixed));
+        assert!(stage.prepare_kv_budget_for_restore(64, 0));
+        assert!(stage.prompt_cache.entries.is_empty());
+
+        // When requested restore exceeds the entire resident budget even with
+        // an empty prompt cache, admission must decline before any disk read.
+        assert!(!stage.prepare_kv_budget_for_restore(one_restore * 4 + 64, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn batched_decode_with_spare_lane_capacity_preserves_ram_prompt_cache() -> Result<()> {
+        // Test an independent-lane architecture (`decode_batch_uses_packed_cache == false`,
+        // matching Qwen3.5 / DeepSeek / GLM5) where lanes with spare capacity
+        // should charge 0 incremental slots and never evict RAM prompt cache.
+        let mut stage = test_stage();
+        stage.arch = Box::new(crate::session_state_tests::independent_batch_test_architecture());
+        stage.preallocated_kv_cache = true;
+        stage.set_prompt_cache_limits(1024 * 1024, 4, Duration::from_secs(300));
+        let mut cached = generation(&stage, "owner", &[0, 1, 0, 1]);
+        cached.set_speculative_decoding_enabled(&stage, false);
+        finish(&mut stage, &mut cached)?;
+        assert_eq!(stage.prompt_cache.entries.len(), 1);
+
+        let mut sessions = (0..4)
+            .map(|_| stage.new_session_state())
+            .collect::<Vec<_>>();
+        for state in &mut sessions {
+            let _ = stage.forward_with_session(
+                state,
+                crate::architectures::StageInput::Tokens(vec![0, 1]),
+                2,
+                0,
+            )?;
+        }
+        let used = stage.total_kv_cache_allocation_tokens();
+        // Set resident budget tightly above current allocation (far below the
+        // old quadratic `lanes * sum(cap + 64)` over-charge of >1,000 slots).
+        stage.set_max_total_kv_tokens((used + 16) * 2)?;
+
+        let mut refs = sessions.iter_mut().collect::<Vec<_>>();
+        let _ = stage.forward_batch_with_sessions(
+            &mut refs,
+            crate::DecodeBatchInputs::Solo(&[0, 1, 0, 1]),
+        )?;
+        assert_eq!(
+            stage.prompt_cache.entries.len(),
+            1,
+            "batched decode on independent lanes with spare capacity must not evict RAM prompt cache"
+        );
+        for state in &mut sessions {
+            stage.clear_session_state(state);
+        }
+        stage.clear_prompt_cache();
         Ok(())
     }
 }

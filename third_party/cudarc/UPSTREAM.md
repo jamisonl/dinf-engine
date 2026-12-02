@@ -33,8 +33,10 @@ of a decode step's many small launches:
   the driver.
 - `src/driver/safe/mod.rs`: exports the module.
 
-Pool memory is returned to the driver only when its stream is dropped.
-`capture_window::pool_bytes` reports the pool's size.
+Pool memory is returned to the driver when its stream is dropped (along with its
+non-blocking helper copy stream) or explicitly trimmed while idle via
+`capture_window::trim_idle_pool`. `capture_window::pool_bytes` reports the
+pool's size.
 
 Remove the workspace patch and this directory if cudarc gains a stream
 capture mode that covers allocation, or if the engine stops capturing

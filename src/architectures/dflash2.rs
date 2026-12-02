@@ -453,6 +453,9 @@ impl DraftBlock {
     }
 }
 
+/// Target rows fused and projected together while injecting a prompt chunk.
+const INJECT_ROWS_PER_SLICE: usize = 512;
+
 /// Loaded DFlash 2 draft model.
 pub(crate) struct DFlash2Draft {
     target_layers: Vec<usize>,
@@ -469,7 +472,9 @@ pub(crate) struct DFlash2Draft {
     output_norm: RmsNorm,
     selector_hidden: DraftQMatMul,
     selector_predecessor: CandleEmbedding,
+    selector_predecessor_device: Device,
     selector_successor: CandleEmbedding,
+    selector_successor_device: Device,
     selector_top_k: usize,
     token_embedding: Arc<QTensor>,
     target_output: super::qwen35::Qwen35QMatMul,
@@ -706,6 +711,10 @@ impl DFlash2Draft {
             ?target_layers,
             "DFlash 2 draft loaded"
         );
+        let selector_predecessor_qt = take_qtensor(&mut tensors, "selector_predecessor.weight")?;
+        let selector_predecessor_device = selector_predecessor_qt.device();
+        let selector_successor_qt = take_qtensor(&mut tensors, "selector_successor.weight")?;
+        let selector_successor_device = selector_successor_qt.device();
         Ok(Self {
             target_layers,
             block_size,
@@ -720,14 +729,10 @@ impl DFlash2Draft {
             blocks,
             output_norm: take_norm(&mut tensors, "output_norm.weight", device, eps)?,
             selector_hidden: take_linear(&mut tensors, "selector_hidden.weight", device)?,
-            selector_predecessor: CandleEmbedding::from_arc(take_qtensor(
-                &mut tensors,
-                "selector_predecessor.weight",
-            )?)?,
-            selector_successor: CandleEmbedding::from_arc(take_qtensor(
-                &mut tensors,
-                "selector_successor.weight",
-            )?)?,
+            selector_predecessor: CandleEmbedding::from_arc(selector_predecessor_qt)?,
+            selector_predecessor_device,
+            selector_successor: CandleEmbedding::from_arc(selector_successor_qt)?,
+            selector_successor_device,
             selector_top_k,
             token_embedding,
             target_output: shared.output,
@@ -738,12 +743,15 @@ impl DFlash2Draft {
     }
 
     pub(crate) fn cache_budget_bytes(&self) -> Result<usize> {
-        let vector = super::fixed_state_tensor_bytes(
-            &[self.kv_heads, self.sliding_window, self.head_dim],
-            &self.device,
-        )?;
-        vector
-            .checked_mul(2)
+        // Rolling injected KV is stored as exact-size F16 tensors via
+        // `copy_persistent_tensor` (no F32 widening or power-of-two pooling)
+        // for at most `sliding_window - block_size` historical positions.
+        let retained_past = self.sliding_window.saturating_sub(self.block_size);
+        self.kv_heads
+            .checked_mul(retained_past)
+            .and_then(|elements| elements.checked_mul(self.head_dim))
+            .and_then(|elements| elements.checked_mul(DType::F16.size_in_bytes()))
+            .and_then(|bytes| bytes.checked_mul(2))
             .and_then(|bytes| bytes.checked_mul(self.blocks.len()))
             .context("draft request cache size overflow")
     }
@@ -759,6 +767,10 @@ impl DFlash2Draft {
         &self.target_layers
     }
 
+    pub(crate) fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
+        vec![self.sliding_window > 0; self.blocks.len()]
+    }
+
     pub(crate) fn block_size(&self) -> usize {
         self.block_size
     }
@@ -770,9 +782,20 @@ impl DFlash2Draft {
     /// A complete CPU drafter with zero weights for session boundary tests.
     #[cfg(test)]
     pub(crate) fn test_zero_draft(block_size: usize, context_length: usize) -> Result<Self> {
+        Self::test_zero_draft_on(block_size, context_length, context_length, &Device::Cpu)
+    }
+
+    /// [`Self::test_zero_draft`] on `device`, keeping `sliding_window` rows.
+    #[cfg(test)]
+    pub(crate) fn test_zero_draft_on(
+        block_size: usize,
+        context_length: usize,
+        sliding_window: usize,
+        device: &Device,
+    ) -> Result<Self> {
         use candle_core::quantized::GgmlDType;
 
-        let device = Device::Cpu;
+        let device = device.clone();
         let matrix = |rows, cols| -> Result<QMatMul> {
             let tensor = Tensor::zeros((rows, cols), DType::F32, &device)?;
             Ok(QMatMul::from_arc(Arc::new(QTensor::quantize(
@@ -815,7 +838,7 @@ impl DFlash2Draft {
             heads: 1,
             kv_heads: 1,
             head_dim: 64,
-            sliding_window: context_length,
+            sliding_window,
             fc: linear(64, 128)?,
             encoder_norm: norm()?,
             blocks: vec![DraftBlock {
@@ -838,7 +861,9 @@ impl DFlash2Draft {
             output_norm: norm()?,
             selector_hidden: linear(1, 64)?,
             selector_predecessor: selector(3, 1)?,
+            selector_predecessor_device: device.clone(),
             selector_successor: selector(3, 1)?,
+            selector_successor_device: device.clone(),
             selector_top_k: 1,
             token_embedding: Arc::clone(&embedding),
             target_output: super::qwen35::Qwen35QMatMul::Candle(QMatMul::from_arc(embedding)?),
@@ -848,12 +873,35 @@ impl DFlash2Draft {
         })
     }
 
+    /// Rolling-window rows that outlive one draft block. A pass longer than
+    /// this only needs its newest rows captured for [`Self::inject_tail`].
+    pub(crate) fn retained_past(&self) -> usize {
+        self.sliding_window.saturating_sub(self.block_size)
+    }
+
     /// Fuse committed target rows and append their projected K/V to the draft.
     pub(crate) fn inject(
         &self,
         cache: &mut DFlash2Cache,
         layer_inputs: &[Tensor],
         start_pos: usize,
+    ) -> Result<()> {
+        let seq_len = layer_inputs
+            .first()
+            .context("DFlash target feature list is empty")?
+            .dim(0)?;
+        self.inject_tail(cache, layer_inputs, start_pos, seq_len)
+    }
+
+    /// [`Self::inject`] for a target pass of `seq_len` rows whose
+    /// `layer_inputs` may hold only its newest rows: at least the
+    /// [`Self::retained_past`] rows the rolling window keeps.
+    pub(crate) fn inject_tail(
+        &self,
+        cache: &mut DFlash2Cache,
+        layer_inputs: &[Tensor],
+        start_pos: usize,
+        seq_len: usize,
     ) -> Result<()> {
         anyhow::ensure!(
             start_pos == cache.next_position,
@@ -866,32 +914,71 @@ impl DFlash2Draft {
             layer_inputs.len(),
             self.target_layers.len()
         );
-        let seq_len = layer_inputs
+        anyhow::ensure!(seq_len > 0, "DFlash cannot inject an empty sequence");
+        let captured = layer_inputs
             .first()
             .context("DFlash target feature list is empty")?
             .dim(0)?;
-        anyhow::ensure!(seq_len > 0, "DFlash cannot inject an empty sequence");
         for input in layer_inputs {
             anyhow::ensure!(
-                input.dims2()? == (seq_len, self.hidden_size),
+                input.dims2()? == (captured, self.hidden_size),
                 "DFlash target feature shape changed"
             );
         }
-        let refs = layer_inputs.iter().collect::<Vec<_>>();
-        let fused = Tensor::cat(&refs, 1)?.unsqueeze(0)?;
-        let fused = self.encoder_norm.forward(&self.fc.forward(&fused)?)?;
-
         let mut next = cache.clone();
-        let retained_past = self.sliding_window.saturating_sub(self.block_size);
-        for (layer, block) in self.blocks.iter().enumerate() {
-            let (k, v) = block.injected_kv(
-                &fused,
-                start_pos,
-                &self.rope_cos,
-                &self.rope_sin,
-                self.kv_heads,
-                self.head_dim,
-            )?;
+        let retained_past = self.retained_past();
+        // Every step below is row-wise, and the rolling window keeps only its
+        // newest `retained_past` rows. Project just those rows, a bounded
+        // slice at a time, so a long prompt chunk never materializes its
+        // full concatenated target features (rows x layers x hidden, F32).
+        let rows = seq_len.min(retained_past);
+        let first_row = seq_len - rows;
+        anyhow::ensure!(
+            captured <= seq_len && captured >= rows,
+            "DFlash received {captured} target rows of a {seq_len}-row pass, needs {rows}"
+        );
+        // Row `row` of the pass is row `row - skipped` of the captures.
+        let skipped = seq_len - captured;
+        let mut keys = vec![Vec::new(); self.blocks.len()];
+        let mut values = vec![Vec::new(); self.blocks.len()];
+        let mut row = first_row;
+        for len in balanced_inject_slices(rows, INJECT_ROWS_PER_SLICE) {
+            let refs = layer_inputs
+                .iter()
+                .map(|input| input.narrow(0, row - skipped, len))
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            let fused = Tensor::cat(&refs, 1)?.unsqueeze(0)?;
+            drop(refs);
+            let fused = self.encoder_norm.forward(&self.fc.forward(&fused)?)?;
+            for (layer, block) in self.blocks.iter().enumerate() {
+                let (k, v) = block.injected_kv(
+                    &fused,
+                    start_pos + row,
+                    &self.rope_cos,
+                    &self.rope_sin,
+                    self.kv_heads,
+                    self.head_dim,
+                )?;
+                keys[layer].push(k);
+                values[layer].push(v);
+            }
+            row += len;
+        }
+        for (layer, (mut k, mut v)) in keys.into_iter().zip(values).enumerate() {
+            if k.is_empty() {
+                next.layers[layer] = None;
+                continue;
+            }
+            let k = if k.len() == 1 {
+                k.pop().unwrap()
+            } else {
+                Tensor::cat(&k, 2)?
+            };
+            let v = if v.len() == 1 {
+                v.pop().unwrap()
+            } else {
+                Tensor::cat(&v, 2)?
+            };
             append_rolling_kv(&mut next.layers[layer], &k, &v, retained_past)?;
         }
         next.next_position = start_pos
@@ -1024,7 +1111,8 @@ impl DFlash2Draft {
                     .copied()
                     .collect::<Vec<u32>>()
             };
-            let successor_ids = Tensor::new(host_ids(1..block_size), &Device::Cpu)?;
+            let successor_ids =
+                Tensor::new(host_ids(1..block_size), &self.selector_successor_device)?;
             let successors = self
                 .selector_successor
                 .embedding(&successor_ids)?
@@ -1033,7 +1121,8 @@ impl DFlash2Draft {
             if block_size > 2 {
                 predecessor_values.extend(host_ids(1..block_size - 1));
             }
-            let predecessor_ids = Tensor::new(predecessor_values, &Device::Cpu)?;
+            let predecessor_ids =
+                Tensor::new(predecessor_values, &self.selector_predecessor_device)?;
             let predecessors = self
                 .selector_predecessor
                 .embedding(&predecessor_ids)?
@@ -1052,15 +1141,21 @@ impl DFlash2Draft {
         }
         let mut score_matrices = Vec::with_capacity(block_size - 1);
         for position in 1..block_size {
-            let candidate_ids = candidates.i(position)?.contiguous()?;
+            let candidate_ids = candidates
+                .i(position)?
+                .contiguous()?
+                .to_device(&self.selector_successor_device)?;
             let successors = self
                 .selector_successor
                 .embedding(&candidate_ids)?
                 .to_device(&self.device)?;
             let predecessor_ids = if position == 1 {
-                Tensor::new(&[anchor], &self.device)?
+                Tensor::new(&[anchor], &self.selector_predecessor_device)?
             } else {
-                candidates.i(position - 1)?.contiguous()?
+                candidates
+                    .i(position - 1)?
+                    .contiguous()?
+                    .to_device(&self.selector_predecessor_device)?
             };
             let predecessor = self
                 .selector_predecessor
@@ -1125,6 +1220,24 @@ fn select_top_k(row: Vec<f32>, top_k: usize) -> Result<Vec<(usize, f32)>> {
     indexed.sort_unstable_by(compare);
     Ok(indexed)
 }
+/// Split `total_rows` into equal-sized slices of at most `max_slice` rows so
+/// rolling injection never leaves a tiny `<= 16`-row tail that crosses into
+/// scalar/F32 dispatch when `total_rows > max_slice`.
+fn balanced_inject_slices(total_rows: usize, max_slice: usize) -> Vec<usize> {
+    if total_rows == 0 {
+        return Vec::new();
+    }
+    let max_slice = max_slice.max(1);
+    if total_rows <= max_slice {
+        return vec![total_rows];
+    }
+    let slices = total_rows.div_ceil(max_slice);
+    let base = total_rows / slices;
+    let remainder = total_rows % slices;
+    (0..slices)
+        .map(|index| base + usize::from(index < remainder))
+        .collect()
+}
 
 fn append_rolling_kv(
     cache: &mut Option<DraftKvCache>,
@@ -1136,12 +1249,23 @@ fn append_rolling_kv(
         *cache = None;
         return Ok(());
     }
-    let (mut k, mut v) = match cache.as_ref() {
-        Some(cache) => (
-            Tensor::cat(&[&cache.k, k], 2)?,
-            Tensor::cat(&[&cache.v, v], 2)?,
-        ),
-        None => (k.clone(), v.clone()),
+    let incoming = k.dim(2)?;
+    anyhow::ensure!(
+        v.dim(2)? == incoming,
+        "DFlash rolling KV key/value lengths differ"
+    );
+    let (mut k, mut v) = if incoming >= keep {
+        // Incoming rows completely replace the rolling window; skip concatenating
+        // old history only to discard it immediately.
+        (k.clone(), v.clone())
+    } else {
+        match cache.as_ref() {
+            Some(cache) => (
+                Tensor::cat(&[&cache.k, k], 2)?,
+                Tensor::cat(&[&cache.v, v], 2)?,
+            ),
+            None => (k.clone(), v.clone()),
+        }
     };
     let len = k.dim(2)?;
     if len > keep {
@@ -1458,10 +1582,125 @@ mod tests {
     }
 
     #[test]
+    fn sliced_injection_matches_one_fused_projection() -> Result<()> {
+        let device = Device::Cpu;
+        let random = |rows: usize, cols: usize| -> Result<DraftQMatMul> {
+            let tensor = Tensor::randn(0f32, 0.2, (rows, cols), &device)?;
+            Ok(DraftQMatMul::Candle(QMatMul::from_arc(Arc::new(
+                QTensor::quantize(&tensor, GgmlDType::F32)?,
+            ))?))
+        };
+        let mut draft = DFlash2Draft::test_zero_draft(4, 2048)?;
+        draft.fc = random(64, 128)?;
+        draft.blocks[0].k = random(64, 64)?;
+        draft.blocks[0].v = random(64, 64)?;
+        // A window shorter than the chunk: only its newest rows are kept.
+        draft.sliding_window = 44;
+        let retained = draft.sliding_window - draft.block_size;
+        let rows = INJECT_ROWS_PER_SLICE * 2 + 37;
+        let inputs = (0..2)
+            .map(|_| Tensor::randn(0f32, 1.0, (rows, 64), &device))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+
+        // The previous single-pass reference over every row.
+        let fused = Tensor::cat(&inputs.iter().collect::<Vec<_>>(), 1)?.unsqueeze(0)?;
+        let fused = draft.encoder_norm.forward(&draft.fc.forward(&fused)?)?;
+        let mut expected = None;
+        let (k, v) = draft.blocks[0].injected_kv(
+            &fused,
+            3,
+            &draft.rope_cos,
+            &draft.rope_sin,
+            draft.kv_heads,
+            draft.head_dim,
+        )?;
+        append_rolling_kv(&mut expected, &k, &v, retained)?;
+        let expected = expected.unwrap();
+
+        let mut cache = draft.new_cache();
+        cache.next_position = 3;
+        draft.inject(&mut cache, &inputs, 3)?;
+        assert_eq!(cache.next_position, 3 + rows);
+        let actual = cache.layers[0].as_ref().unwrap();
+        for (actual, expected) in [(&actual.k, &expected.k), (&actual.v, &expected.v)] {
+            assert_eq!(actual.dims(), &[1, 1, retained, 64]);
+            let difference = (actual.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                difference < 1e-3,
+                "sliced injection differs by {difference}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rope_rejects_invalid_geometry_before_allocation() {
         assert!(precompute_rope(0, 10_000.0, 32, &Device::Cpu).is_err());
         assert!(precompute_rope(64, 10_000.0, usize::MAX, &Device::Cpu).is_err());
         assert!(precompute_rope(64, f64::NAN, 32, &Device::Cpu).is_err());
+    }
+
+    #[test]
+    fn cache_budget_charges_exact_f16_retained_window_bytes() -> Result<()> {
+        let mut draft = DFlash2Draft::test_zero_draft(8, 2048)?;
+        draft.kv_heads = 4;
+        draft.head_dim = 256;
+        draft.sliding_window = 2048;
+        // Single block: 4 * (2048 - 8) * 256 * 2 (F16) * 2 (K+V) = 8,355,840 B.
+        assert_eq!(draft.cache_budget_bytes()?, 4 * 2040 * 256 * 2 * 2);
+        // Zero retained past (sliding_window == block_size) charges zero bytes.
+        draft.sliding_window = draft.block_size;
+        assert_eq!(draft.cache_budget_bytes()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_inject_slices_avoid_short_scalar_tails() {
+        assert!(balanced_inject_slices(0, INJECT_ROWS_PER_SLICE).is_empty());
+        assert_eq!(balanced_inject_slices(1, INJECT_ROWS_PER_SLICE), vec![1]);
+        assert_eq!(
+            balanced_inject_slices(512, INJECT_ROWS_PER_SLICE),
+            vec![512]
+        );
+        for total in [513, 520, 528, 1025, 2040, 2048] {
+            let slices = balanced_inject_slices(total, INJECT_ROWS_PER_SLICE);
+            assert_eq!(slices.iter().sum::<usize>(), total);
+            assert!(
+                slices
+                    .iter()
+                    .all(|&len| len > 16 && len <= INJECT_ROWS_PER_SLICE),
+                "total={total} produced slices={slices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_rolling_kv_replaces_when_incoming_fills_window() -> Result<()> {
+        let device = Device::Cpu;
+        let old = Tensor::full(1f32, (1, 1, 4, 2), &device)?.to_dtype(DType::F16)?;
+        let mut cache = None;
+        append_rolling_kv(&mut cache, &old, &old, 4)?;
+        let fresh = Tensor::from_vec(
+            vec![2f32, 3., 4., 5., 6., 7., 8., 9.],
+            (1, 1, 4, 2),
+            &device,
+        )?
+        .to_dtype(DType::F16)?;
+        append_rolling_kv(&mut cache, &fresh, &fresh, 4)?;
+        let cache = cache.as_ref().unwrap();
+        assert_eq!(cache.k.dims(), &[1, 1, 4, 2]);
+        assert_eq!(
+            cache
+                .k
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            vec![2., 3., 4., 5., 6., 7., 8., 9.]
+        );
+        Ok(())
     }
 }
 

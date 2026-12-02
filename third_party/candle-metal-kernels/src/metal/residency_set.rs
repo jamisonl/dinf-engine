@@ -144,11 +144,14 @@ impl ResidencySet {
                 buf.unregister_residency(set);
             }
             if !bufs.is_empty() {
-                if set.deferred.load(Ordering::Relaxed) {
-                    set.dirty.store(true, Ordering::Release);
-                } else {
-                    set.raw.commit();
-                }
+                // Always commit removals immediately even when deferred adds are
+                // enabled: `MetalDevice::drop_unused_buffers` invokes
+                // `remove_batch` *after* `wait_until_completed` inside
+                // `device.synchronize()`. Deferring the commit leaves removed
+                // buffers strongly retained by `MTLResidencySet` until a future
+                // command buffer submits, breaking synchronous memory reclamation.
+                set.dirty.store(false, Ordering::Release);
+                set.raw.commit();
             }
         }
     }
@@ -274,5 +277,32 @@ mod tests {
         assert_eq!(raw.allocationCount(), baseline);
         drop(buffer);
         assert_eq!(raw.allocationCount(), baseline);
+    }
+
+    #[test]
+    fn deferred_remove_batch_commits_immediately() {
+        let device = Device::system_default().expect("test requires Metal");
+        let set = ResidencySet::new(&device);
+        let baseline = set.allocation_count();
+        set.enable_deferred_commit();
+
+        let buffers: Vec<_> = (0..3)
+            .map(|_| {
+                device
+                    .new_buffer(4096, MTLResourceOptions::StorageModePrivate)
+                    .unwrap()
+            })
+            .collect();
+        set.insert_batch(&buffers);
+        // Deferred insert marks dirty until committed before submission.
+        assert!(set.raw.as_ref().unwrap().dirty.load(Ordering::Acquire));
+        set.commit_if_dirty();
+        assert_eq!(set.allocation_count(), baseline + 3);
+
+        // Batch removal must commit immediately so `device.synchronize()`
+        // releases pooled buffers without waiting for a future submission.
+        set.remove_batch(&buffers);
+        assert!(!set.raw.as_ref().unwrap().dirty.load(Ordering::Acquire));
+        assert_eq!(set.allocation_count(), baseline);
     }
 }

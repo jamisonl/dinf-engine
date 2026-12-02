@@ -111,7 +111,7 @@ kernel void qwen35_deltanet_decode_fused_f32(
     device const float *beta_raw   [[buffer(5)]],
     device const float *a           [[buffer(6)]],
     device const float *dt_bias     [[buffer(7)]],
-    device float *output            [[buffer(8)]],
+    device float *state_out         [[buffer(8)]],
     constant uint &n_k_heads        [[buffer(9)]],
     constant uint &n_v_heads        [[buffer(10)]],
     constant uint &key_dim          [[buffer(11)]],
@@ -121,6 +121,8 @@ kernel void qwen35_deltanet_decode_fused_f32(
     device const float *norm_weight [[buffer(15)]],
     constant float &norm_eps        [[buffer(16)]],
     constant uint &fuse_gate        [[buffer(17)]],
+    device float *y_out             [[buffer(18)]],
+    device float *conv_out          [[buffer(19)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
@@ -139,9 +141,6 @@ kernel void qwen35_deltanet_decode_fused_f32(
     const uint total_value_dim = n_v_heads * value_dim;
     const uint conv_dim = total_key_dim * 2 + total_value_dim;
     const uint qk_head = head % n_k_heads;
-    const uint state_elements = n_v_heads * key_dim * value_dim;
-    const uint y_elements = total_value_dim;
-    const uint conv_output_offset = state_elements + y_elements;
 
     float q_sum = 0.0f;
     float k_sum = 0.0f;
@@ -180,9 +179,9 @@ kernel void qwen35_deltanet_decode_fused_f32(
         // with key heads. Those groups own the shared Q/K convolution state.
         if (head < n_k_heads) {
             for (uint index = 0; index < kernel_size; ++index) {
-                output[conv_output_offset + q_channel * kernel_size + index] =
+                conv_out[q_channel * kernel_size + index] =
                     q_history[index];
-                output[conv_output_offset + k_channel * kernel_size + index] =
+                conv_out[k_channel * kernel_size + index] =
                     k_history[index];
             }
         }
@@ -202,7 +201,7 @@ kernel void qwen35_deltanet_decode_fused_f32(
         for (uint index = 0; index < kernel_size; ++index) {
             v_value += v_history[index]
                 * conv_weight[v_channel * kernel_size + index];
-            output[conv_output_offset + v_channel * kernel_size + index] =
+            conv_out[v_channel * kernel_size + index] =
                 v_history[index];
         }
         v_value = v_value / (1.0f + exp(-v_value));
@@ -250,7 +249,7 @@ kernel void qwen35_deltanet_decode_fused_f32(
             const uint state_index = state_offset + column * value_dim;
             const float next = head_terms[3] * state[state_index]
                 + k_values[column] * delta;
-            output[state_index] = next;
+            state_out[state_index] = next;
             y += next * q_values[column];
         }
         y_values[tid] = y;
@@ -258,7 +257,7 @@ kernel void qwen35_deltanet_decode_fused_f32(
 
     if (fuse_gate == 0) {
         if (tid < value_dim) {
-            output[state_elements + head * value_dim + tid] = y_values[tid];
+            y_out[head * value_dim + tid] = y_values[tid];
         }
         return;
     }
@@ -285,7 +284,7 @@ kernel void qwen35_deltanet_decode_fused_f32(
         const uint offset = head * value_dim + tid;
         const float gate_value = gate[offset];
         const float inv_rms = rsqrt(q_sums[0] / 128.0f + norm_eps);
-        output[state_elements + offset] =
+        y_out[offset] =
             (gate_value / (1.0f + exp(-gate_value)))
             * y_values[tid] * inv_rms * norm_weight[tid];
     }
@@ -308,7 +307,7 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
     device const float *beta_raw   [[buffer(5)]],
     device const float *a           [[buffer(6)]],
     device const float *dt_bias     [[buffer(7)]],
-    device float *output            [[buffer(8)]],
+    device float *state_out         [[buffer(8)]],
     constant uint &n_k_heads        [[buffer(9)]],
     constant uint &n_v_heads        [[buffer(10)]],
     constant uint &key_dim_arg      [[buffer(11)]],
@@ -318,6 +317,8 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
     device const float *norm_weight [[buffer(15)]],
     constant float &norm_eps        [[buffer(16)]],
     constant uint &fuse_gate        [[buffer(17)]],
+    device float *y_out             [[buffer(18)]],
+    device float *conv_out          [[buffer(19)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
@@ -340,8 +341,6 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
     const uint total_key_dim = n_k_heads * D;
     const uint total_value_dim = n_v_heads * D;
     const uint qk_head = head % n_k_heads;
-    const uint state_elements = n_v_heads * D * D;
-    const uint conv_output_offset = state_elements + total_value_dim;
 
     if (tid < D) {
         const uint q_channel = qk_head * D + tid;
@@ -371,7 +370,7 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
             q_value += q_history[index] * conv_weight[q_channel * kernel_size + index];
             k_value += k_history[index] * conv_weight[k_channel * kernel_size + index];
             v_value += v_history[index] * conv_weight[v_channel * kernel_size + index];
-            output[conv_output_offset + v_channel * kernel_size + index] = v_history[index];
+            conv_out[v_channel * kernel_size + index] = v_history[index];
         }
         q_value = q_value / (1.0f + exp(-q_value));
         k_value = k_value / (1.0f + exp(-k_value));
@@ -383,8 +382,8 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
         // with key heads. Those groups own the shared Q/K convolution state.
         if (head < n_k_heads) {
             for (uint index = 0; index < kernel_size; ++index) {
-                output[conv_output_offset + q_channel * kernel_size + index] = q_history[index];
-                output[conv_output_offset + k_channel * kernel_size + index] = k_history[index];
+                conv_out[q_channel * kernel_size + index] = q_history[index];
+                conv_out[k_channel * kernel_size + index] = k_history[index];
             }
         }
         const float q_sum = simd_sum(q_value * q_value);
@@ -435,7 +434,7 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
     float y_part = 0.0f;
     for (uint row = 0; row < CHUNK; ++row) {
         const float next = decay * rows[row] + (k_values[row0 + row] * k_scale) * delta;
-        output[base + row * D] = next;
+        state_out[base + row * D] = next;
         y_part += next * (q_values[row0 + row] * q_scale);
     }
     partial[slice * D + column] = y_part;
@@ -451,7 +450,7 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
 
     if (fuse_gate == 0) {
         if (tid < D) {
-            output[state_elements + head * D + tid] = y_values[tid];
+            y_out[head * D + tid] = y_values[tid];
         }
         return;
     }
@@ -477,7 +476,7 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
         const uint offset = head * D + tid;
         const float gate_value = gate[offset];
         const float inv_rms = rsqrt(partial[0] / 128.0f + norm_eps);
-        output[state_elements + offset] =
+        y_out[offset] =
             (gate_value / (1.0f + exp(-gate_value)))
             * y_values[tid] * inv_rms * norm_weight[tid];
     }
@@ -921,16 +920,9 @@ static DELTANET_PREFILL_PREP_PIPELINE: PipelineCache = OnceLock::new();
 static DELTANET_PREPPED_SCAN_PIPELINE: PipelineCache = OnceLock::new();
 
 /// The prep and scan pipelines of the split on-chip prefill, when available.
-/// `DINF_DISABLE_QWEN35_PREFILL_PREP=1` keeps the single kernel.
 fn prepped_prefill_pipelines(
     device: &candle_core::MetalDevice,
 ) -> Option<(ComputePipeline, ComputePipeline)> {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    if *DISABLED.get_or_init(|| {
-        std::env::var_os("DINF_DISABLE_QWEN35_PREFILL_PREP").is_some_and(|v| v == "1")
-    }) {
-        return None;
-    }
     let prep = named_pipeline_from_source(
         device,
         "qwen35_deltanet_prefill_prep_128_f32",
@@ -1419,6 +1411,10 @@ struct FusedDecode<'a> {
     kernel_size: usize,
     /// Use `qwen35_deltanet_decode_fused_128_f32`; requires 128x128 heads.
     specialized: bool,
+    /// The step output and next convolution state. The op itself returns the
+    /// next recurrent state; these two ride along so every result owns its
+    /// own buffer and no persistent state is a view into a larger one.
+    side_outputs: Mutex<Option<(MetalStorage, MetalStorage)>>,
 }
 
 impl CustomOp3 for FusedDecode<'_> {
@@ -1508,11 +1504,17 @@ impl CustomOp3 for FusedDecode<'_> {
 
         let y_elements = total_value_dim;
         let conv_state_elements = conv_dim * self.kernel_size;
-        let output_elements = state_elements + y_elements + conv_state_elements;
         let device = state.device();
-        let output = device
+        // Both states persist across tokens, so each gets an exact-size
+        // private buffer: the pool would round them up to a power of two and
+        // a shared buffer would pin the step output for the request lifetime.
+        let state_output =
+            device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?;
+        let conv_output =
+            device.new_private_buffer(conv_state_elements, DType::F32, "qwen35-deltanet-conv")?;
+        let y_output = device
             .new_buffer_builder()
-            .with_size_for(output_elements, DType::F32)
+            .with_size_for(y_elements, DType::F32)
             .with_label("qwen35-deltanet-fused-decode")
             .build()?;
         if self.specialized && (self.key_dim != 128 || self.value_dim != 128) {
@@ -1543,7 +1545,9 @@ impl CustomOp3 for FusedDecode<'_> {
         encoder_ref.set_input_buffer(5, Some(beta.buffer()), offset(beta_layout));
         encoder_ref.set_input_buffer(6, Some(a.buffer()), offset(a_layout));
         encoder_ref.set_input_buffer(7, Some(dt.buffer()), offset(dt_layout));
-        encoder_ref.set_output_buffer(8, Some(&output), 0);
+        encoder_ref.set_output_buffer(8, Some(&state_output), 0);
+        encoder_ref.set_output_buffer(18, Some(&y_output), 0);
+        encoder_ref.set_output_buffer(19, Some(&conv_output), 0);
         encoder_ref.set_bytes(9, &(self.n_k_heads as u32));
         encoder_ref.set_bytes(10, &(self.n_v_heads as u32));
         encoder_ref.set_bytes(11, &(self.key_dim as u32));
@@ -1606,9 +1610,16 @@ impl CustomOp3 for FusedDecode<'_> {
             },
         );
 
+        *self
+            .side_outputs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((
+            MetalStorage::new(y_output, device.clone(), y_elements, DType::F32),
+            MetalStorage::new(conv_output, device.clone(), conv_state_elements, DType::F32),
+        ));
         Ok((
-            MetalStorage::new(output, device.clone(), output_elements, DType::F32),
-            Shape::from(output_elements),
+            MetalStorage::new(state_output, device.clone(), state_elements, DType::F32),
+            Shape::from((self.n_v_heads, self.key_dim, self.value_dim)),
         ))
     }
 }
@@ -1641,41 +1652,45 @@ fn fused_decode(
     key_dim: usize,
     value_dim: usize,
     kernel_size: usize,
+    specialized: bool,
 ) -> anyhow::Result<(Tensor, Tensor, Tensor)> {
     let total_key_dim = n_k_heads * key_dim;
     let total_value_dim = n_v_heads * value_dim;
     let conv_dim = total_key_dim * 2 + total_value_dim;
-    let packed = recurrent_state.apply_op3_no_bwd(
-        qkv,
-        conv_state,
-        &FusedDecode {
-            conv_weight,
-            alpha_raw,
-            beta_raw,
-            a,
-            dt_bias,
-            gate,
-            norm_weight,
-            norm_eps,
-            fuse_gate,
-            n_k_heads,
-            n_v_heads,
-            key_dim,
-            value_dim,
-            kernel_size,
-            specialized: fused_decode_128_supported(key_dim, value_dim),
-        },
-    )?;
-    let state_elements = n_v_heads * key_dim * value_dim;
-    let recurrent_state = packed
-        .narrow(0, 0, state_elements)?
-        .reshape((n_v_heads, key_dim, value_dim))?;
-    let recurrent_output = packed
-        .narrow(0, state_elements, total_value_dim)?
-        .reshape((1, n_v_heads, value_dim))?;
-    let conv_state = packed
-        .narrow(0, state_elements + total_value_dim, conv_dim * kernel_size)?
-        .reshape((conv_dim, kernel_size))?;
+    use anyhow::Context as _;
+
+    let op = FusedDecode {
+        conv_weight,
+        alpha_raw,
+        beta_raw,
+        a,
+        dt_bias,
+        gate,
+        norm_weight,
+        norm_eps,
+        fuse_gate,
+        n_k_heads,
+        n_v_heads,
+        key_dim,
+        value_dim,
+        kernel_size,
+        specialized,
+        side_outputs: Mutex::new(None),
+    };
+    let recurrent_state = recurrent_state.apply_op3_no_bwd(qkv, conv_state, &op)?;
+    let (recurrent_output, conv_state) = op
+        .side_outputs
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+        .context("Qwen3.5 fused decode produced no step output")?;
+    let recurrent_output = Tensor::from((
+        Storage::Metal(recurrent_output),
+        Shape::from((1, n_v_heads, value_dim)),
+    ));
+    let conv_state = Tensor::from((
+        Storage::Metal(conv_state),
+        Shape::from((conv_dim, kernel_size)),
+    ));
     Ok((recurrent_output, conv_state, recurrent_state))
 }
 
@@ -1750,6 +1765,7 @@ pub(super) fn prefill(
             key_dim,
             value_dim,
             kernel_size,
+            fused_decode_128_supported(key_dim, value_dim),
         )?;
         return Ok((output, conv_state, recurrent_state, None, fuse_gate));
     }
@@ -2538,29 +2554,30 @@ mod tests {
 
         for fuse_gate in [false, true] {
             let run = |specialized: bool| -> anyhow::Result<Vec<f32>> {
-                Ok(recurrent_state
-                    .apply_op3_no_bwd(
-                        &qkv,
-                        &conv_state,
-                        &FusedDecode {
-                            conv_weight: &conv_weight,
-                            alpha_raw: &alpha,
-                            beta_raw: &beta,
-                            a: &a,
-                            dt_bias: &dt_bias,
-                            gate: &gate,
-                            norm_weight: &norm_weight,
-                            norm_eps: 1e-6,
-                            fuse_gate,
-                            n_k_heads,
-                            n_v_heads,
-                            key_dim,
-                            value_dim,
-                            kernel_size,
-                            specialized,
-                        },
-                    )?
-                    .to_vec1::<f32>()?)
+                let (output, conv, state) = fused_decode(
+                    &qkv,
+                    &conv_state,
+                    &recurrent_state,
+                    &conv_weight,
+                    &alpha,
+                    &beta,
+                    &a,
+                    &dt_bias,
+                    &gate,
+                    &norm_weight,
+                    1e-6,
+                    fuse_gate,
+                    n_k_heads,
+                    n_v_heads,
+                    key_dim,
+                    value_dim,
+                    kernel_size,
+                    specialized,
+                )?;
+                let mut packed = state.flatten_all()?.to_vec1::<f32>()?;
+                packed.extend(output.flatten_all()?.to_vec1::<f32>()?);
+                packed.extend(conv.flatten_all()?.to_vec1::<f32>()?);
+                Ok(packed)
             };
             let expected = run(false)?;
             let actual = run(true)?;
@@ -2574,6 +2591,172 @@ mod tests {
             assert_close(actual_y, expected_y, 1e-5, "output");
             assert_close(actual_conv, expected_conv, 0.0, "conv_state");
         }
+        Ok(())
+    }
+
+    /// Single-token decode must hand back each persistent state in its own
+    /// exact-size buffer, so the per-token compaction pass has nothing to
+    /// copy, and must match the multi-token scan kernel.
+    #[test]
+    fn fused_decode_states_own_exact_buffers_and_match_scan() -> anyhow::Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let (n_k_heads, n_v_heads, key_dim, value_dim, kernel_size) =
+            (16usize, 48usize, 128usize, 128usize, 4usize);
+        let total_value_dim = n_v_heads * value_dim;
+        let conv_dim = n_k_heads * key_dim * 2 + total_value_dim;
+        let state_elements = n_v_heads * key_dim * value_dim;
+        let values = |len: usize, modulus: usize, scale: f32| {
+            (0..len)
+                .map(|index| ((index % modulus) as f32 - (modulus / 2) as f32) * scale)
+                .collect::<Vec<_>>()
+        };
+        let qkv = Tensor::from_vec(values(2 * conv_dim, 31, 0.015), (2, conv_dim), &device)?;
+        let conv_state = Tensor::from_vec(
+            values(conv_dim * kernel_size, 17, 0.004),
+            (conv_dim, kernel_size),
+            &device,
+        )?;
+        let recurrent_state = Tensor::from_vec(
+            values(state_elements, 29, 0.0005),
+            (n_v_heads, key_dim, value_dim),
+            &device,
+        )?;
+        let conv_weight = Tensor::from_vec(
+            values(conv_dim * kernel_size, 11, 0.025),
+            (conv_dim, kernel_size),
+            &device,
+        )?;
+        let alpha = Tensor::from_vec(values(2 * n_v_heads, 7, 0.3), (2, n_v_heads), &device)?;
+        let beta = Tensor::from_vec(values(2 * n_v_heads, 5, 0.4), (2, n_v_heads), &device)?;
+        let a = Tensor::from_vec(
+            (0..n_v_heads)
+                .map(|head| -0.15 - (head % 7) as f32 * 0.08)
+                .collect::<Vec<_>>(),
+            n_v_heads,
+            &device,
+        )?;
+        let dt_bias = Tensor::from_vec(values(n_v_heads, 9, 0.02), n_v_heads, &device)?;
+        let gate = Tensor::zeros((1, 1, total_value_dim), DType::F32, &device)?;
+        let norm_weight = Tensor::ones(value_dim, DType::F32, &device)?;
+        let scan = |qkv: &Tensor, conv: &Tensor, state: &Tensor, alpha: &Tensor, beta: &Tensor| {
+            prefill(
+                qkv,
+                conv,
+                state,
+                &conv_weight,
+                alpha,
+                beta,
+                &a,
+                &dt_bias,
+                n_k_heads,
+                n_v_heads,
+                key_dim,
+                value_dim,
+                kernel_size,
+                false,
+                &gate,
+                &norm_weight,
+                1e-6,
+                false,
+            )
+        };
+        let buffer = |tensor: &Tensor| -> anyhow::Result<(usize, usize, usize)> {
+            let (storage, layout) = tensor.storage_and_layout();
+            let Storage::Metal(storage) = &*storage else {
+                anyhow::bail!("state left Metal");
+            };
+            Ok((
+                std::ptr::from_ref(storage.buffer()) as usize,
+                storage.buffer().length(),
+                layout.start_offset(),
+            ))
+        };
+
+        let (expected_output, expected_conv, expected_state, _, _) =
+            scan(&qkv, &conv_state, &recurrent_state, &alpha, &beta)?;
+        let mut conv = conv_state.clone();
+        let mut state = recurrent_state.clone();
+        let mut outputs = Vec::new();
+        for token in 0..2 {
+            let (output, next_conv, next_state, replay, gated) = scan(
+                &qkv.narrow(0, token, 1)?.contiguous()?,
+                &conv,
+                &state,
+                &alpha.narrow(0, token, 1)?.contiguous()?,
+                &beta.narrow(0, token, 1)?.contiguous()?,
+            )?;
+            assert!(replay.is_none() && !gated);
+            let (state_buffer, state_bytes, state_offset) = buffer(&next_state)?;
+            let (conv_buffer, conv_bytes, conv_offset) = buffer(&next_conv)?;
+            let (output_buffer, _, _) = buffer(&output)?;
+            assert_eq!(state_bytes, state_elements * size_of::<f32>());
+            assert_eq!(conv_bytes, conv_dim * kernel_size * size_of::<f32>());
+            assert_eq!((state_offset, conv_offset), (0, 0));
+            assert!(state_buffer != conv_buffer && state_buffer != output_buffer);
+            assert!(conv_buffer != output_buffer);
+            assert_ne!(
+                state_buffer,
+                buffer(&state)?.0,
+                "decode must not write in place"
+            );
+
+            // The per-token compaction pass must keep these buffers as-is.
+            let mut cache =
+                crate::architectures::LayerCache::DeltaNet(crate::architectures::DeltaNetCache {
+                    conv_state: next_conv,
+                    recurrent_state: next_state,
+                    speculative_state: None,
+                });
+            crate::architectures::compact_fixed_layer_cache(&mut cache)?;
+            let crate::architectures::LayerCache::DeltaNet(cache) = cache else {
+                unreachable!()
+            };
+            assert_eq!(buffer(&cache.recurrent_state)?.0, state_buffer);
+            assert_eq!(buffer(&cache.conv_state)?.0, conv_buffer);
+            assert_eq!(
+                crate::architectures::live_layer_cache_bytes(
+                    &crate::architectures::LayerCache::DeltaNet(
+                        crate::architectures::DeltaNetCache {
+                            conv_state: cache.conv_state.clone(),
+                            recurrent_state: cache.recurrent_state.clone(),
+                            speculative_state: None,
+                        }
+                    )
+                )?,
+                state_bytes + conv_bytes
+            );
+            conv = cache.conv_state;
+            state = cache.recurrent_state;
+            outputs.push(output);
+        }
+        device.synchronize()?;
+
+        // The scan and decode kernels sum the same terms in different orders.
+        assert_close(
+            &Tensor::cat(&outputs, 0)?.flatten_all()?.to_vec1::<f32>()?,
+            &expected_output.flatten_all()?.to_vec1::<f32>()?,
+            2e-5,
+            "output",
+        );
+        assert_close(
+            &state.flatten_all()?.to_vec1::<f32>()?,
+            &expected_state.flatten_all()?.to_vec1::<f32>()?,
+            2e-6,
+            "recurrent_state",
+        );
+        assert_close(
+            &conv.flatten_all()?.to_vec1::<f32>()?,
+            &expected_conv.flatten_all()?.to_vec1::<f32>()?,
+            0.0,
+            "conv_state",
+        );
+        // The original inputs stay untouched for any rollback checkpoint.
+        assert_eq!(
+            recurrent_state.flatten_all()?.to_vec1::<f32>()?,
+            values(state_elements, 29, 0.0005)
+        );
         Ok(())
     }
 

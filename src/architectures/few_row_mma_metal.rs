@@ -1,18 +1,17 @@
 //! Few-row quantized matrix products (2..16 input rows) for Apple GPUs
-//! without per-core neural accelerators (M1-M4).
+//! without per-core neural accelerators.
 //!
 //! Draft verification multiplies every weight by a handful of rows. The
 //! Metal 4 tensor kernels and the mat-vec kernels both re-read weights per
-//! row on these GPUs, so verifying four tokens of Qwen3.8 27B cost about
-//! 3x one token and drafting lost to plain decoding. These kernels
-//! dequantize each weight once for all rows on 8x8 simdgroup matrices; see
-//! `few_row_mma.metal` for the source and its license. They are used for
-//! Q4_K from three rows and for Q6_K and Q8_0 from two. Q4_K uses a block
-//! kernel derived from a Q5_K one. `DINF_DISABLE_FEW_ROW_MMA=1`
-//! turns them off.
+//! row on these GPUs, so verifying a multi-token draft block on large
+//! projections cost about 3x one token and drafting lost to plain decoding.
+//! These kernels dequantize each weight once for all rows on 8x8 simdgroup
+//! matrices; see `few_row_mma.metal` for the source and its license. They are
+//! used for Q4_K from three rows and for Q6_K and Q8_0 from two. Q4_K uses a
+//! block kernel derived from a Q5_K one.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use candle_core::backend::BackendStorage;
 use candle_core::quantized::GgmlDType;
@@ -60,16 +59,10 @@ fn type_name(dtype: GgmlDType) -> &'static str {
 
 /// Whether `rows` rows of `dtype` with input width `in_dim` take this path.
 pub(super) fn applies(dtype: GgmlDType, in_dim: usize, rows: usize) -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
     let Some(min) = min_rows(dtype) else {
         return false;
     };
-    (min..=MAX_ROWS).contains(&rows)
-        && in_dim.is_multiple_of(64)
-        && in_dim <= i32::MAX as usize
-        && !*DISABLED.get_or_init(|| {
-            std::env::var_os("DINF_DISABLE_FEW_ROW_MMA").is_some_and(|value| value == "1")
-        })
+    (min..=MAX_ROWS).contains(&rows) && in_dim.is_multiple_of(64) && in_dim <= i32::MAX as usize
 }
 
 type LibraryCache = HashMap<candle_core::metal_backend::DeviceId, Option<Library>>;
@@ -248,19 +241,13 @@ struct MmArgs {
 
 /// Whether a prompt batch of `rows` rows takes [`dispatch_mm`].
 pub(super) fn mm_applies(dtype: GgmlDType, rows: usize) -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    matches!(dtype, GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0)
-        && rows > MAX_ROWS
-        && !*DISABLED.get_or_init(|| {
-            std::env::var_os("DINF_DISABLE_LLAMA_MM").is_some_and(|value| value == "1")
-        })
+    matches!(dtype, GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0) && rows > MAX_ROWS
 }
 
 /// Encode a prompt-sized product (17+ rows) with the steel-layout kernel in
 /// `few_row_mma.metal`: on-the-fly dequantization in MLX's threadgroup
-/// layout, 64x64 tiles, f16 input. On Qwen3.8 27B's projections it is
-/// faster than Candle's kernel. Same layout and contract as [`dispatch`];
-/// `DINF_DISABLE_LLAMA_MM=1` keeps Candle's kernel.
+/// layout, 64x64 tiles, f16 input. On large quantized projections it is
+/// faster than Candle's kernel. Same layout and contract as [`dispatch`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_mm(
     dtype: GgmlDType,

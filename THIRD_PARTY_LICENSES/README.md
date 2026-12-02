@@ -25,7 +25,7 @@ Paths are relative to the crate root.
 
 | Component | License | Where it is used | License and provenance files |
 | --- | --- | --- | --- |
-| [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Metal and CPU kernels adapted in `src/architectures/` (DeepSeek V4 prefill/Q8/IQ1 kernels, `tensor_qmatmul_metal.rs`, `dflash2_cpu_attention.rs`, `phi3/native_*`, `qwen3moe/native_router_metal.metal`) | Header in each file; `GGML-DS4-MIT.txt` |
+| [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Metal, CUDA, and CPU kernels adapted in `src/architectures/` (DeepSeek V4 prefill/Q8/IQ1 kernels, `tensor_qmatmul_metal.rs`, `few_row_mma_metal.rs`, `indexed_moe_metal.rs`, `dense_qmatmul_cuda.rs`, `dflash2_cpu_attention.rs`, `phi3/native_*`, `qwen3moe/native_router_metal.metal`) | Header in each file; `GGML-DS4-MIT.txt` |
 | [ds4.c](https://github.com/audreyt/ds4) | MIT | DeepSeek V4.1 port in `src/architectures/deepseek41/` | `src/architectures/deepseek41/NOTICE`, `src/architectures/deepseek41/LICENSE-MIT`, `GGML-DS4-MIT.txt` |
 | [DeepSeek V4.1 encoding](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | MIT | Tokenizer and chat template port in `src/tokenizer_deepseek41.rs` | Header in that file; `src/architectures/deepseek41/NOTICE` |
 | [Hugging Face Diffusers](https://github.com/huggingface/diffusers) | Apache-2.0 | Qwen Image implementation in `src/diffusion/` | `src/diffusion/NOTICE`, `src/diffusion/LICENSE-APACHE`, `APACHE-2.0.txt` |
@@ -50,7 +50,7 @@ and are not compiled into the library.
 
 ## Vendored crates
 
-The source release includes patched copies of three crates in `third_party/`.
+The source release includes patched copies of four crates in `third_party/`.
 The root `Cargo.toml` routes the dependency graph to them with
 `[patch.crates-io]`.
 
@@ -58,4 +58,5 @@ The root `Cargo.toml` routes the dependency graph to them with
 | --- | --- | --- |
 | `third_party/candle-metal-kernels` (0.11.1) | MIT OR Apache-2.0; used under MIT | `LICENSE-MIT`, `UPSTREAM.md` |
 | `third_party/cudaforge` (0.1.6) | MIT OR Apache-2.0 | `LICENSE-APACHE`, `NOTICE`, `SOURCE.json`, `DINF_PATCH.md` |
+| `third_party/cudarc` (0.19.10) | MIT OR Apache-2.0 | `LICENSE-MIT`, `LICENSE-APACHE`, `UPSTREAM.md` |
 | `third_party/gemm-common` (0.19.0) | MIT | `LICENSE`, `UPSTREAM.md` |

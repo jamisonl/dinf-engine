@@ -1152,6 +1152,9 @@ impl LlamaStage {
             // residual boundary and the FFN-to-next-layer boundary.
             let mut next_attn_normed = None;
             for (i, block) in self.blocks.iter().enumerate() {
+                if seq_len == 1 {
+                    crate::decode_layer_boundary(i);
+                }
                 let normed = if let Some(normed) = next_attn_normed.take() {
                     normed
                 } else {
@@ -1186,6 +1189,9 @@ impl LlamaStage {
         } else {
             // Forward through transformer blocks.
             for (i, block) in self.blocks.iter().enumerate() {
+                if seq_len == 1 {
+                    crate::decode_layer_boundary(i);
+                }
                 hidden_states = with_kv_cache(&mut cache[i], |kv| {
                     block.forward_pass(&hidden_states, kv, seq_len, start_pos, prefill)
                 })?;

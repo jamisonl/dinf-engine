@@ -163,7 +163,9 @@ impl Engine {
         messages: &[(String, String)],
         params: &SamplingParams,
     ) -> Result<GenerationOutput> {
-        let tokens = self.tokenizer.encode_chat(messages)?;
+        let tokens = self
+            .tokenizer
+            .encode_chat_literal(messages, crate::tokenizer::UNTRUSTED_CHAT_ROLES)?;
         self.generate_tokens(tokens, params, |_| true)
     }
 
@@ -188,9 +190,11 @@ impl Engine {
         options: &ChatTemplateOptions,
         params: &SamplingParams,
     ) -> Result<GenerationOutput> {
-        let tokens = self
-            .tokenizer
-            .encode_chat_with_tool_options(messages, options)?;
+        let tokens = self.tokenizer.encode_chat_with_tool_options_literal(
+            messages,
+            options,
+            crate::tokenizer::UNTRUSTED_CHAT_ROLES,
+        )?;
         self.generate_tokens(tokens, params, |_| true)
     }
 

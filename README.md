@@ -12,11 +12,13 @@ high-level `Engine` API or the lower-level stage and session APIs.
 - Greedy and seeded sampling with temperature, top-k, top-p, token bias, and
   repetition, frequency and presence penalties.
 - Grammar-constrained tool output.
-- Chunked prefill, interleaved requests, cancellation and prompt-cache reuse.
+- Chunked prefill, interleaved requests, cancellation, in-memory prompt-cache
+  reuse, and an opt-in disk-backed KV prompt cache.
 - Pipeline stages: load a contiguous layer range and pass activations between
   stages.
-- Optional quantized KV caches.
-- Speculative decoding with DFlash2 draft models.
+- Optional quantized KV caches (including in-place 8-bit quantized KV Metal
+  attention).
+- Speculative decoding with DFlash2 and DSpark (Metal and CPU) draft models.
 - Image input for supported vision models, and text-to-image generation for
   Qwen Image.
 
@@ -36,16 +38,18 @@ high-level `Engine` API or the lower-level stage and session APIs.
 - GLM-5.3 Flash
 - Inkling 2 Mini
 
-Vision input is supported for Qwen3.5, Gemma 4 and Llama 4. Speculative
-decoding uses DFlash2 draft models, and image generation uses Qwen Image.
+Vision input is supported for Qwen3.5, Gemma 4, Llama 4 and Inkling 2 Mini.
+Speculative decoding uses DFlash2 and DSpark (Metal and CPU) draft models, and
+image generation uses Qwen Image.
 
 "Supported" means at least one checkpoint of the model loads and passes short
 request-state checks (chunked prefill, cancellation, cache cleanup) on Apple
 Silicon. That is a smoke test, not proof of numeric correctness. Logits have
 been compared against llama.cpp for a smaller set: Qwen2.5, Mistral 7B, Phi-3,
 Qwen3 MoE, Qwen3.5 and DeepSeek V2 Lite in full, plus targeted comparisons for
-MiniMax M2.5, Nemotron 3 Nano, Qwen3.6/3.8 and Inkling 2 Mini (CUDA). See
-[docs/VALIDATION.md](docs/VALIDATION.md) for what was measured and its limits.
+MiniMax M2.5, Nemotron 3 Nano, Qwen3.6/3.8, Gemma 4 (CUDA) and Inkling 2 Mini
+(CUDA). See [docs/VALIDATION.md](docs/VALIDATION.md) for what was measured and
+its limits.
 
 The Llama-family loader has been checked with Mistral and Qwen2 checkpoints;
 Meta Llama checkpoints use the same code but have not been run through the

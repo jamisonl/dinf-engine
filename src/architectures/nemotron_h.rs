@@ -1892,6 +1892,9 @@ impl ModelArchitecture for NemotronStage {
         }
 
         for (i, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(i);
+            }
             let started = Instant::now();
             hidden_states = match block {
                 NemotronBlock::Mamba2(mamba_block) => {

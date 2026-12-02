@@ -165,21 +165,20 @@ pub(crate) fn preferred_speculative_block_size(device: &Device, maximum: usize) 
     }
 }
 
-pub(crate) fn uses_pre_m5_speculative_policy(device: &Device) -> Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        tensor_qmatmul_metal::uses_pre_m5_speculative_policy(device).map_err(Into::into)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = device;
-        Ok(false)
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn precompile_metal_kv_append(device: &Device) -> Result<()> {
     kv_append_metal::precompile(device)
+}
+
+/// Drop idle buffers held in process-global Metal scratch pools for `device`.
+/// Callers must synchronize `device` first so no in-flight GPU work references
+/// pooled buffers.
+#[cfg(target_os = "macos")]
+pub(crate) fn drain_metal_scratch_pools(device: &Device) {
+    if let Ok(metal) = device.as_metal_device() {
+        inkling2_metal::drain_scratch_pool(metal);
+        raw_prompt_moe_metal::drain_scratch(metal);
+    }
 }
 
 /// Whether the Metal 4 quantized-matmul path may materialize a second
@@ -355,6 +354,11 @@ impl ImageEmbeddingSpan {
     pub fn len(&self) -> Result<usize> {
         let (rows, _) = self.embeddings.dims2()?;
         Ok(rows)
+    }
+
+    /// Whether this image span covers zero token positions.
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
     }
 
     /// Exclusive end position of this image span in the expanded prompt.
@@ -610,6 +614,72 @@ pub struct PreallocatedKvCache {
 impl PreallocatedKvCache {
     const MIN_CAPACITY: usize = 64;
     const CAPACITY_ALIGNMENT: usize = 64;
+    /// Most slots one growth step adds. Capacity grows by half until that
+    /// would add more than this, then by this much per step, so a long cache
+    /// stops within one step of a shared allocation limit instead of up to a
+    /// third below it.
+    const MAX_GROWTH_STEP: usize = 4096;
+
+    /// Allocate exact-size F16 KV backing storage. On Metal this uses a
+    /// non-pooled private buffer rather than Candle's power-of-two pool so
+    /// capacity growth never rounds up to the next power-of-two bucket and
+    /// replaced layers release promptly once GPU copies complete.
+    fn allocate_f16_storage(dims: (usize, usize, usize, usize), device: &Device) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let Device::Metal(metal) = device {
+            let elements = dims
+                .0
+                .checked_mul(dims.1)
+                .and_then(|n| n.checked_mul(dims.2))
+                .and_then(|n| n.checked_mul(dims.3))
+                .context("KV cache element count overflow")?;
+            let byte_len = elements
+                .checked_mul(candle_core::DType::F16.size_in_bytes())
+                .context("KV cache byte size overflow")?;
+            if byte_len > 0 {
+                let buffer =
+                    metal.new_private_buffer(elements, candle_core::DType::F16, "kv-cache")?;
+                let mut blit = metal.blit_command_encoder()?;
+                blit.set_label("kv-cache-zero");
+                blit.fill_buffer(&buffer, (0, buffer.length()), 0);
+                let storage = candle_core::MetalStorage::new(
+                    buffer,
+                    metal.clone(),
+                    elements,
+                    candle_core::DType::F16,
+                );
+                return Ok(Tensor::from((
+                    candle_core::Storage::Metal(storage),
+                    candle_core::Shape::from(dims),
+                )));
+            }
+        }
+        Tensor::zeros(dims, candle_core::DType::F16, device).map_err(Into::into)
+    }
+
+    /// Whether `tensor` fills one exact-size private Metal buffer from its
+    /// first byte, as [`Self::allocate_f16_storage`] produces.
+    fn is_exact_private_storage(tensor: &Tensor) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_metal::MTLResource as _;
+
+            let (storage, layout) = tensor.storage_and_layout();
+            if let candle_core::Storage::Metal(storage) = &*storage {
+                let buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> =
+                    storage.buffer().as_ref();
+                return layout.is_contiguous()
+                    && layout.start_offset() == 0
+                    && tensor
+                        .elem_count()
+                        .checked_mul(tensor.dtype().size_in_bytes())
+                        == Some(storage.buffer().length())
+                    && buffer.storageMode() == objc2_metal::MTLStorageMode::Private;
+            }
+        }
+        let _ = tensor;
+        false
+    }
 
     pub(crate) fn from_f16(k: Tensor, v: Tensor) -> Result<Self> {
         anyhow::ensure!(
@@ -629,7 +699,12 @@ impl PreallocatedKvCache {
         let capacity = Self::next_capacity(0, k_len)?;
         let k = k.contiguous()?;
         let v = v.contiguous()?;
-        if capacity == k_len {
+        // A pooled Metal buffer is rounded up to a power of two, so Metal
+        // storage is adopted only when it is already an exact private buffer.
+        if capacity == k_len
+            && (!k.device().is_metal()
+                || (Self::is_exact_private_storage(&k) && Self::is_exact_private_storage(&v)))
+        {
             return Ok(Self {
                 k,
                 v,
@@ -639,18 +714,20 @@ impl PreallocatedKvCache {
                 allocation_lanes: k_batch,
             });
         }
-        let next_k = Tensor::zeros(
-            (k_batch, k_heads, capacity, k_head_dim),
-            candle_core::DType::F16,
-            k.device(),
-        )?;
-        let next_v = Tensor::zeros(
-            (v_batch, v_heads, capacity, v_head_dim),
-            candle_core::DType::F16,
-            v.device(),
-        )?;
+        let next_k =
+            Self::allocate_f16_storage((k_batch, k_heads, capacity, k_head_dim), k.device())?;
+        let next_v =
+            Self::allocate_f16_storage((v_batch, v_heads, capacity, v_head_dim), v.device())?;
         Self::scatter_append(&next_k, &k, 0)?;
         Self::scatter_append(&next_v, &v, 0)?;
+        if k.device().is_metal() {
+            // Finish the copy and release the sources before the caller
+            // builds the next layer: a restore that walks the layers then
+            // holds one layer of source and copy at a time, not all of them.
+            let device = k.device().clone();
+            drop((k, v));
+            device.synchronize()?;
+        }
         Ok(Self {
             k: next_k,
             v: next_v,
@@ -672,16 +749,9 @@ impl PreallocatedKvCache {
         device: &candle_core::Device,
     ) -> Result<Self> {
         let capacity = Self::next_capacity(0, incoming)?;
-        let zeros = || {
-            Tensor::zeros(
-                (1, heads, capacity, head_dim),
-                candle_core::DType::F16,
-                device,
-            )
-        };
         Ok(Self {
-            k: zeros()?,
-            v: zeros()?,
+            k: Self::allocate_f16_storage((1, heads, capacity, head_dim), device)?,
+            v: Self::allocate_f16_storage((1, heads, capacity, head_dim), device)?,
             start: 0,
             len: 0,
             capacity,
@@ -743,16 +813,10 @@ impl PreallocatedKvCache {
         } else {
             Self::next_capacity(self.capacity, required)?
         };
-        let next_k = Tensor::zeros(
-            (k_batch, k_heads, capacity, k_head_dim),
-            DType::F16,
-            self.k.device(),
-        )?;
-        let next_v = Tensor::zeros(
-            (v_batch, v_heads, capacity, v_head_dim),
-            DType::F16,
-            self.v.device(),
-        )?;
+        let next_k =
+            Self::allocate_f16_storage((k_batch, k_heads, capacity, k_head_dim), self.k.device())?;
+        let next_v =
+            Self::allocate_f16_storage((v_batch, v_heads, capacity, v_head_dim), self.v.device())?;
         if self.len > 0 {
             let (active_k, active_v) = self.active_f16()?;
             Self::scatter_append(&next_k, &active_k.contiguous()?, 0)?;
@@ -767,6 +831,13 @@ impl PreallocatedKvCache {
         self.len = required;
         self.capacity = capacity;
         self.allocation_lanes = k_batch;
+        // Synchronize after this rare growth/compaction so the replaced Metal
+        // private buffers release before the next attention layer grows,
+        // bounding peak copy-on-grow overlap to a single layer.
+        #[cfg(target_os = "macos")]
+        if self.k.device().is_metal() {
+            self.k.device().synchronize()?;
+        }
         Ok(())
     }
 
@@ -841,16 +912,10 @@ impl PreallocatedKvCache {
         let k = k.to_dtype(DType::F16)?.contiguous()?;
         let v = v.to_dtype(DType::F16)?.contiguous()?;
         let capacity = Self::next_capacity(self.capacity, required)?;
-        let next_k = Tensor::zeros(
-            (k_batch, k_heads, capacity, k_head_dim),
-            DType::F16,
-            self.k.device(),
-        )?;
-        let next_v = Tensor::zeros(
-            (v_batch, v_heads, capacity, v_head_dim),
-            DType::F16,
-            self.v.device(),
-        )?;
+        let next_k =
+            Self::allocate_f16_storage((k_batch, k_heads, capacity, k_head_dim), self.k.device())?;
+        let next_v =
+            Self::allocate_f16_storage((v_batch, v_heads, capacity, v_head_dim), self.v.device())?;
         Self::scatter_append(&next_k, &self.k, 0)?;
         Self::scatter_append(&next_v, &self.v, 0)?;
         let (k_indices, v_indices) = Self::ragged_indices(positions, &k, &v)?;
@@ -862,6 +927,10 @@ impl PreallocatedKvCache {
         self.len = required;
         self.capacity = capacity;
         self.allocation_lanes = k_batch;
+        #[cfg(target_os = "macos")]
+        if self.k.device().is_metal() {
+            self.k.device().synchronize()?;
+        }
         Ok(())
     }
 
@@ -895,14 +964,12 @@ impl PreallocatedKvCache {
             let (_, v_heads, _, v_head_dim) = self.v.dims4()?;
             let required = self.len.saturating_add(incoming);
             let capacity = Self::compact_or_grow_capacity(self.capacity, required)?;
-            let next_k = Tensor::zeros(
+            let next_k = Self::allocate_f16_storage(
                 (batch, k_heads, capacity, k_head_dim),
-                candle_core::DType::F16,
                 self.k.device(),
             )?;
-            let next_v = Tensor::zeros(
+            let next_v = Self::allocate_f16_storage(
                 (batch, v_heads, capacity, v_head_dim),
-                candle_core::DType::F16,
                 self.v.device(),
             )?;
             if self.len > 0 {
@@ -915,6 +982,10 @@ impl PreallocatedKvCache {
             self.start = 0;
             self.capacity = capacity;
             self.allocation_lanes = batch;
+            #[cfg(target_os = "macos")]
+            if self.k.device().is_metal() {
+                self.k.device().synchronize()?;
+            }
         }
         Ok((self.k.clone(), self.v.clone(), self.start + self.len))
     }
@@ -953,13 +1024,14 @@ impl PreallocatedKvCache {
     /// Choose the backing capacity when `start + len + incoming > capacity`.
     ///
     /// Compacting into the existing capacity only pays off if it leaves enough
-    /// trailing headroom (at least 25% of `current`) before the next eviction
-    /// hits the end again. Otherwise—such as a sliding-window cache with
+    /// trailing headroom (25% of `current`, or half a growth step once that
+    /// is smaller) before the next eviction hits the end again.
+    /// Otherwise—such as a sliding-window cache with
     /// `len = 1023, capacity = 1024` receiving `incoming = 1`—grow capacity so
     /// decode does not re-allocate and compact on every single token.
     fn compact_or_grow_capacity(current: usize, required: usize) -> Result<usize> {
         let headroom = current.saturating_sub(required);
-        if required <= current && headroom >= current / 4 {
+        if required <= current && headroom >= (current / 4).min(Self::MAX_GROWTH_STEP / 2) {
             Ok(current)
         } else {
             Self::next_capacity(current, required)
@@ -971,7 +1043,7 @@ impl PreallocatedKvCache {
             Self::MIN_CAPACITY
         } else {
             current
-                .checked_add(current / 2)
+                .checked_add((current / 2).min(Self::MAX_GROWTH_STEP))
                 .ok_or_else(|| anyhow::anyhow!("KV capacity growth overflow"))?
         };
         grown
@@ -1081,12 +1153,32 @@ impl KvCache {
                 );
                 cache.len -= count;
             }
-            KvCache::Quantized(_) => {
-                anyhow::bail!("speculative rollback does not support quantized KV caches")
+            KvCache::Quantized(qkv) => {
+                anyhow::ensure!(
+                    count < qkv.seq_len(),
+                    "cannot discard all {} KV tokens",
+                    qkv.seq_len()
+                );
+                qkv.discard_newest(count)?;
             }
         }
         Ok(())
     }
+}
+
+/// Whether appending `rows` tokens moves any Metal attention layer's storage
+/// to a new backing. A rollback checkpoint taken before such a pass keeps
+/// every replaced backing alive until the pass ends.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention_append_moves_storage(cache: &[Option<LayerCache>], rows: usize) -> bool {
+    cache.iter().flatten().any(|layer| match layer {
+        LayerCache::Attention(KvCache::Quantized(packed)) => packed.append_moves_metal(rows),
+        LayerCache::Attention(KvCache::PreallocatedF16(dense)) => {
+            dense.k.device().is_metal()
+                && dense.start.saturating_add(dense.len).saturating_add(rows) > dense.capacity
+        }
+        _ => false,
+    })
 }
 
 /// Conservative token-slot width of a logical cache.
@@ -1223,9 +1315,9 @@ pub(crate) fn checkpoint_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
                 allocation_lanes: cache.allocation_lanes,
             }),
         )),
-        LayerCache::Attention(KvCache::Quantized(_)) => {
-            anyhow::bail!("speculative checkpoints do not support quantized KV caches")
-        }
+        LayerCache::Attention(KvCache::Quantized(cache)) => Ok(LayerCache::Attention(
+            KvCache::Quantized(cache.checkpoint()?),
+        )),
         LayerCache::DeltaNet(cache) => Ok(LayerCache::DeltaNet(DeltaNetCache {
             conv_state: cache.conv_state.clone(),
             recurrent_state: cache.recurrent_state.clone(),
@@ -1264,8 +1356,8 @@ pub(crate) fn fork_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
                 allocation_lanes,
             }))
         }
-        LayerCache::Attention(KvCache::Quantized(_)) => {
-            anyhow::bail!("prompt reuse does not support quantized KV")
+        LayerCache::Attention(KvCache::Quantized(cache)) => {
+            LayerCache::Attention(KvCache::Quantized(cache.fork()?))
         }
         LayerCache::DeltaNet(cache) => LayerCache::DeltaNet(DeltaNetCache {
             conv_state: copy_persistent_tensor(&cache.conv_state)?,
@@ -1341,7 +1433,15 @@ pub(crate) fn copy_persistent_tensor(tensor: &Tensor) -> Result<Tensor> {
     tensor.force_contiguous().map_err(Into::into)
 }
 
-/// Remove large temporary backing buffers from persistent state views.
+fn exact_tensor_bytes(tensor: &Tensor) -> Result<usize> {
+    tensor
+        .elem_count()
+        .checked_mul(tensor.dtype().size_in_bytes())
+        .context("fixed request state size overflow")
+}
+
+/// Remove large temporary or power-of-two padded backing buffers from
+/// persistent state views so each fixed state occupies exact logical bytes.
 pub(crate) fn compact_fixed_layer_cache(cache: &mut LayerCache) -> Result<()> {
     let tensors = match cache {
         LayerCache::DeltaNet(cache) => [&mut cache.conv_state, &mut cache.recurrent_state],
@@ -1349,8 +1449,7 @@ pub(crate) fn compact_fixed_layer_cache(cache: &mut LayerCache) -> Result<()> {
         _ => return Ok(()),
     };
     for tensor in tensors {
-        if state_storage_bytes(tensor)? > fixed_state_tensor_bytes(tensor.dims(), tensor.device())?
-        {
+        if state_storage_bytes(tensor)? > exact_tensor_bytes(tensor)? {
             *tensor = copy_persistent_tensor(tensor)?;
         }
     }
@@ -1364,9 +1463,7 @@ pub(crate) fn live_layer_cache_bytes(cache: &LayerCache) -> Result<usize> {
         LayerCache::Inkling2(cache) => return Ok(cache.bytes()),
         LayerCache::Attention(KvCache::F16 { k, v }) => (k.clone(), v.clone()),
         LayerCache::Attention(KvCache::PreallocatedF16(cache)) => cache.active_f16()?,
-        LayerCache::Attention(KvCache::Quantized(_)) => {
-            anyhow::bail!("prompt reuse does not support quantized KV")
-        }
+        LayerCache::Attention(KvCache::Quantized(cache)) => return Ok(cache.live_bytes()),
         LayerCache::DeltaNet(cache) => (cache.conv_state.clone(), cache.recurrent_state.clone()),
         LayerCache::Mamba2(cache) => (cache.conv_state.clone(), cache.ssm_state.clone()),
     };
@@ -1463,6 +1560,11 @@ pub trait ModelArchitecture: Send + Sync {
         Ok(0)
     }
 
+    /// Inform the architecture whether the stage is running under a tight
+    /// memory budget so optional per-layer prefill throttling only stalls GPUs
+    /// that need transient-buffer bounding.
+    fn set_tight_prefill_memory_budget(&self, _tight: bool) {}
+
     /// Whether independent draft blocks can share target matrix operations.
     fn supports_speculative_batch(&self) -> bool {
         false
@@ -1553,6 +1655,30 @@ pub trait ModelArchitecture: Send + Sync {
         }
     }
 
+    /// [`Self::forward_with_layer_inputs`] for a prompt pass whose caller
+    /// reads only the newest `retained_rows` rows of each capture. An
+    /// architecture may return just those rows; the default returns all.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_retained_layer_inputs(
+        &self,
+        input: StageInput,
+        cache: &mut [Option<LayerCache>],
+        seq_len: usize,
+        start_pos: usize,
+        layer_ids: &[usize],
+        all_logits: bool,
+        retained_rows: usize,
+    ) -> Result<(StageOutput, Vec<Tensor>)> {
+        let _ = retained_rows;
+        self.forward_with_layer_inputs(input, cache, seq_len, start_pos, layer_ids, all_logits)
+    }
+
+    /// Whether every attention layer of this stage attends its packed 8-bit
+    /// KV records directly, never rebuilding a dense copy of the cache.
+    fn attends_packed_q8_kv(&self) -> bool {
+        false
+    }
+
     /// Run a target pass while retaining selected transformer-layer inputs.
     fn forward_with_layer_inputs(
         &self,
@@ -1581,6 +1707,15 @@ pub trait ModelArchitecture: Send + Sync {
     /// Layered targets take layer inputs; looped targets may also name visits.
     fn speculative_feature_limit(&self) -> usize {
         self.layer_count()
+    }
+
+    /// For each attention layer (or Inkling 2 visit), whether the stage
+    /// physically evicts older KV rows to a rolling window (so the retained row
+    /// count stops growing past the window). Architectures that only apply a
+    /// sliding-window attention mask while keeping all rows must leave this
+    /// empty/false so their rows remain appendable in block files.
+    fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
+        Vec::new()
     }
 
     /// Token embeddings as the target's first layer reads them, for drafts
@@ -1677,6 +1812,23 @@ pub trait ModelArchitecture: Send + Sync {
     /// GLM5's four hyperconnection streams) can opt into F32 for both phases.
     fn prefers_f32_prefill_activations(&self) -> bool {
         false
+    }
+
+    /// Prompt rows per pass when a request has the accelerator to itself.
+    /// Larger passes hold proportionally more activation scratch, so
+    /// architectures with wide per-row scratch can cap this below the default.
+    /// 512 is where dense models' prefill throughput already plateaus.
+    fn uncontended_prefill_chunk_tokens(&self) -> usize {
+        512
+    }
+
+    /// Accelerator scratch held per prompt row of one prefill pass (bytes),
+    /// beyond resident weights, KV and fixed request state. Workers withhold
+    /// this times their largest prefill chunk, less the fixed runtime reserve
+    /// admission already charges (`stage_memory_required_mb`), from KV
+    /// headroom. Zero trusts that reserve; measured architectures say more.
+    fn prefill_scratch_bytes_per_row(&self) -> usize {
+        0
     }
 
     /// Architecture family name (e.g., "llama", "phi", "gemma").
@@ -2030,14 +2182,12 @@ pub(crate) fn pack_ragged_decode_layer_cache(
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("ragged KV position overflow"))?;
     let capacity = PreallocatedKvCache::next_capacity(0, required)?;
-    let packed_k = Tensor::zeros(
+    let packed_k = PreallocatedKvCache::allocate_f16_storage(
         (caches.len(), k_heads, capacity, k_head_dim),
-        candle_core::DType::F16,
         first.k.device(),
     )?;
-    let packed_v = Tensor::zeros(
+    let packed_v = PreallocatedKvCache::allocate_f16_storage(
         (caches.len(), v_heads, capacity, v_head_dim),
-        candle_core::DType::F16,
         first.v.device(),
     )?;
 
@@ -3332,12 +3482,27 @@ mod tests {
             (64, 65, 128),
             (128, 129, 192),
             (128, 300, 320),
+            // Half again up to 8192 slots, then one bounded step at a time.
+            (8192, 8193, 12288),
+            (8960, 8961, 13056),
+            (102_400, 102_401, 106_496),
+            (102_400, 120_000, 120_000),
         ] {
             assert_eq!(
                 PreallocatedKvCache::next_capacity(current, required)?,
                 expected
             );
         }
+        // A sliding window compacts in place once half a step of room is
+        // left, and otherwise grows by one step.
+        assert_eq!(
+            PreallocatedKvCache::compact_or_grow_capacity(106_496, 102_401)?,
+            106_496
+        );
+        assert_eq!(
+            PreallocatedKvCache::compact_or_grow_capacity(102_400, 102_400)?,
+            106_496
+        );
         assert!(PreallocatedKvCache::next_capacity(0, usize::MAX).is_err());
         assert!(PreallocatedKvCache::next_capacity(usize::MAX, usize::MAX).is_err());
         let largest_aligned = usize::MAX - 63;
@@ -4688,6 +4853,93 @@ mod tests {
             return Ok(());
         };
         check_fixed_state_views_release_oversized_storage(&device)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_fixed_layer_cache_removes_metal_pot_padding() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        // Non-power-of-two logical sizes (3 * 64 * 64 * 4 = 49,152 B -> 65,536 B pooled;
+        // 300 * 4 * 4 = 4,800 B -> 8,192 B pooled).
+        let conv = Tensor::zeros((300, 4), DType::F32, &device)?;
+        let recurrent = Tensor::zeros((3, 64, 64), DType::F32, &device)?;
+        assert!(state_storage_bytes(&conv)? > exact_tensor_bytes(&conv)?);
+        assert!(state_storage_bytes(&recurrent)? > exact_tensor_bytes(&recurrent)?);
+        let mut cache = LayerCache::DeltaNet(DeltaNetCache {
+            conv_state: conv,
+            recurrent_state: recurrent,
+            speculative_state: None,
+        });
+        compact_fixed_layer_cache(&mut cache)?;
+        let LayerCache::DeltaNet(cache) = &cache else {
+            unreachable!()
+        };
+        assert_eq!(state_storage_bytes(&cache.conv_state)?, 300 * 4 * 4);
+        assert_eq!(
+            state_storage_bytes(&cache.recurrent_state)?,
+            3 * 64 * 64 * 4
+        );
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preallocated_kv_uses_exact_non_pot_private_buffers_on_metal() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let metal_len = |tensor: &Tensor| -> usize {
+            let (storage, _) = tensor.storage_and_layout();
+            match &*storage {
+                candle_core::Storage::Metal(storage) => storage.buffer().length(),
+                _ => panic!("expected Metal storage"),
+            }
+        };
+        // 192 rows is 64-aligned and NOT a power of two (1 * 2 * 192 * 128 * 2 = 98,304 B).
+        let k = Tensor::ones((1, 2, 192, 128), DType::F16, &device)?;
+        let v = Tensor::ones((1, 2, 192, 128), DType::F16, &device)?;
+        let mut cache = PreallocatedKvCache::from_f16(k, v)?;
+        assert_eq!(cache.capacity, 192);
+        assert_eq!(metal_len(&cache.k), 2 * 192 * 128 * 2);
+        assert_eq!(metal_len(&cache.v), 2 * 192 * 128 * 2);
+
+        // Storage that is already exact and private is adopted, not copied.
+        let buffer_id = |tensor: &Tensor| -> usize {
+            let (storage, _) = tensor.storage_and_layout();
+            match &*storage {
+                candle_core::Storage::Metal(storage) => {
+                    std::ptr::from_ref(storage.buffer()) as usize
+                }
+                _ => panic!("expected Metal storage"),
+            }
+        };
+        let (exact_k, exact_v) = (cache.k.clone(), cache.v.clone());
+        let adopted = PreallocatedKvCache::from_f16(exact_k, exact_v)?;
+        assert_eq!(adopted.capacity, 192);
+        assert_eq!(buffer_id(&adopted.k), buffer_id(&cache.k));
+        assert_eq!(buffer_id(&adopted.v), buffer_id(&cache.v));
+        drop(adopted);
+
+        // Growth 192 -> 320 (non-PoT): exact 163,840 B, not 262,144 B.
+        let one = Tensor::ones((1, 2, 1, 128), DType::F32, &device)?;
+        cache.append(&one, &one)?;
+        assert_eq!(cache.capacity, 320);
+        assert_eq!(metal_len(&cache.k), 2 * 320 * 128 * 2);
+        assert_eq!(metal_len(&cache.v), 2 * 320 * 128 * 2);
+
+        // empty_f16 and reserve also allocate exact non-PoT sizes.
+        let mut empty = PreallocatedKvCache::empty_f16(2, 128, 192, &device)?;
+        assert_eq!(empty.capacity, 192);
+        assert_eq!(metal_len(&empty.k), 2 * 192 * 128 * 2);
+        let (rk, rv, row) = empty.reserve(193)?;
+        assert_eq!((row, empty.capacity), (0, 320));
+        assert_eq!(metal_len(&rk), 2 * 320 * 128 * 2);
+        assert_eq!(metal_len(&rv), 2 * 320 * 128 * 2);
+        device.synchronize()?;
+        Ok(())
     }
 
     #[test]

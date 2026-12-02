@@ -378,7 +378,7 @@ impl AttentionLeases {
 
 #[cfg(test)]
 thread_local! {
-    static ATTENTION_PHASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ATTENTION_PHASED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn phased_attention_enabled() -> bool {

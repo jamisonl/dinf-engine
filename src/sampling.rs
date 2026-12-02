@@ -980,10 +980,8 @@ pub(crate) fn verify_rejection_sample_host(
         .iter()
         .find(|&&(id, _)| id == proposed)
         .map_or(0.0, |&(_, q)| f64::from(q));
-    if q_d > 0.0 && p_d > 0.0 {
-        if p_d >= q_d || f64::from(rng.next_f32()) * q_d < p_d {
-            return Ok((proposed, true));
-        }
+    if q_d > 0.0 && p_d > 0.0 && (p_d >= q_d || f64::from(rng.next_f32()) * q_d < p_d) {
+        return Ok((proposed, true));
     }
     let mut residual: Vec<(u32, f64)> = Vec::with_capacity(target_dist.len());
     let mut residual_sum = 0.0f64;

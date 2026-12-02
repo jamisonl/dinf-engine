@@ -260,16 +260,15 @@ impl Inkling2VisionEncoder {
         let class = (shaped_with_bf16("v.class_embd", &[hidden], false)?
             + shaped_with_bf16("v.class_position_embd", &[hidden], false)?)?
         .reshape((1, hidden))?;
-        let layer_norm = |load: &mut dyn FnMut(&str, &[usize], bool) -> Result<Tensor>,
-                          name: &str|
-         -> Result<LayerNorm> {
+        type TensorLoader<'a> = &'a mut dyn FnMut(&str, &[usize], bool) -> Result<Tensor>;
+        let layer_norm = |load: TensorLoader<'_>, name: &str| -> Result<LayerNorm> {
             Ok(LayerNorm::new(
                 load(&format!("{name}.weight"), &[hidden], false)?,
                 load(&format!("{name}.bias"), &[hidden], false)?,
                 eps,
             ))
         };
-        let dense = |load: &mut dyn FnMut(&str, &[usize], bool) -> Result<Tensor>,
+        let dense = |load: TensorLoader<'_>,
                      name: &str,
                      out: usize,
                      inn: usize,

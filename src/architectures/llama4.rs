@@ -1017,6 +1017,9 @@ impl ModelArchitecture for Llama4Stage {
         let mut next_attn_normed = None;
         let mut tail_normed = None;
         for (i, block) in self.blocks.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(i);
+            }
             let normed = if let Some(normed) = next_attn_normed.take() {
                 normed
             } else {

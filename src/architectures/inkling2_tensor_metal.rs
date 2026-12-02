@@ -394,13 +394,12 @@ fn run(
 
 /// `x` `[rows, k]` or `[batches, rows, k]` times the transpose of `weight`
 /// `[out, k]` or `[batches, out, k]`, both contiguous F32 on a Metal 4
-/// device: `[.., rows, out]`. `None` for anything else, or with
-/// `DINF_INKLING2_F32_GEMM` set (Candle's GEMM then).
+/// device: `[.., rows, out]`. `None` for anything else.
 pub(super) fn try_rows_times_transposed(x: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
     let candle_core::Device::Metal(device) = x.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_F32_GEMM").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (batches, rows, k, out) = match (x.dims(), weight.dims()) {
@@ -443,7 +442,7 @@ pub(super) fn try_rows_times_nt(x: &Tensor, weight: &Tensor) -> Result<Option<Te
     let candle_core::Device::Metal(device) = x.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_F32_GEMM").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (batches, rows, k, out) = match (x.dims(), weight.dims()) {
@@ -486,7 +485,7 @@ pub(super) fn try_f16_rows_times_transposed(x: &Tensor, weight: &Tensor) -> Resu
     let candle_core::Device::Metal(device) = x.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_F32_GEMM").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (batches, rows, k, out) = match (x.dims(), weight.dims()) {
@@ -532,7 +531,7 @@ pub(super) fn try_f16_rows_times_transposed_f32(
     let candle_core::Device::Metal(device) = x.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_F32_GEMM").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (batches, rows, k, out) = match (x.dims(), weight.dims()) {
@@ -575,7 +574,7 @@ pub(super) fn try_f16_rows_times_nt(x: &Tensor, weight: &Tensor) -> Result<Optio
     let candle_core::Device::Metal(device) = x.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_F32_GEMM").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (batches, rows, k, out) = match (x.dims(), weight.dims()) {
@@ -614,8 +613,7 @@ pub(super) fn try_f16_rows_times_nt(x: &Tensor, weight: &Tensor) -> Result<Optio
 
 /// Half `x` `[rows, k]` (`rows * k` values in `x`) times the transpose of
 /// BF16 `weight` `[out, k]`, read from device memory as it is stored:
-/// `[rows, out]` F32. `None` off Metal 4, for a weight it does not take, or
-/// with `DINF_INKLING2_BF16_TILES` set (the staged tile kernel then).
+/// `[rows, out]` F32. `None` off Metal 4 or for a weight it does not take.
 pub(super) fn try_half_rows_times_bf16_transposed(
     x: &Buffer,
     rows: usize,
@@ -624,7 +622,7 @@ pub(super) fn try_half_rows_times_bf16_transposed(
     let candle_core::Device::Metal(device) = weight.device() else {
         return Ok(None);
     };
-    if !enabled(device) || std::env::var_os("DINF_INKLING2_BF16_TILES").is_some() {
+    if !enabled(device) {
         return Ok(None);
     }
     let (out, k) = weight.dims2()?;

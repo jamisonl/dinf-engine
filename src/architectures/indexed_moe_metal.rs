@@ -196,7 +196,7 @@ kernel void dinf_normalized_route_weights_f32(
   const uint row_offset = token * top_k;
   // Use a normal accumulator with reassociation disabled at compile time.
   // The volatile loop produced a floor denominator for finite positive rows
-  // under concurrent GPU load on M5 Max.
+  // under concurrent Apple Silicon GPU load.
   float weight_sum = 0.0f;
   for (uint route = 0; route < top_k; ++route) {
     const uint offset = row_offset + route;

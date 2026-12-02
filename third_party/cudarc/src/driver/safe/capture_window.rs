@@ -234,11 +234,85 @@ pub(crate) fn stream_dropped(stream: sys::CUstream) -> Result<(), DriverError> {
         }
         blocks
     });
+    let mut first_error = None;
+    if !blocks.is_empty() {
+        let drained = unsafe { result::stream::synchronize(stream) };
+        first_error = drained.err();
+        for pointer in blocks {
+            if let Err(error) = unsafe { result::free_sync(pointer) } {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    let copy = {
+        let mut streams = COPY_STREAMS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        streams
+            .as_mut()
+            .and_then(|map| map.remove(&key))
+            .map(|raw| raw as sys::CUstream)
+    };
+    if let Some(copy) = copy {
+        if let Err(error) = unsafe { result::stream::synchronize(copy) } {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = unsafe { result::stream::destroy(copy) } {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Return idle pool blocks owned by `stream` to the CUDA driver while no
+/// capture window is open. Synchronizes `stream` if any blocks were released
+/// since the last idle boundary before freeing them.
+pub fn trim_idle_pool(stream: &CudaStream) -> Result<(), DriverError> {
+    if is_open(stream.cu_stream) {
+        return Ok(());
+    }
+    let owner = stream.cu_stream as usize;
+    let (blocks, had_released) = with_pool(|pool| {
+        let mut drained = Vec::new();
+        let mut had_released = false;
+        let released_keys = pool
+            .released
+            .keys()
+            .filter(|(s, _)| *s == owner)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in released_keys {
+            if let Some(mut list) = pool.released.remove(&key) {
+                if !list.is_empty() {
+                    had_released = true;
+                    drained.append(&mut list);
+                }
+            }
+        }
+        let free_keys = pool
+            .free
+            .keys()
+            .filter(|(s, _)| *s == owner)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in free_keys {
+            if let Some(mut list) = pool.free.remove(&key) {
+                drained.append(&mut list);
+            }
+        }
+        for pointer in &drained {
+            pool.owned.remove(pointer);
+        }
+        (drained, had_released)
+    });
     if blocks.is_empty() {
         return Ok(());
     }
-    let drained = unsafe { result::stream::synchronize(stream) };
-    let mut first_error = drained.err();
+    let mut first_error = if had_released {
+        unsafe { result::stream::synchronize(stream.cu_stream) }.err()
+    } else {
+        None
+    };
     for pointer in blocks {
         if let Err(error) = unsafe { result::free_sync(pointer) } {
             first_error.get_or_insert(error);

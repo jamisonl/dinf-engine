@@ -1737,39 +1737,8 @@ pub(super) fn quantize_bf16_to_q4_0(weight: &Tensor) -> Result<Tensor> {
     Ok(wrap(&device, out, DType::U8, blocks * 18))
 }
 
-/// Quantize a BF16 `[rows, cols]` weight matrix on Metal to packed Q8_0 bytes.
-pub(super) fn quantize_bf16_to_q8_0(weight: &Tensor) -> Result<Tensor> {
-    let device = metal_device(weight)?;
-    let (rows, cols) = weight.dims2()?;
-    if !cols.is_multiple_of(32) || weight.dtype() != DType::BF16 || !weight.is_contiguous() {
-        candle_core::bail!("DSpark Q8_0 quantizer expects contiguous BF16 [rows, mult_of_32]")
-    }
-    let blocks = rows * (cols / 32);
-    let (src_buf, src_off) = metal_view(weight, DType::BF16, "BF16 head")?;
-    let out = new_buf(&device, blocks * 34, DType::U8, "dspark_head_q8_0")?;
-    let encoder = device.command_encoder()?;
-    encoder.set_label("dspark_quantize_bf16_to_q8_0");
-    let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
-    enc.set_compute_pipeline_state(&pipeline(&device, "dspark_quantize_bf16_to_q8_0")?);
-    enc.set_input_buffer(0, Some(&src_buf), src_off);
-    enc.set_output_buffer(1, Some(&out), 0);
-    enc.set_bytes(2, &to_u32(blocks, "Q8_0 blocks")?);
-    enc.dispatch_threads(
-        objc2_metal::MTLSize {
-            width: blocks,
-            height: 1,
-            depth: 1,
-        },
-        objc2_metal::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
-    Ok(wrap(&device, out, DType::U8, blocks * 34))
-}
-
 /// Quantize an F16 `[rows, cols]` matrix on Metal to packed Q8_0 bytes.
+#[cfg(test)]
 pub(super) fn quantize_f16_to_q8_0(weight: &Tensor) -> Result<Tensor> {
     let device = metal_device(weight)?;
     let (rows, cols) = weight.dims2()?;
@@ -2279,6 +2248,7 @@ pub(super) fn attend_128(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FoldFormat {
     F16,
+    #[cfg(test)]
     Q8_0,
     Q4_0,
 }
@@ -2368,6 +2338,7 @@ pub(super) fn markov_decode_steps(
         &device,
         match fold_format {
             FoldFormat::Q4_0 => "dspark_markov_argmax_partial_q4",
+            #[cfg(test)]
             FoldFormat::Q8_0 => "dspark_markov_argmax_partial_q8",
             FoldFormat::F16 => "dspark_markov_argmax_partial",
         },
@@ -2496,6 +2467,8 @@ const SAMPLE_CHUNK_K: usize = 4;
 const SAMPLE_TOP_K: usize = 32;
 const SAMPLE_STEP_STRIDE: usize = 2 + 2 * SAMPLE_TOP_K;
 
+pub(super) type SampledMarkovSteps = (Vec<u32>, Vec<Vec<(u32, f32)>>);
+
 /// Run the sampled `steps`-step Markov head on Metal for exact Leviathan
 /// speculative rejection sampling, returning `(drafted_ids, draft_distributions)`
 /// in a single host readback.
@@ -2519,7 +2492,7 @@ pub(super) fn markov_sample_steps(
     fold_t: &Tensor,
     fold_format: FoldFormat,
     fold_bias: &Tensor,
-) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>)> {
+) -> Result<SampledMarkovSteps> {
     if rank > 256 || steps == 0 || steps > 8 {
         candle_core::bail!("DSpark Metal sampled Markov head expects 1..=8 steps and rank <= 256")
     }
@@ -2574,6 +2547,7 @@ pub(super) fn markov_sample_steps(
         &device,
         match fold_format {
             FoldFormat::Q4_0 => "dspark_markov_sample_partial_q4",
+            #[cfg(test)]
             FoldFormat::Q8_0 => "dspark_markov_sample_partial_q8",
             FoldFormat::F16 => "dspark_markov_sample_partial",
         },
@@ -2584,7 +2558,7 @@ pub(super) fn markov_sample_steps(
         let encoder = device.command_encoder()?;
         encoder.set_label("dspark_markov_sample_loop");
         let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
-        for step in 0..steps {
+        for (step, &u) in step_u.iter().enumerate().take(steps) {
             let rnn_params = MarkovRnnParams {
                 rank: to_u32(rank, "rank")?,
                 vocab: to_u32(vocab, "vocab")?,
@@ -2625,7 +2599,7 @@ pub(super) fn markov_sample_steps(
                 softcap,
                 temperature,
                 top_p,
-                step_u: step_u[step],
+                step_u: u,
                 cost_base,
                 cost_slope,
             };

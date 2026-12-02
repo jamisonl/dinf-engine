@@ -106,6 +106,7 @@ fn stage(device: &Device) -> Result<Qwen35Stage> {
         layer_indices: vec![0, 1],
         full_attention_interval: 2,
         device: device.clone(),
+        tight_prefill_memory: AtomicBool::new(false),
     })
 }
 
@@ -522,5 +523,65 @@ fn qwen_decode_batch_excludes_split_stages_and_quantized_kv() -> Result<()> {
     };
     attention.quant_config = Some(Arc::new(TurboQuantConfig::new(8, 64, 42)));
     assert!(!stage.supports_decode_batch());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_qwen_packed_q8_decode_batch_matches_scalar_lanes() -> Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    let mut stage = stage(&device)?;
+    let Qwen35Block::GatedAttention(attention) = &mut stage.blocks[1] else {
+        unreachable!()
+    };
+    attention.quant_config = Some(Arc::new(TurboQuantConfig::try_new(8, 64, 42)?));
+    assert!(
+        stage.supports_decode_batch(),
+        "packed 8-bit KV Metal Qwen3.5 stage with Q4K weights must support decode batching"
+    );
+    assert!(stage.supports_speculative_batch());
+
+    let empty_cache = || (0..stage.blocks.len()).map(|_| None).collect::<Vec<_>>();
+    let mut scalar_a = empty_cache();
+    let mut scalar_b = empty_cache();
+    stage.forward(StageInput::Tokens(vec![1, 2, 3]), &mut scalar_a, 3, 0)?;
+    stage.forward(StageInput::Tokens(vec![4, 5]), &mut scalar_b, 2, 0)?;
+
+    let mut batch_a = empty_cache();
+    let mut batch_b = empty_cache();
+    stage.forward(StageInput::Tokens(vec![1, 2, 3]), &mut batch_a, 3, 0)?;
+    stage.forward(StageInput::Tokens(vec![4, 5]), &mut batch_b, 2, 0)?;
+    let mut packed = empty_cache();
+
+    let StageOutput::Logits(expected_a) =
+        stage.forward(StageInput::Tokens(vec![6]), &mut scalar_a, 1, 3)?
+    else {
+        anyhow::bail!("expected logits")
+    };
+    let StageOutput::Logits(expected_b) =
+        stage.forward(StageInput::Tokens(vec![7]), &mut scalar_b, 1, 2)?
+    else {
+        anyhow::bail!("expected logits")
+    };
+    let actual = stage.forward_decode_batch(
+        &[6, 7],
+        &mut [&mut batch_a, &mut batch_b],
+        &mut packed,
+        &[3, 2],
+    )?;
+    assert_eq!(actual.len(), 2);
+    for (actual, expected) in actual.iter().zip([expected_a, expected_b]) {
+        let diff = (actual.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < 5e-2,
+            "packed 8-bit KV batched decode drifted from scalar decode by {diff}"
+        );
+    }
+    device.synchronize()?;
     Ok(())
 }
