@@ -342,9 +342,10 @@ kernel void qwen35_deltanet_decode_fused_f32(
         const uint offset = head * value_dim + tid;
         const float gate_value = gate[offset];
         const float inv_rms = rsqrt(q_sums[0] / 128.0f + norm_eps);
-        y_out[offset] =
-            (gate_value / (1.0f + exp(-gate_value)))
-            * y_values[tid] * inv_rms * norm_weight[tid];
+        const float gate_act = (fuse_gate == 2)
+            ? (1.0f / (1.0f + exp(-gate_value)))
+            : (gate_value / (1.0f + exp(-gate_value)));
+        y_out[offset] = gate_act * y_values[tid] * inv_rms * norm_weight[tid];
     }
 }
 
@@ -534,9 +535,10 @@ kernel void qwen35_deltanet_decode_fused_128_f32(
         const uint offset = head * D + tid;
         const float gate_value = gate[offset];
         const float inv_rms = rsqrt(partial[0] / 128.0f + norm_eps);
-        y_out[offset] =
-            (gate_value / (1.0f + exp(-gate_value)))
-            * y_values[tid] * inv_rms * norm_weight[tid];
+        const float gate_act = (fuse_gate == 2)
+            ? (1.0f / (1.0f + exp(-gate_value)))
+            : (gate_value / (1.0f + exp(-gate_value)));
+        y_out[offset] = gate_act * y_values[tid] * inv_rms * norm_weight[tid];
     }
 }
 
@@ -1686,8 +1688,8 @@ kernel void qwen35_deltanet_wy_intra_32_f32(
     }
 }
 
-// Fused intra-chunk WY output + per-head RMSNorm + SiLU(gate) -> F16.
-// Eliminates the standalone head RMSNorm/SiLU gate dispatch and the downstream
+// Fused intra-chunk WY output + per-head RMSNorm + SiLU/Sigmoid(gate) -> F16.
+// Eliminates the standalone head RMSNorm/gate dispatch and the downstream
 // F32->F16 activation staging pass before out_proj.
 kernel void qwen35_deltanet_wy_intra_32_gated_f16(
     device const float *qk_norm     [[buffer(0)]],
@@ -1701,6 +1703,7 @@ kernel void qwen35_deltanet_wy_intra_32_gated_f16(
     constant uint &n_k_heads        [[buffer(8)]],
     constant uint &n_v_heads        [[buffer(9)]],
     constant float &norm_eps        [[buffer(10)]],
+    constant uint &gate_mode        [[buffer(11)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1849,8 +1852,9 @@ kernel void qwen35_deltanet_wy_intra_32_gated_f16(
             const float4 yv = float4(*(device const packed_float4 *)(y_out + off));
             const float4 gv = float4(*(device const packed_float4 *)(gate + off));
             const float4 wv = float4(*(device const packed_float4 *)(norm_weight + c4));
-            const float4 silu_g = gv / (1.0f + exp(-gv));
-            const float4 res = (yv * sum_sq[r]) * wv * silu_g;
+            const float4 sig_g = 1.0f / (1.0f + exp(-gv));
+            const float4 act_g = (gate_mode == 2u) ? sig_g : (gv * sig_g);
+            const float4 res = (yv * sum_sq[r]) * wv * act_g;
             *(device packed_half4 *)(gated_f16_out + off) =
                 packed_half4(half(res.x), half(res.y), half(res.z), half(res.w));
         }
@@ -2103,6 +2107,7 @@ struct ConvScan<'a> {
     seq_len: usize,
     conv_dim: usize,
     kernel_size: usize,
+    reuse_state_output: Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>,
     state_output: Mutex<Option<MetalStorage>>,
 }
 
@@ -2160,8 +2165,10 @@ impl CustomOp2 for ConvScan<'_> {
             .with_size_for(conv_elements, DType::F32)
             .with_label("qwen35-conv-scan")
             .build()?;
-        let state_output =
-            device.new_private_buffer(state_elements, DType::F32, "qwen35-conv-state")?;
+        let state_output = match &self.reuse_state_output {
+            Some(buf) => std::sync::Arc::clone(buf),
+            None => device.new_private_buffer(state_elements, DType::F32, "qwen35-conv-state")?,
+        };
         let use_2d = self.seq_len >= 16;
         let pipeline = if use_2d {
             named_pipeline(device, "qwen35_conv_scan_2d_f32", &CONV_SCAN_2D_PIPELINE)?
@@ -2234,13 +2241,16 @@ struct DeltaNetPrefill<'a> {
     gate: Option<&'a Tensor>,
     norm_weight: Option<&'a Tensor>,
     norm_eps: f32,
+    gate_mode: u32,
     seq_len: usize,
     n_k_heads: usize,
     n_v_heads: usize,
     key_dim: usize,
     value_dim: usize,
     record_replay: bool,
+    pool_replay_terms: bool,
     onchip_state: bool,
+    reuse_state_output: Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>,
     side_outputs: Mutex<Option<PrefillSideOutputs>>,
 }
 
@@ -2314,20 +2324,49 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
             .with_size_for(y_elements, DType::F32)
             .with_label("qwen35-deltanet-prefill-y")
             .build()?;
-        // Allocate exact private storage for the persistent recurrent state
-        // and any replay tape directly so neither prefill nor speculative
-        // verification needs post-scan compaction copies.
-        let state_output =
-            device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?;
+        let state_output = match &self.reuse_state_output {
+            Some(buf) => std::sync::Arc::clone(buf),
+            None => {
+                device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?
+            }
+        };
         let key_elements = self.seq_len * self.n_v_heads * self.key_dim;
         let delta_elements = self.seq_len * self.n_v_heads * self.value_dim;
         let decay_elements = self.seq_len * self.n_v_heads;
         let replay_buffers = if self.record_replay {
-            Some((
-                device.new_private_buffer(key_elements, DType::F32, "qwen35-deltanet-keys")?,
-                device.new_private_buffer(delta_elements, DType::F32, "qwen35-deltanet-deltas")?,
-                device.new_private_buffer(decay_elements, DType::F32, "qwen35-deltanet-decays")?,
-            ))
+            if self.pool_replay_terms {
+                Some((
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(key_elements, DType::F32)
+                        .with_label("qwen35-deltanet-keys")
+                        .build()?,
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(delta_elements, DType::F32)
+                        .with_label("qwen35-deltanet-deltas")
+                        .build()?,
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(decay_elements, DType::F32)
+                        .with_label("qwen35-deltanet-decays")
+                        .build()?,
+                ))
+            } else {
+                Some((
+                    device.new_private_buffer(key_elements, DType::F32, "qwen35-deltanet-keys")?,
+                    device.new_private_buffer(
+                        delta_elements,
+                        DType::F32,
+                        "qwen35-deltanet-deltas",
+                    )?,
+                    device.new_private_buffer(
+                        decay_elements,
+                        DType::F32,
+                        "qwen35-deltanet-decays",
+                    )?,
+                ))
+            }
         } else {
             None
         };
@@ -2502,6 +2541,7 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
                 e.set_bytes(8, &(self.n_k_heads as u32));
                 e.set_bytes(9, &(self.n_v_heads as u32));
                 e.set_bytes(10, &self.norm_eps);
+                e.set_bytes(11, &self.gate_mode);
                 e.dispatch_thread_groups(
                     objc2_metal::MTLSize {
                         width: num_chunks * self.n_v_heads,
@@ -2538,6 +2578,7 @@ impl CustomOp3 for DeltaNetPrefill<'_> {
                 );
             }
         } else if onchip
+            && self.seq_len >= 7
             && self.n_k_heads > 0
             && self.n_v_heads.is_multiple_of(self.n_k_heads)
             && heads_per_key <= 32
@@ -2686,7 +2727,8 @@ struct FusedDecode<'a> {
     gate: &'a Tensor,
     norm_weight: &'a Tensor,
     norm_eps: f32,
-    fuse_gate: bool,
+    // `0` = no gate epilogue, `1` = `silu(z)` (Qwen3.5), `2` = `sigmoid(z)` (Qwen4).
+    fuse_gate: u32,
     n_k_heads: usize,
     n_v_heads: usize,
     key_dim: usize,
@@ -2779,7 +2821,7 @@ impl CustomOp3 for FusedDecode<'_> {
         {
             candle_core::bail!("invalid Qwen3.5 fused decode tensor shape")
         }
-        if self.fuse_gate
+        if self.fuse_gate != 0
             && (self.key_dim != 128
                 || self.value_dim != 128
                 || !self.norm_eps.is_finite()
@@ -2845,7 +2887,7 @@ impl CustomOp3 for FusedDecode<'_> {
         encoder_ref.set_bytes(11, &(self.key_dim as u32));
         encoder_ref.set_bytes(12, &(self.value_dim as u32));
         encoder_ref.set_bytes(13, &(self.kernel_size as u32));
-        if self.fuse_gate {
+        if self.fuse_gate != 0 {
             let (gate_guard, gate_layout) = self.gate.storage_and_layout();
             let (norm_guard, norm_layout) = self.norm_weight.storage_and_layout();
             let gate = metal_storage("gate", &gate_guard, gate_layout)?;
@@ -2868,7 +2910,7 @@ impl CustomOp3 for FusedDecode<'_> {
             encoder_ref.set_input_buffer(15, Some(state.buffer()), offset(state_layout));
         }
         encoder_ref.set_bytes(16, &self.norm_eps);
-        encoder_ref.set_bytes(17, &(self.fuse_gate as u32));
+        encoder_ref.set_bytes(17, &self.fuse_gate);
         let max_threads = pipeline.max_total_threads_per_threadgroup().max(1);
         let max_power_of_two = 1usize << max_threads.ilog2();
         let threads = if self.specialized {
@@ -2886,7 +2928,7 @@ impl CustomOp3 for FusedDecode<'_> {
                 .min(256)
                 .min(max_power_of_two)
         };
-        if self.fuse_gate && !self.specialized && threads != 128 {
+        if self.fuse_gate != 0 && !self.specialized && threads != 128 {
             candle_core::bail!("Qwen3.5 fused decode gate requires exactly 128 Metal threads")
         }
         encoder_ref.dispatch_thread_groups(
@@ -2938,7 +2980,8 @@ fn fused_decode(
     gate: &Tensor,
     norm_weight: &Tensor,
     norm_eps: f32,
-    fuse_gate: bool,
+    // `0` = no gate epilogue, `1` = `silu(z)` (Qwen3.5), `2` = `sigmoid(z)` (Qwen4).
+    fuse_gate: u32,
     n_k_heads: usize,
     n_v_heads: usize,
     key_dim: usize,
@@ -3062,6 +3105,104 @@ pub(super) fn prefill_with_in_place(
     fuse_gate: bool,
     in_place_state: bool,
 ) -> anyhow::Result<(Tensor, Tensor, Tensor, Option<DeltaNetReplayTerms>, bool)> {
+    prefill_with_gate_mode(
+        qkv,
+        conv_state,
+        recurrent_state,
+        conv_weight,
+        alpha_raw,
+        beta_raw,
+        a,
+        dt_bias,
+        n_k_heads,
+        n_v_heads,
+        key_dim,
+        value_dim,
+        kernel_size,
+        record_replay,
+        gate,
+        norm_weight,
+        norm_eps,
+        u32::from(fuse_gate),
+        in_place_state,
+    )
+}
+
+/// Like [`prefill_with_in_place`], with explicit `gate_mode` (`0` = none,
+/// `1` = `silu(z)` for Qwen3.5, `2` = `sigmoid(z)` for Qwen4 single-token decode).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefill_with_gate_mode(
+    qkv: &Tensor,
+    conv_state: &Tensor,
+    recurrent_state: &Tensor,
+    conv_weight: &Tensor,
+    alpha_raw: &Tensor,
+    beta_raw: &Tensor,
+    a: &Tensor,
+    dt_bias: &Tensor,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+    kernel_size: usize,
+    record_replay: bool,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    norm_eps: f32,
+    gate_mode: u32,
+    in_place_state: bool,
+) -> anyhow::Result<(Tensor, Tensor, Tensor, Option<DeltaNetReplayTerms>, bool)> {
+    prefill_with_gate_mode_and_reuse(
+        qkv,
+        conv_state,
+        recurrent_state,
+        conv_weight,
+        alpha_raw,
+        beta_raw,
+        a,
+        dt_bias,
+        n_k_heads,
+        n_v_heads,
+        key_dim,
+        value_dim,
+        kernel_size,
+        record_replay,
+        gate,
+        norm_weight,
+        norm_eps,
+        gate_mode,
+        in_place_state,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefill_with_gate_mode_and_reuse(
+    qkv: &Tensor,
+    conv_state: &Tensor,
+    recurrent_state: &Tensor,
+    conv_weight: &Tensor,
+    alpha_raw: &Tensor,
+    beta_raw: &Tensor,
+    a: &Tensor,
+    dt_bias: &Tensor,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+    kernel_size: usize,
+    record_replay: bool,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    norm_eps: f32,
+    gate_mode: u32,
+    in_place_state: bool,
+    reuse_conv_state: Option<&Tensor>,
+    reuse_rec_state: Option<&Tensor>,
+    pool_replay_terms: bool,
+) -> anyhow::Result<(Tensor, Tensor, Tensor, Option<DeltaNetReplayTerms>, bool)> {
     let (seq_len, conv_dim) = qkv.dims2()?;
     anyhow::ensure!(seq_len > 0, "Qwen3.5 Metal scan requires a token");
     anyhow::ensure!(
@@ -3086,7 +3227,11 @@ pub(super) fn prefill_with_in_place(
             !record_replay,
             "Qwen3.5 replay recording needs a multi-token block"
         );
-        let fuse_gate = fuse_gate && key_dim == 128 && value_dim == 128;
+        let active_mode = if gate_mode != 0 && key_dim == 128 && value_dim == 128 {
+            gate_mode
+        } else {
+            0
+        };
         let (output, conv_state, recurrent_state) = fused_decode(
             qkv,
             conv_state,
@@ -3099,7 +3244,7 @@ pub(super) fn prefill_with_in_place(
             gate,
             norm_weight,
             norm_eps,
-            fuse_gate,
+            active_mode,
             n_k_heads,
             n_v_heads,
             key_dim,
@@ -3108,14 +3253,18 @@ pub(super) fn prefill_with_in_place(
             fused_decode_128_supported(key_dim, value_dim),
             in_place_state,
         )?;
-        return Ok((output, conv_state, recurrent_state, None, fuse_gate));
+        return Ok((output, conv_state, recurrent_state, None, active_mode != 0));
     }
+    let fuse_gate = gate_mode != 0;
     use anyhow::Context as _;
+    let reuse_conv_buf = reuse_conv_state
+        .and_then(|target| reusable_private_f32_buffer(target, conv_state, conv_dim * kernel_size));
     let conv_op = ConvScan {
         weight: conv_weight,
         seq_len,
         conv_dim,
         kernel_size,
+        reuse_state_output: reuse_conv_buf,
         state_output: Mutex::new(None),
     };
     let conv = qkv.apply_op2_no_bwd(conv_state, &conv_op)?;
@@ -3131,6 +3280,9 @@ pub(super) fn prefill_with_in_place(
 
     let fuse_wy_gate =
         fuse_gate && !record_replay && seq_len >= 64 && key_dim == 128 && value_dim == 128;
+    let reuse_rec_buf = reuse_rec_state.and_then(|target| {
+        reusable_private_f32_buffer(target, recurrent_state, n_v_heads * key_dim * value_dim)
+    });
     let prefill_op = DeltaNetPrefill {
         beta_raw,
         a,
@@ -3138,14 +3290,19 @@ pub(super) fn prefill_with_in_place(
         gate: fuse_wy_gate.then_some(gate),
         norm_weight: fuse_wy_gate.then_some(norm_weight),
         norm_eps,
+        gate_mode: if fuse_wy_gate { gate_mode } else { 0 },
         seq_len,
         n_k_heads,
         n_v_heads,
         key_dim,
         value_dim,
         record_replay,
-        // Short scans do not amortize the on-chip tile's setup cost.
-        onchip_state: seq_len >= 7,
+        pool_replay_terms,
+        // Use the 1,024-TG on-chip state kernel for all multi-token blocks
+        // (>= 2); 2..=6 run the single-dispatch on-chip kernel without prep,
+        // 7..63 use the prepped 2-kernel scan, and >= 64 use WY chunked prefill.
+        onchip_state: seq_len >= 2,
+        reuse_state_output: reuse_rec_buf,
         side_outputs: Mutex::new(None),
     };
     let next_recurrent_state = recurrent_state.apply_op3_no_bwd(&conv, alpha_raw, &prefill_op)?;
@@ -4042,7 +4199,7 @@ mod tests {
             &device,
         )?;
 
-        for fuse_gate in [false, true] {
+        for fuse_gate in [0u32, 1u32, 2u32] {
             let run = |specialized: bool| -> anyhow::Result<Vec<f32>> {
                 let (output, conv, state) = fused_decode(
                     &qkv,

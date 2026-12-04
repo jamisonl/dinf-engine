@@ -275,6 +275,7 @@ fn main() -> Result<()> {
         session.set_speculative_decoding_enabled(&stage, draft.is_some());
         if profile {
             dinf_engine::architectures::qwen35::reset_layer_profile();
+            dinf_engine::architectures::qwen4exp::reset_layer_profile();
             dinf_engine::architectures::gemma4::reset_layer_profile();
         }
         let prefill_timing = std::env::var_os("DINF_BENCH_GPU_TIMING")
@@ -309,8 +310,10 @@ fn main() -> Result<()> {
         if profile {
             eprintln!("prefill profile:");
             dinf_engine::architectures::qwen35::report_layer_profile();
+            dinf_engine::architectures::qwen4exp::report_layer_profile();
             dinf_engine::architectures::gemma4::report_layer_profile();
             dinf_engine::architectures::qwen35::reset_layer_profile();
+            dinf_engine::architectures::qwen4exp::reset_layer_profile();
             dinf_engine::architectures::gemma4::reset_layer_profile();
         }
         let gpu_timing = std::env::var_os("DINF_BENCH_GPU_TIMING")
@@ -345,6 +348,7 @@ fn main() -> Result<()> {
         if profile {
             eprintln!("decode profile:");
             dinf_engine::architectures::qwen35::report_layer_profile();
+            dinf_engine::architectures::qwen4exp::report_layer_profile();
             dinf_engine::architectures::gemma4::report_layer_profile();
         }
         ensure!(

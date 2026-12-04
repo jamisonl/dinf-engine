@@ -311,7 +311,7 @@ fn qmatmul_source_on_device(tensor: Arc<QTensor>, device: &Device) -> Result<Arc
 }
 
 impl Qwen35QMatMul {
-    fn from_qtensor(qt: Arc<QTensor>, _device: &Device) -> Result<Self> {
+    pub(super) fn from_qtensor(qt: Arc<QTensor>, _device: &Device) -> Result<Self> {
         #[cfg(target_os = "macos")]
         if let Some(matmul) = super::tensor_qmatmul_metal::MetalTensorQMatMul::try_from_qtensor(
             Arc::clone(&qt),
@@ -333,7 +333,7 @@ impl Qwen35QMatMul {
     }
 
     #[cfg(target_os = "macos")]
-    fn try_grouped(qts: &[Arc<QTensor>], device: &Device) -> Result<Option<Self>> {
+    pub(super) fn try_grouped(qts: &[Arc<QTensor>], device: &Device) -> Result<Option<Self>> {
         Ok(
             super::tensor_qmatmul_metal::MetalTensorQMatMul::try_from_qtensors(qts, device)?
                 .map(Self::MetalTensor),
@@ -414,7 +414,15 @@ impl Qwen35QMatMul {
     }
 
     #[cfg(target_os = "macos")]
-    fn supports_half_input(&self, tokens: usize) -> bool {
+    pub(super) fn q8_0_weights(&self) -> Option<(&Tensor, usize, usize)> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.q8_0_weights(),
+            Self::Candle(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn supports_half_input(&self, tokens: usize) -> bool {
         match self {
             Self::MetalTensor(matmul) => matmul.supports_half_input(tokens),
             Self::Candle(_) => false,
@@ -422,7 +430,7 @@ impl Qwen35QMatMul {
     }
 
     #[cfg(target_os = "macos")]
-    fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
+    pub(super) fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
         match self {
             Self::MetalTensor(matmul) => matmul.forward_half_input(x).map_err(Into::into),
             Self::Candle(_) => Ok(None),
@@ -3609,6 +3617,7 @@ impl Qwen35Stage {
                 tensor,
                 bidirectional_spans,
                 positions,
+                ..
             } => {
                 anyhow::ensure!(
                     bidirectional_spans.is_empty(),

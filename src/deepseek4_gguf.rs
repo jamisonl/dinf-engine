@@ -957,6 +957,58 @@ impl RawGgufSource {
         self.read_tensor_into_with(name, offset, bytes, read_exact_at)
     }
 
+    /// Map a single tensor's byte span read-only with random-access advice.
+    ///
+    /// Used by Qwen4's lazy 20.48B PLE table so hot n-gram rows ride the OS
+    /// unified page cache without `F_NOCACHE` SSD stalls or anonymous RAM bloat,
+    /// while cold rows fault directly in parallel across threads.
+    /// Returns `(mmap, leading_offset_in_mmap, tensor_byte_len)`.
+    pub(crate) fn mmap_tensor(&self, name: &str) -> Result<(memmap2::Mmap, usize, usize)> {
+        if let Some(&part) = self.tensor_parts.get(name) {
+            return self.parts[part].mmap_tensor(name);
+        }
+        let info = self
+            .content
+            .tensor_infos
+            .get(name)
+            .context("missing GGUF source tensor")?;
+        let byte_len = info.byte_len()?;
+        check_source_identity(&self.file, self.identity)?;
+        let start = self
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .context("GGUF mmap offset overflow")?;
+        let end = start
+            .checked_add(byte_len as u64)
+            .context("GGUF mmap end offset overflow")?;
+        anyhow::ensure!(
+            end <= self.content.file_size,
+            "GGUF tensor {name} extends past EOF"
+        );
+        #[cfg(unix)]
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        #[cfg(not(unix))]
+        let page_size = 65_536u64;
+        let aligned = (start / page_size) * page_size;
+        let delta = usize::try_from(start - aligned).context("GGUF mmap alignment overflow")?;
+        let map_len = delta
+            .checked_add(byte_len)
+            .context("GGUF mmap length overflow")?;
+        // SAFETY: The GGUF file descriptor is opened read-only and immutable for
+        // inference; bounds are validated against `self.content.file_size`.
+        let mmap = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(aligned)
+                .len(map_len)
+                .map(&self.file)
+                .with_context(|| format!("failed to mmap GGUF tensor {name}"))?
+        };
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Random);
+        Ok((mmap, delta, byte_len))
+    }
+
     fn read_tensor_into_with(
         &self,
         name: &str,

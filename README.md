@@ -18,7 +18,8 @@ high-level `Engine` API or the lower-level stage and session APIs.
   stages.
 - Optional quantized KV caches (including in-place 8-bit quantized KV Metal
   attention).
-- Speculative decoding with DFlash2 and DSpark (Metal and CPU) draft models.
+- Speculative decoding with DFlash2, DSpark (Metal and CPU), and Qwen4 MTP
+  draft models.
 - Image input for supported vision models, and text-to-image generation for
   Qwen Image.
 
@@ -28,6 +29,7 @@ high-level `Engine` API or the lower-level stage and session APIs.
 - Phi-3
 - Qwen3 MoE
 - Qwen3.5, Qwen3.6 and Qwen3.8
+- Qwen4
 - Gemma 4
 - Llama 4
 - Nemotron-H and Nemotron 3 Nano
@@ -38,9 +40,9 @@ high-level `Engine` API or the lower-level stage and session APIs.
 - GLM-5.3 Flash
 - Inkling 2 Mini
 
-Vision input is supported for Qwen3.5, Gemma 4, Llama 4 and Inkling 2 Mini.
-Speculative decoding uses DFlash2 and DSpark (Metal and CPU) draft models, and
-image generation uses Qwen Image.
+Vision input is supported for Qwen3.5, Qwen4, Gemma 4, Llama 4 and Inkling 2
+Mini. Speculative decoding uses DFlash2, DSpark (Metal and CPU), and Qwen4 MTP
+draft models, and image generation uses Qwen Image.
 
 "Supported" means at least one checkpoint of the model loads and passes short
 request-state checks (chunked prefill, cancellation, cache cleanup) on Apple

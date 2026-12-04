@@ -1311,6 +1311,7 @@ mod tests {
             swiglu_clamp_exp: Vec::new(),
             swiglu_clamp_shexp: Vec::new(),
             inkling2_loop: None,
+            qwen4exp: None,
         }
     }
 

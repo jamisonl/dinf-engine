@@ -413,7 +413,7 @@ fn supports_layer(layer: &LayerCache) -> bool {
     match layer {
         LayerCache::Attention(kv) => !matches!(kv, KvCache::Quantized(_)),
         LayerCache::DeltaNet(_) | LayerCache::Mamba2(_) | LayerCache::Inkling2(_) => true,
-        LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) => false,
+        LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) | LayerCache::Qwen4(_) => false,
     }
 }
 
@@ -728,7 +728,7 @@ fn collect(
                 }
                 Some(LayerLayout::Inkling2(layouts))
             }
-            Some(LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_)) => {
+            Some(LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) | LayerCache::Qwen4(_)) => {
                 anyhow::bail!("unsupported layer cache for disk persistence")
             }
         };
@@ -772,6 +772,9 @@ fn collect(
                 })
                 .collect();
             Some(DraftLayout::DFlash2 { layers })
+        }
+        Some(SpeculativeCache::Qwen4Mtp(_)) => {
+            anyhow::bail!("Qwen4 MTP draft cache is not supported for disk persistence")
         }
     };
     Ok((Layout { layers, draft }, tensors))

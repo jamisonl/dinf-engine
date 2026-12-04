@@ -37,6 +37,7 @@ impl Glm5NextStage {
                     tensor,
                     bidirectional_spans,
                     positions,
+                    ..
                 } => anyhow::ensure!(
                     !self.is_head
                         && tensor.dims() == [1, self.stage_hidden]

@@ -827,17 +827,18 @@ impl VisionBlock {
 fn portable_attention(query: &Tensor, key: &Tensor, value: &Tensor, scale: f64) -> Result<Tensor> {
     let query_tokens = query.dim(2)?;
     anyhow::ensure!(query_tokens > 0, "vision attention requires image tokens");
-    let key_transposed = key.transpose(2, 3)?;
+    let key_transposed = key.transpose(2, 3)?.contiguous()?;
+    let value = value.contiguous()?;
     let mut chunks = Vec::with_capacity(query_tokens.div_ceil(PORTABLE_ATTENTION_QUERY_CHUNK));
     for start in (0..query_tokens).step_by(PORTABLE_ATTENTION_QUERY_CHUNK) {
         let len = PORTABLE_ATTENTION_QUERY_CHUNK.min(query_tokens - start);
-        let query_chunk = query.narrow(2, start, len)?;
+        let query_chunk = query.narrow(2, start, len)?.contiguous()?;
         // Match the reference implementation's fp32 softmax, then return to
         // the activation dtype for the value matmul. Chunking query rows avoids
         // materializing the full O(tokens^2) score matrix on portable backends.
         let weights = (query_chunk.matmul(&key_transposed)? * scale)?.to_dtype(DType::F32)?;
         let probabilities = candle_nn::ops::softmax_last_dim(&weights)?.to_dtype(value.dtype())?;
-        chunks.push(probabilities.matmul(value)?);
+        chunks.push(probabilities.matmul(&value)?);
     }
     let chunk_refs = chunks.iter().collect::<Vec<_>>();
     Tensor::cat(&chunk_refs, 2).map_err(Into::into)
@@ -1296,6 +1297,171 @@ mod tests {
         let mut webp = b"RIFF\x10\0\0\0WEBP".to_vec();
         webp.extend_from_slice(b"VP8 \x04\0\0\0ANIM");
         assert!(!webp_has_animation_chunk(&webp));
+    }
+
+    #[test]
+    fn qwen4_bf16_mmproj_encodes_on_cpu_and_metal() -> anyhow::Result<()> {
+        use super::Qwen35VisionEncoder;
+        use candle_core::quantized::{GgmlDType, QTensor, gguf_file::Value};
+        use std::fs::File;
+
+        let hidden = 16usize;
+        let intermediate = 32usize;
+        let num_heads = 2usize;
+        let patch_size = 16usize;
+        let merge_size = 2usize;
+        let projection_dim = 32usize;
+        let merger_width = hidden * merge_size * merge_size;
+
+        let make_tensor =
+            |dims: &[usize], seed: f32, dtype: GgmlDType| -> anyhow::Result<QTensor> {
+                let n: usize = dims.iter().product();
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| ((i as f32 * 0.137 + seed).sin()) * 0.1)
+                    .collect();
+                let t = Tensor::from_vec(vals, dims, &Device::Cpu)?;
+                Ok(QTensor::quantize(&t, dtype)?)
+            };
+        let make_ones = |n: usize| -> anyhow::Result<QTensor> {
+            let t = Tensor::ones(n, DType::F32, &Device::Cpu)?;
+            Ok(QTensor::quantize(&t, GgmlDType::F32)?)
+        };
+        let make_zeros = |n: usize| -> anyhow::Result<QTensor> {
+            let t = Tensor::zeros(n, DType::F32, &Device::Cpu)?;
+            Ok(QTensor::quantize(&t, GgmlDType::F32)?)
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mmproj-qwen4-bf16.gguf");
+        let meta = vec![
+            ("general.architecture", Value::String("clip".into())),
+            (
+                "clip.projector_type",
+                Value::String("qwen3vl_merger".into()),
+            ),
+            ("clip.use_gelu", Value::Bool(true)),
+            ("clip.vision.embedding_length", Value::U32(hidden as u32)),
+            (
+                "clip.vision.feed_forward_length",
+                Value::U32(intermediate as u32),
+            ),
+            ("clip.vision.block_count", Value::U32(1)),
+            (
+                "clip.vision.attention.head_count",
+                Value::U32(num_heads as u32),
+            ),
+            ("clip.vision.patch_size", Value::U32(patch_size as u32)),
+            (
+                "clip.vision.spatial_merge_size",
+                Value::U32(merge_size as u32),
+            ),
+            (
+                "clip.vision.projection_dim",
+                Value::U32(projection_dim as u32),
+            ),
+            ("clip.vision.attention.layer_norm_epsilon", Value::F32(1e-6)),
+            (
+                "clip.vision.is_deepstack_layers",
+                Value::Array(vec![Value::Bool(false)]),
+            ),
+        ];
+        let meta_refs: Vec<(&str, &Value)> = meta.iter().map(|(k, v)| (*k, v)).collect();
+
+        let tensors: Vec<(&str, QTensor)> = vec![
+            (
+                "v.patch_embd.weight",
+                make_tensor(&[hidden, 3, patch_size, patch_size], 0.1, GgmlDType::BF16)?,
+            ),
+            (
+                "v.patch_embd.weight.1",
+                make_tensor(&[hidden, 3, patch_size, patch_size], 0.2, GgmlDType::BF16)?,
+            ),
+            ("v.patch_embd.bias", make_zeros(hidden)?),
+            (
+                "v.position_embd.weight",
+                make_tensor(&[4, hidden], 0.3, GgmlDType::F32)?,
+            ),
+            ("v.blk.0.ln1.weight", make_ones(hidden)?),
+            ("v.blk.0.ln1.bias", make_zeros(hidden)?),
+            (
+                "v.blk.0.attn_qkv.weight",
+                make_tensor(&[hidden * 3, hidden], 0.4, GgmlDType::BF16)?,
+            ),
+            ("v.blk.0.attn_qkv.bias", make_zeros(hidden * 3)?),
+            (
+                "v.blk.0.attn_out.weight",
+                make_tensor(&[hidden, hidden], 0.5, GgmlDType::BF16)?,
+            ),
+            ("v.blk.0.attn_out.bias", make_zeros(hidden)?),
+            ("v.blk.0.ln2.weight", make_ones(hidden)?),
+            ("v.blk.0.ln2.bias", make_zeros(hidden)?),
+            (
+                "v.blk.0.ffn_up.weight",
+                make_tensor(&[intermediate, hidden], 0.6, GgmlDType::BF16)?,
+            ),
+            ("v.blk.0.ffn_up.bias", make_zeros(intermediate)?),
+            (
+                "v.blk.0.ffn_down.weight",
+                make_tensor(&[hidden, intermediate], 0.7, GgmlDType::BF16)?,
+            ),
+            ("v.blk.0.ffn_down.bias", make_zeros(hidden)?),
+            ("v.post_ln.weight", make_ones(hidden)?),
+            ("v.post_ln.bias", make_zeros(hidden)?),
+            (
+                "mm.0.weight",
+                make_tensor(&[merger_width, merger_width], 0.8, GgmlDType::BF16)?,
+            ),
+            ("mm.0.bias", make_zeros(merger_width)?),
+            (
+                "mm.2.weight",
+                make_tensor(&[projection_dim, merger_width], 0.9, GgmlDType::BF16)?,
+            ),
+            ("mm.2.bias", make_zeros(projection_dim)?),
+        ];
+        let tensor_refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+        let mut f = File::create(&path)?;
+        gguf_file::write(&mut f, &meta_refs, &tensor_refs)?;
+        drop(f);
+
+        let image = VisionImage {
+            width: 64,
+            height: 64,
+            pixels: (0..64 * 64 * 3).map(|i| ((i * 37) % 256) as u8).collect(),
+        };
+        let cpu_enc = Qwen35VisionEncoder::from_gguf(&path, &Device::Cpu)?;
+        let cpu_out = cpu_enc.encode(&image)?;
+        // smart_resize_dimensions scales 64x64 up to DEFAULT_MIN_PIXELS (256x256 -> 8x8 merged tokens).
+        assert_eq!(cpu_out.embeddings.dims2()?, (64, projection_dim));
+        assert_eq!(cpu_out.grid.merged_rows, 8);
+        assert_eq!(cpu_out.grid.merged_cols, 8);
+        let cpu_vals = cpu_out
+            .embeddings
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(cpu_vals.iter().all(|v| v.is_finite()));
+
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            let metal_enc = Qwen35VisionEncoder::from_gguf(&path, &metal)?;
+            let metal_out = metal_enc.encode(&image)?;
+            assert_eq!(metal_out.embeddings.dims2()?, (64, projection_dim));
+            let metal_vals = metal_out
+                .embeddings
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_diff = cpu_vals
+                .iter()
+                .zip(&metal_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 5e-3,
+                "CPU vs Metal BF16 vision max_diff={max_diff}"
+            );
+        }
+        Ok(())
     }
 }
 

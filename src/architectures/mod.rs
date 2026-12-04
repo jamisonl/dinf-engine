@@ -124,6 +124,12 @@ pub mod qwen35_vision;
 /// Qwen 3 Mixture-of-Experts decoder stage.
 pub mod qwen3moe;
 #[cfg(target_os = "macos")]
+mod qwen4_metal;
+/// Qwen 4 official 1-layer Multi-Token Prediction (MTP) speculative draft.
+pub(crate) mod qwen4_mtp;
+/// Qwen 4 hybrid DeltaNet + QSA Sparse Attention + HyperConnections + PLE decoder stage.
+pub mod qwen4exp;
+#[cfg(target_os = "macos")]
 mod ragged_metal;
 /// Expert banks in GGUF formats Candle lacks (NVFP4, IQ4_NL).
 mod raw_experts;
@@ -532,6 +538,9 @@ pub enum StageInput {
         bidirectional_spans: Vec<AttentionSpan>,
         /// Optional Qwen temporal/height/width rotary schedule.
         positions: Option<MropePositionIds>,
+        /// Optional token IDs corresponding to each row (used by Qwen4 PLE
+        /// n-gram hashing during multimodal prefill and post-image decode).
+        tokens: Option<Vec<u32>>,
     },
 }
 
@@ -542,6 +551,7 @@ impl StageInput {
             tensor,
             bidirectional_spans: Vec::new(),
             positions: None,
+            tokens: None,
         }
     }
 
@@ -551,6 +561,7 @@ impl StageInput {
             tensor,
             bidirectional_spans,
             positions: None,
+            tokens: None,
         }
     }
 
@@ -560,6 +571,7 @@ impl StageInput {
             tensor,
             bidirectional_spans: Vec::new(),
             positions: Some(positions),
+            tokens: None,
         }
     }
 
@@ -573,7 +585,18 @@ impl StageInput {
             tensor,
             bidirectional_spans,
             positions: Some(positions),
+            tokens: None,
         }
+    }
+
+    /// Attach source token IDs to an [`Self::Activations`] input so architectures
+    /// with token-indexed side tables (such as Qwen4 PLE) preserve exact n-gram
+    /// hashing across multimodal prefill and post-image M-RoPE decode.
+    pub fn with_tokens(mut self, row_tokens: Vec<u32>) -> Self {
+        if let Self::Activations { tokens, .. } = &mut self {
+            *tokens = Some(row_tokens);
+        }
+        self
     }
 }
 
@@ -1323,6 +1346,12 @@ pub(crate) fn kv_cache_allocation_tokens(cache: &[Option<LayerCache>]) -> Result
             allocation_slots = allocation_slots.max(slots);
             continue;
         }
+        if let Some(LayerCache::Qwen4(cache)) = layer {
+            let slots = cache.allocation_tokens();
+            lane_capacity = lane_capacity.max(slots);
+            allocation_slots = allocation_slots.max(slots);
+            continue;
+        }
         let Some(LayerCache::Attention(kv)) = layer else {
             continue;
         };
@@ -1408,6 +1437,8 @@ pub enum LayerCache {
     Mamba2(Mamba2Cache),
     /// Inkling 2 per-visit KV and convolution state, in slot zero only.
     Inkling2(Box<inkling2_loop::Inkling2Cache>),
+    /// Qwen 4 model-wide DeltaNet, QSA sparse-attention, and PLE state, in slot zero only.
+    Qwen4(Box<qwen4exp::Qwen4Cache>),
 }
 
 /// Clone cache metadata for a speculative checkpoint.
@@ -1418,6 +1449,7 @@ pub enum LayerCache {
 pub(crate) fn checkpoint_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
     match cache {
         LayerCache::Inkling2(cache) => Ok(LayerCache::Inkling2(Box::new(cache.checkpoint()?))),
+        LayerCache::Qwen4(cache) => Ok(LayerCache::Qwen4(Box::new(cache.checkpoint()?))),
         LayerCache::DeepSeek41(cache) => Ok(LayerCache::DeepSeek41(cache.clone())),
         LayerCache::DeepSeek4(cache) => Ok(LayerCache::DeepSeek4(cache.clone())),
         LayerCache::Attention(KvCache::F16 { k, v }) => Ok(LayerCache::Attention(KvCache::F16 {
@@ -1448,6 +1480,7 @@ pub(crate) fn checkpoint_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
 pub(crate) fn fork_layer_cache(cache: &LayerCache) -> Result<LayerCache> {
     Ok(match cache {
         LayerCache::Inkling2(cache) => LayerCache::Inkling2(Box::new(cache.fork()?)),
+        LayerCache::Qwen4(cache) => LayerCache::Qwen4(Box::new(cache.fork()?)),
         LayerCache::DeepSeek41(cache) => LayerCache::DeepSeek41(cache.clone()),
         // V4 replaces immutable tensor chunks; it never writes shared rows.
         LayerCache::DeepSeek4(cache) => LayerCache::DeepSeek4(cache.clone()),
@@ -1558,6 +1591,9 @@ fn exact_tensor_bytes(tensor: &Tensor) -> Result<usize> {
 /// Remove large temporary or power-of-two padded backing buffers from
 /// persistent state views so each fixed state occupies exact logical bytes.
 pub(crate) fn compact_fixed_layer_cache(cache: &mut LayerCache) -> Result<()> {
+    if let LayerCache::Qwen4(cache) = cache {
+        return cache.compact_fixed();
+    }
     let tensors = match cache {
         LayerCache::DeltaNet(cache) => [&mut cache.conv_state, &mut cache.recurrent_state],
         LayerCache::Mamba2(cache) => [&mut cache.conv_state, &mut cache.ssm_state],
@@ -1576,6 +1612,7 @@ pub(crate) fn live_layer_cache_bytes(cache: &LayerCache) -> Result<usize> {
         LayerCache::DeepSeek41(cache) => return Ok(cache.bytes()),
         LayerCache::DeepSeek4(cache) => return Ok(cache.bytes()),
         LayerCache::Inkling2(cache) => return Ok(cache.bytes()),
+        LayerCache::Qwen4(cache) => return Ok(cache.bytes()),
         LayerCache::Attention(KvCache::F16 { k, v }) => (k.clone(), v.clone()),
         LayerCache::Attention(KvCache::PreallocatedF16(cache)) => cache.active_f16()?,
         LayerCache::Attention(KvCache::Quantized(cache)) => return Ok(cache.live_bytes()),
@@ -1602,6 +1639,7 @@ pub(crate) fn commit_speculative_layer_cache(
             anyhow::bail!("V4 speculative rollback requires a full checkpoint")
         }
         LayerCache::Inkling2(cache) => cache.commit_speculative(committed_row, discarded_rows),
+        LayerCache::Qwen4(cache) => cache.commit_speculative(committed_row, discarded_rows),
         LayerCache::DeltaNet(cache) => {
             let speculative_state = cache
                 .speculative_state
@@ -3208,6 +3246,10 @@ pub fn from_stage_tensors(
         }
         "qwen35" => {
             let model = qwen35::Qwen35Stage::from_stage_tensors(stage, quant_config)?;
+            Ok(Box::new(model))
+        }
+        "qwen4exp" => {
+            let model = qwen4exp::Qwen4ExpStage::from_stage_tensors(stage, quant_config)?;
             Ok(Box::new(model))
         }
         "phi3" => {

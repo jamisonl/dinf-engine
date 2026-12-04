@@ -4308,8 +4308,11 @@ fn dispatch_tensor_qmatmul(
     {
         return Ok(true);
     }
+    let q8_ksplit_tokens = kernel_tokens == VERIFY_TILE_TOKENS
+        || (profile == MetalTensorProfile::Default
+            && (2..=VERIFY_TILE_TOKENS).contains(&kernel_tokens));
     if dtype == GgmlDType::Q8_0
-        && kernel_tokens == VERIFY_TILE_TOKENS
+        && q8_ksplit_tokens
         && out_dim >= Q8_KSPLIT_MIN_OUT
         && in_dim.is_multiple_of(8 * 32)
         && dispatch_ksplit(
@@ -4329,7 +4332,7 @@ fn dispatch_tensor_qmatmul(
         return Ok(true);
     }
     if dtype == GgmlDType::Q8_0
-        && kernel_tokens == VERIFY_TILE_TOKENS
+        && q8_ksplit_tokens
         && out_dim >= Q8_KSPLIT_MIN_OUT
         && in_dim.is_multiple_of(8 * 16)
         && dispatch_ksplit(

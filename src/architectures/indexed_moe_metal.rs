@@ -2503,6 +2503,14 @@ impl MetalIndexedMoeMatMul {
         self.num_experts
     }
 
+    pub(super) fn q8_0_weights(&self) -> Option<(&Tensor, usize, usize, usize)> {
+        if self.dtype == GgmlDType::Q8_0 {
+            Some((&self.weights, self.num_experts, self.out_dim, self.in_dim))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn from_qtensor(
         packed: &QTensor,
         num_experts: usize,

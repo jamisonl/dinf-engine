@@ -884,7 +884,7 @@ fn release_freed_heap() {
 fn architecture_supports_kv_quant(architecture: &str) -> bool {
     !matches!(
         architecture,
-        "glm5next" | "glm5-next" | "deepseek2" | "glm-dsa"
+        "glm5next" | "glm5-next" | "deepseek2" | "glm-dsa" | "qwen4exp"
     )
 }
 
@@ -983,6 +983,7 @@ impl PipelineStage {
         let is_glm5 = matches!(metadata.architecture.as_str(), "glm5next" | "glm5-next");
         let is_minimax = metadata.architecture == "minimax-m2";
         let is_muse = metadata.architecture == "muse-spark";
+        let is_qwen4 = metadata.architecture == "qwen4exp";
         range.validate()?;
         anyhow::ensure!(
             kv_quant_bits.is_none() || architecture_supports_kv_quant(&metadata.architecture),
@@ -1082,6 +1083,13 @@ impl PipelineStage {
                     quant_config.clone(),
                 )?,
             )
+        } else if is_qwen4 {
+            Box::new(architectures::qwen4exp::Qwen4ExpStage::from_streaming_gguf(
+                path()?,
+                range.clone(),
+                device,
+                quant_config.clone(),
+            )?)
         } else {
             architectures::from_stage_tensors(
                 stage_tensors.expect("non-streaming stage tensors must be loaded"),
@@ -2238,6 +2246,13 @@ impl PipelineStage {
                 .any(|c| matches!(c, Some(LayerCache::Inkling2(_)))),
             "Inkling 2 visit state cannot be replaced by outer eviction"
         );
+        anyhow::ensure!(
+            !self
+                .cache
+                .iter()
+                .any(|c| matches!(c, Some(LayerCache::Qwen4(_)))),
+            "Qwen4 QSA/PLE state cannot be replaced by outer eviction"
+        );
         // Evict attention history, not the fixed recurrence which summarizes
         // the whole preceding sequence. Recurrent forwards create new state
         // tensors, so these immutable clones also keep failure rollback safe.
@@ -3054,7 +3069,8 @@ impl PipelineStage {
             Some(delta) => StageInput::positioned_activations(
                 self.embed_tokens(&inputs)?,
                 MropePositionIds::text_with_delta(start_pos, delta, inputs.len())?,
-            ),
+            )
+            .with_tokens(inputs.clone()),
             None => StageInput::Tokens(inputs.clone()),
         };
         let verify = || {
@@ -3418,6 +3434,7 @@ impl PipelineStage {
                                 tensor,
                                 bidirectional_spans,
                                 positions,
+                                ..
                             },
                         ) => anyhow::ensure!(
                             tensor.dims() == [1, self.hidden_dim]
@@ -4346,6 +4363,13 @@ impl PipelineStage {
             "Inkling 2 visit state cannot be evicted; start a new request within the cache budget"
         );
         anyhow::ensure!(
+            !self
+                .cache
+                .iter()
+                .any(|entry| matches!(entry, Some(LayerCache::Qwen4(_)))),
+            "Qwen4 QSA/PLE state cannot be evicted; start a new request within the cache budget"
+        );
+        anyhow::ensure!(
             count <= self.kv_cache_tokens,
             "cannot evict {count} tokens from cache with {} retained tokens",
             self.kv_cache_tokens
@@ -4536,6 +4560,7 @@ impl PipelineStage {
             architectures::nemotron_h::reset_layer_profile();
             architectures::phi3::reset_layer_profile();
             architectures::qwen35::reset_layer_profile();
+            architectures::qwen4exp::reset_layer_profile();
         }
 
         let mut generated = Vec::new();
@@ -4641,6 +4666,7 @@ impl PipelineStage {
                 architectures::nemotron_h::report_layer_profile();
                 architectures::phi3::report_layer_profile();
                 architectures::qwen35::report_layer_profile();
+                architectures::qwen4exp::report_layer_profile();
             }
             if has_embedded_prompt {
                 self.invalidate_cache_identity();
@@ -4704,6 +4730,7 @@ impl PipelineStage {
             architectures::nemotron_h::report_layer_profile();
             architectures::phi3::report_layer_profile();
             architectures::qwen35::report_layer_profile();
+            architectures::qwen4exp::report_layer_profile();
         }
 
         if has_embedded_prompt {

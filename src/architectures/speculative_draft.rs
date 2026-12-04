@@ -9,11 +9,14 @@ use candle_core::{Device, Tensor};
 use super::ModelArchitecture;
 use super::dflash2::{DFlash2Cache, DFlash2Draft};
 pub(crate) use super::dspark::{DSparkCache, DSparkDraft, DraftProposal, DraftSampling};
+use super::qwen4_mtp::{Qwen4MtpCache, Qwen4MtpDraft};
 
-/// A loaded drafter: DFlash 2 (Qwen targets) or DSpark (Inkling 2 Mini).
+/// A loaded drafter: DFlash 2 (Qwen targets), DSpark (Inkling 2 Mini), or
+/// Qwen4 official Multi-Token Prediction (MTP).
 pub(crate) enum SpeculativeDraft {
     DFlash2(Box<DFlash2Draft>),
     DSpark(Box<DSparkDraft>),
+    Qwen4Mtp(Box<Qwen4MtpDraft>),
 }
 
 /// Per-request drafter state, matching its [`SpeculativeDraft`].
@@ -21,6 +24,7 @@ pub(crate) enum SpeculativeDraft {
 pub(crate) enum SpeculativeCache {
     DFlash2(DFlash2Cache),
     DSpark(DSparkCache),
+    Qwen4Mtp(Box<Qwen4MtpCache>),
 }
 
 impl From<DFlash2Draft> for SpeculativeDraft {
@@ -47,6 +51,11 @@ impl SpeculativeDraft {
                 path, device, target,
             )?)));
         }
+        if super::qwen4_mtp::is_qwen4_mtp(&content) {
+            return Ok(Self::Qwen4Mtp(Box::new(Qwen4MtpDraft::from_gguf(
+                path, device, target,
+            )?)));
+        }
         let shared = target
             .speculative_shared_weights()
             .ok_or_else(|| anyhow::anyhow!("{} cannot host a DFlash 2 draft", target.family()))?;
@@ -59,6 +68,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => draft.target_layers(),
             Self::DSpark(draft) => draft.target_layers(),
+            Self::Qwen4Mtp(draft) => draft.target_layers(),
         }
     }
 
@@ -66,6 +76,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => draft.rolling_evicted_kv_mask(),
             Self::DSpark(draft) => draft.rolling_evicted_kv_mask(),
+            Self::Qwen4Mtp(_) => Vec::new(),
         }
     }
 
@@ -73,6 +84,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => draft.block_size(),
             Self::DSpark(draft) => draft.block_size(),
+            Self::Qwen4Mtp(draft) => draft.block_size(),
         }
     }
 
@@ -87,6 +99,7 @@ impl SpeculativeDraft {
             Self::DSpark(_) => None,
             #[cfg(not(target_os = "macos"))]
             Self::DSpark(_) => Some(2),
+            Self::Qwen4Mtp(_) => Some(3),
         }
     }
 
@@ -98,13 +111,14 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(_) => (15, 25),
             Self::DSpark(_) => (13, 18),
+            Self::Qwen4Mtp(_) => (12, 15),
         }
     }
 
     /// Whether the drafter can safely propose a shorter final block when fewer
     /// than `block_size` tokens remain in the request.
     pub(crate) fn allows_short_block(&self) -> bool {
-        matches!(self, Self::DSpark(_))
+        matches!(self, Self::DSpark(_) | Self::Qwen4Mtp(_))
     }
 
     /// Whether this drafter supports GPU-side sampled distributions for exact
@@ -124,6 +138,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => draft.context_length(),
             Self::DSpark(draft) => draft.context_length(),
+            Self::Qwen4Mtp(draft) => draft.context_length(),
         }
     }
 
@@ -131,6 +146,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => draft.cache_budget_bytes(),
             Self::DSpark(draft) => draft.cache_budget_bytes(),
+            Self::Qwen4Mtp(_) => Ok(0),
         }
     }
 
@@ -139,6 +155,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(_) => 0,
             Self::DSpark(draft) => draft.full_layer_bytes_per_token(),
+            Self::Qwen4Mtp(draft) => draft.full_layer_bytes_per_token(),
         }
     }
 
@@ -146,6 +163,7 @@ impl SpeculativeDraft {
         match self {
             Self::DFlash2(draft) => SpeculativeCache::DFlash2(draft.new_cache()),
             Self::DSpark(draft) => SpeculativeCache::DSpark(draft.new_cache()),
+            Self::Qwen4Mtp(draft) => SpeculativeCache::Qwen4Mtp(Box::new(draft.new_cache())),
         }
     }
 
@@ -163,6 +181,9 @@ impl SpeculativeDraft {
             (Self::DSpark(draft), SpeculativeCache::DSpark(cache)) => {
                 draft.inject(cache, features, start_pos)
             }
+            (Self::Qwen4Mtp(draft), SpeculativeCache::Qwen4Mtp(cache)) => {
+                draft.inject(cache, features, start_pos)
+            }
             _ => anyhow::bail!("draft cache belongs to another drafter"),
         }
     }
@@ -172,7 +193,7 @@ impl SpeculativeDraft {
     pub(crate) fn retained_past(&self) -> Option<usize> {
         match self {
             Self::DFlash2(draft) => Some(draft.retained_past()),
-            Self::DSpark(_) => None,
+            Self::DSpark(_) | Self::Qwen4Mtp(_) => None,
         }
     }
 
@@ -237,6 +258,9 @@ impl SpeculativeDraft {
             (Self::DSpark(draft), SpeculativeCache::DSpark(cache)) => {
                 draft.draft_with_sampling(cache, anchor, start_pos, block_size, target, sampling)
             }
+            (Self::Qwen4Mtp(draft), SpeculativeCache::Qwen4Mtp(cache)) => {
+                draft.draft_with_sampling(cache, anchor, start_pos, block_size, target, sampling)
+            }
             _ => anyhow::bail!("draft cache belongs to another drafter"),
         }
     }
@@ -257,6 +281,7 @@ impl SpeculativeCache {
         Ok(match self {
             Self::DFlash2(cache) => Self::DFlash2(cache.fork()?),
             Self::DSpark(cache) => Self::DSpark(cache.fork()?),
+            Self::Qwen4Mtp(cache) => Self::Qwen4Mtp(Box::new(cache.fork()?)),
         })
     }
 
@@ -264,6 +289,7 @@ impl SpeculativeCache {
         match self {
             Self::DFlash2(cache) => cache.live_bytes(),
             Self::DSpark(cache) => cache.live_bytes(),
+            Self::Qwen4Mtp(cache) => cache.live_bytes(),
         }
     }
 
@@ -271,6 +297,7 @@ impl SpeculativeCache {
         match self {
             Self::DFlash2(cache) => cache.clear(),
             Self::DSpark(cache) => cache.clear(),
+            Self::Qwen4Mtp(cache) => cache.clear(),
         }
     }
 
@@ -278,6 +305,7 @@ impl SpeculativeCache {
         match self {
             Self::DFlash2(cache) => cache.next_position(),
             Self::DSpark(cache) => cache.next_position(),
+            Self::Qwen4Mtp(cache) => cache.next_position(),
         }
     }
 }

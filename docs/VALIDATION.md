@@ -47,8 +47,8 @@ natural prompt (369 tokens) and a long natural prompt (1,277 tokens, past the
 1,024-token sliding window), matching llama.cpp CUDA within its own
 CPU-versus-CUDA spread in both direct and CUDA-graph decode modes.
 
-The remaining supported models (Llama 4, DeepSeek V4 and V4.1, GLM-5.3 Flash
-and Nemotron-H) have request-state checks only.
+The remaining supported models (Qwen4, Llama 4, DeepSeek V4 and V4.1, GLM-5.3
+Flash and Nemotron-H) have request-state checks only.
 
 The reference is a patched llama.cpp build, and its CPU plugin builds only on
 recent Apple Silicon. "CPU" results therefore mean Apple Silicon CPU; x86 and

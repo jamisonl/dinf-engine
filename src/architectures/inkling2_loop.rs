@@ -3574,6 +3574,7 @@ impl Inkling2LoopStage {
                 tensor,
                 bidirectional_spans,
                 positions,
+                ..
             } => {
                 anyhow::ensure!(
                     bidirectional_spans.is_empty() && positions.is_none(),
@@ -5143,6 +5144,7 @@ pub(crate) mod tests {
                 tensor: rows,
                 bidirectional_spans: Vec::new(),
                 positions: None,
+                tokens: None,
             };
             match stage.forward(input, &mut cache, 13, 0)? {
                 StageOutput::Logits(logits) => Ok(logits.to_vec1::<f32>()?),

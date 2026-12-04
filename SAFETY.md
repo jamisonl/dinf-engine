@@ -123,7 +123,10 @@ The structural checks are split across these paths:
 - `src/deepseek4_gguf.rs` is the raw DeepSeek V4 path. It validates raw tensor
   dtype, shape, byte length, and file extent before retaining packed bytes for
   the architecture-specific kernels. V4 construction checks indexer and
-  compressor widths and projection shapes before expanding those weights.
+  compressor widths and projection shapes before expanding those weights. It
+  also provides validated read-only `mmap_tensor` mappings for lazy disk-backed
+  embeddings (such as Qwen4 per-layer n-gram embeddings), checking file
+  identity and EOF bounds before mapping.
 - `src/vision.rs` and `src/architectures/qwen35_vision.rs` validate projector
   metadata, image channel/layout/size constraints, and device placement before
   vision execution. Llama 4 and Gemma 4 bound projector layers, widths, head

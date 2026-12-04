@@ -305,17 +305,42 @@ fn weighted_summary(q: &VecDeque<WeightedSample>, now: Instant) -> (f64, f64) {
         return (0.0, 0.0);
     }
 
-    // Winsorize the tails once enough history exists so a thermal event or a
-    // layer-load outlier cannot dominate the routing estimate.
-    let mut values: Vec<f64> = q.iter().map(|sample| sample.value).collect();
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let trim = if values.len() >= 8 {
-        values.len() / 8
+    // Winsorize the tails by token-size weight once enough history exists so a
+    // thermal event or a layer-load outlier cannot dominate the routing
+    // estimate (even when the outlier is the newest sample), while low-weight
+    // short samples cannot clamp a dominant full-weight sample.
+    let mut by_value: Vec<(f64, f64)> = q
+        .iter()
+        .map(|sample| (sample.value, sample.weight))
+        .collect();
+    by_value.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let total_token_weight: f64 = by_value.iter().map(|(_, weight)| *weight).sum();
+    if !(total_token_weight.is_finite() && total_token_weight > 0.0) {
+        return (0.0, 0.0);
+    }
+
+    let (lower, upper) = if by_value.len() >= 8 {
+        let trim_weight = total_token_weight / 8.0;
+        let eps = total_token_weight * 1e-12;
+        let mut cum = 0.0;
+        let mut lower = by_value[0].0;
+        let mut found_lower = false;
+        let mut upper = by_value[by_value.len() - 1].0;
+        for &(value, weight) in &by_value {
+            cum += weight;
+            if !found_lower && cum > trim_weight + eps {
+                lower = value;
+                found_lower = true;
+            }
+            if cum + eps >= total_token_weight - trim_weight {
+                upper = value;
+                break;
+            }
+        }
+        (lower.min(upper), upper)
     } else {
-        0
+        (by_value[0].0, by_value[by_value.len() - 1].0)
     };
-    let lower = values[trim];
-    let upper = values[values.len() - 1 - trim];
 
     let mut weighted_sum = 0.0;
     let mut effective_weight = 0.0;
@@ -509,6 +534,38 @@ mod tests {
             (s.decode_tok_s - 100.0).abs() < 0.1,
             "outlier should be winsorized: {}",
             s.decode_tok_s
+        );
+    }
+
+    #[test]
+    fn test_low_weight_samples_do_not_winsorize_full_weight_sample() {
+        let mut m = InferenceMetrics::new();
+        // One full-weight 4,096-token cold prefill at 3,200 tok/s (weight 1.0).
+        m.record(
+            16,
+            4096,
+            Duration::from_millis(200),
+            Duration::from_millis(1280),
+            Some(Duration::from_millis(1280)),
+        );
+        // Seven short 16-token samples at 200 tok/s (weight 16/512 each = 0.21875 total).
+        for _ in 0..7 {
+            m.record(
+                16,
+                16,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+                Some(Duration::from_millis(80)),
+            );
+        }
+
+        let s = m.snapshot();
+        // The full-weight sample accounts for ~82% of effective weight and must
+        // not be clamped down to 200 tok/s by unweighted tail trimming.
+        assert!(
+            s.prefill_tok_s > 2500.0,
+            "dominant full-weight prefill sample was clamped: {}",
+            s.prefill_tok_s
         );
     }
 }

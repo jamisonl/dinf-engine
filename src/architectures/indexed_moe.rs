@@ -130,6 +130,15 @@ impl IndexedMoeMatMul {
         self.num_experts
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_q8_0_weights(&self) -> Option<(&Tensor, usize, usize, usize)> {
+        match &self.backend {
+            IndexedMoeBackend::Metal(metal) => metal.q8_0_weights(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     pub(super) fn from_qtensor(
         packed: &QTensor,
         num_experts: usize,

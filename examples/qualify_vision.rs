@@ -33,7 +33,9 @@ enum Projector {
 impl Projector {
     fn load(path: &Path, stage: &PipelineStage) -> Result<Self> {
         Ok(match stage.family() {
-            "qwen35" => Self::Qwen(Qwen35VisionEncoder::from_gguf(path, stage.device())?),
+            "qwen35" | "qwen4exp" => {
+                Self::Qwen(Qwen35VisionEncoder::from_gguf(path, stage.device())?)
+            }
             "llama4" => Self::Llama(Llama4VisionEncoder::load(path, stage.device())?),
             "gemma4" => Self::Gemma(Gemma4VisionEncoder::load(path, stage.device())?),
             family => anyhow::bail!("unsupported vision family {family}"),

@@ -136,11 +136,12 @@ kernel void dinf_softmax_topk_route_f32(
     return;
   }
 
-  float local_logits[4];
-  float local_probabilities[4];
-  uint local_ids[4];
+  // Support up to 288 experts (e.g. Qwen4 256 experts, GLM-5.3 288 experts): nine slots per SIMD lane.
+  float local_logits[9];
+  float local_probabilities[9];
+  uint local_ids[9];
   float local_max = -INFINITY;
-  for (uint slot = 0; slot < 4; ++slot) {
+  for (uint slot = 0; slot < 9; ++slot) {
     const uint expert = lane + slot * 32;
     local_ids[slot] = expert;
     const float value = expert < expert_count
@@ -152,7 +153,7 @@ kernel void dinf_softmax_topk_route_f32(
 
   const float row_max = simd_max(local_max);
   float local_sum = 0.0f;
-  for (uint slot = 0; slot < 4; ++slot) {
+  for (uint slot = 0; slot < 9; ++slot) {
     const float probability =
         local_ids[slot] < expert_count ? exp(local_logits[slot] - row_max) : 0.0f;
     local_probabilities[slot] = probability;
@@ -165,7 +166,7 @@ kernel void dinf_softmax_topk_route_f32(
   for (uint route = 0; route < top_k; ++route) {
     float local_best_score = -INFINITY;
     uint local_best_id = expert_count;
-    for (uint slot = 0; slot < 4; ++slot) {
+    for (uint slot = 0; slot < 9; ++slot) {
       const float score = local_logits[slot];
       const uint expert = local_ids[slot];
       if (expert < expert_count &&
@@ -181,7 +182,7 @@ kernel void dinf_softmax_topk_route_f32(
         local_best_score == selected_score ? local_best_id : expert_count;
     const uint selected_id = simd_min(candidate_id);
     float selected_probability = 0.0f;
-    for (uint slot = 0; slot < 4; ++slot) {
+    for (uint slot = 0; slot < 9; ++slot) {
       if (local_ids[slot] == selected_id) {
         selected_probability = local_probabilities[slot] / row_sum;
         local_logits[slot] = -INFINITY;
@@ -552,7 +553,7 @@ impl CustomOp1 for SoftmaxTopKRoute {
         let (tokens, expert_count) = layout.shape().dims2()?;
         if tokens == 0
             || expert_count == 0
-            || expert_count > 128
+            || expert_count > 288
             || self.top_k == 0
             || self.top_k > expert_count
             || self.top_k > 16
@@ -752,45 +753,58 @@ mod tests {
         let Some(device) = crate::test_metal_device() else {
             return Ok(());
         };
-        let tokens = 2;
-        let experts = 64;
-        let top_k = 6;
-        let scaling_factor = 1.25;
-        let logits = (0..tokens * experts)
-            .map(|index| ((index * 17 % 251) as f32 - 125.0) / 29.0)
-            .collect::<Vec<_>>();
-        let logits_tensor = Tensor::from_vec(logits.clone(), (tokens, experts), &device)?;
-        let (ids, weights) =
-            fused_softmax_topk_route(&logits_tensor, top_k, false, scaling_factor)?;
-        let ids = ids.to_device(&Device::Cpu)?.to_vec2::<u32>()?;
-        let weights = weights.to_device(&Device::Cpu)?.to_vec2::<f32>()?;
+        for (experts, top_k, normalize) in [(64, 6, false), (256, 8, true)] {
+            let tokens = 2;
+            let scaling_factor = if normalize { 1.0 } else { 1.25 };
+            let logits = (0..tokens * experts)
+                .map(|index| ((index * 17 % 251) as f32 - 125.0) / 29.0)
+                .collect::<Vec<_>>();
+            let logits_tensor = Tensor::from_vec(logits.clone(), (tokens, experts), &device)?;
+            let (ids, weights) =
+                fused_softmax_topk_route(&logits_tensor, top_k, normalize, scaling_factor)?;
+            let ids = ids.to_device(&Device::Cpu)?.to_vec2::<u32>()?;
+            let weights = weights.to_device(&Device::Cpu)?.to_vec2::<f32>()?;
 
-        for token in 0..tokens {
-            let row = &logits[token * experts..(token + 1) * experts];
-            let row_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let denominator = row
-                .iter()
-                .map(|value| (*value - row_max).exp())
-                .sum::<f32>();
-            let probabilities = row
-                .iter()
-                .map(|value| (*value - row_max).exp() / denominator)
-                .collect::<Vec<_>>();
-            let mut selected = row.iter().copied().enumerate().collect::<Vec<_>>();
-            selected.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            let expected_ids = selected[..top_k]
-                .iter()
-                .map(|(expert, _)| *expert as u32)
-                .collect::<Vec<_>>();
-            assert_eq!(ids[token], expected_ids);
-            for (actual, expert) in weights[token].iter().zip(expected_ids) {
-                let expected = probabilities[expert as usize] * scaling_factor;
-                assert!((*actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            for token in 0..tokens {
+                let row = &logits[token * experts..(token + 1) * experts];
+                let row_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let denominator = row
+                    .iter()
+                    .map(|value| (*value - row_max).exp())
+                    .sum::<f32>();
+                let probabilities = row
+                    .iter()
+                    .map(|value| (*value - row_max).exp() / denominator)
+                    .collect::<Vec<_>>();
+                let mut selected = row.iter().copied().enumerate().collect::<Vec<_>>();
+                selected.sort_by(|left, right| {
+                    right
+                        .1
+                        .total_cmp(&left.1)
+                        .then_with(|| left.0.cmp(&right.0))
+                });
+                let expected_ids = selected[..top_k]
+                    .iter()
+                    .map(|(expert, _)| *expert as u32)
+                    .collect::<Vec<_>>();
+                assert_eq!(ids[token], expected_ids);
+                let norm_sum = if normalize {
+                    expected_ids
+                        .iter()
+                        .map(|&e| probabilities[e as usize])
+                        .sum::<f32>()
+                        .max(1e-20)
+                } else {
+                    1.0
+                };
+                for (actual, expert) in weights[token].iter().zip(expected_ids) {
+                    let expected = if normalize {
+                        probabilities[expert as usize] / norm_sum
+                    } else {
+                        probabilities[expert as usize] * scaling_factor
+                    };
+                    assert!((*actual - expected).abs() < 1e-6, "{actual} != {expected}");
+                }
             }
         }
         Ok(())

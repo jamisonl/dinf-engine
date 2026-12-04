@@ -1989,6 +1989,7 @@ impl Glm5NextStage {
                 tensor,
                 bidirectional_spans,
                 positions,
+                ..
             } => {
                 anyhow::ensure!(
                     bidirectional_spans.is_empty() && positions.is_none(),

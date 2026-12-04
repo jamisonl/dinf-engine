@@ -219,6 +219,8 @@ pub enum ChatStyle {
     ChatML,
     /// Qwen 3 family ChatML with explicit thinking-mode prompt control.
     Qwen3,
+    /// Qwen 4 ChatML with explicit reasoning-effort system turn and native tool role.
+    Qwen4,
     /// GLM-5.3 role tokens with the GLM mask/start prefix.
     Glm5,
     /// Gemma 4 turn format: `<bos><|turn>user\n...<turn|>\n<|turn>model\n`
@@ -1016,7 +1018,7 @@ impl GgufTokenizer {
         } else {
             None
         };
-        let ignore_merges = tokenizer_pre == "pixtral";
+        let ignore_merges = matches!(tokenizer_pre.as_str(), "pixtral" | "qwen4");
         let minimax_pretokenizer = tokenizer_pre == "minimax-m2";
         let o200k_pretokenizer = tokenizer_pre == "inkling2";
 
@@ -1142,6 +1144,11 @@ impl GgufTokenizer {
             && vocab_to_id.contains_key("<|im_end|>")
         {
             ChatStyle::Nemotron
+        } else if architecture == "qwen4exp"
+            && vocab_to_id.contains_key("<|im_start|>")
+            && vocab_to_id.contains_key("<|im_end|>")
+        {
+            ChatStyle::Qwen4
         } else if matches!(architecture.as_str(), "qwen3moe" | "qwen35")
             && vocab_to_id.contains_key("<|im_start|>")
             && vocab_to_id.contains_key("<|im_end|>")
@@ -1190,7 +1197,7 @@ impl GgufTokenizer {
             ChatStyle::Inkling2 => &["<|content_model_end_sampling|>"],
             ChatStyle::Phi3 => &["<|end|>"],
             ChatStyle::ChatML => &["<|im_end|>", "<|endoftext|>"],
-            ChatStyle::Qwen3 => &["<|im_end|>", "<|endoftext|>"],
+            ChatStyle::Qwen3 | ChatStyle::Qwen4 => &["<|im_end|>", "<|endoftext|>"],
             ChatStyle::Glm5 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
             ChatStyle::Gemma4 => &["<turn|>", "<eos>"],
             ChatStyle::Nemotron => &["<|im_end|>", "<|endoftext|>"],
@@ -1240,7 +1247,7 @@ impl GgufTokenizer {
             deepseek_llm_pretokenizer: tokenizer_pre == "deepseek-llm",
             qwen_pretokenizer: match tokenizer_pre.as_str() {
                 "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => Some(QwenPretokenizer::V2),
-                "qwen35" => Some(QwenPretokenizer::V35),
+                "qwen35" | "qwen4" => Some(QwenPretokenizer::V35),
                 "llama3" | "llama-v3" | "llama-bpe" => Some(QwenPretokenizer::Llama3),
                 _ => None,
             },
@@ -1297,7 +1304,7 @@ impl GgufTokenizer {
     ) -> Result<Vec<u32>> {
         if matches!(
             self.chat_style,
-            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark
+            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark | ChatStyle::Qwen4
         ) {
             let messages = messages
                 .iter()
@@ -1361,7 +1368,7 @@ impl GgufTokenizer {
     ) -> Result<Vec<u32>> {
         if matches!(
             self.chat_style,
-            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark
+            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark | ChatStyle::Qwen4
         ) {
             let messages = messages
                 .iter()
@@ -1524,7 +1531,7 @@ impl GgufTokenizer {
     pub fn encode_chat(&self, messages: &[(String, String)]) -> Result<Vec<u32>> {
         if matches!(
             self.chat_style,
-            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark
+            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark | ChatStyle::Qwen4
         ) {
             let messages = messages
                 .iter()
@@ -1639,7 +1646,7 @@ impl GgufTokenizer {
     /// unsupported roles or native chat template validation failures.
     pub fn try_format_chat(&self, messages: &[(String, String)]) -> Result<String> {
         match self.chat_style {
-            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark => {
+            ChatStyle::DeepSeekV41 | ChatStyle::MuseSpark | ChatStyle::Qwen4 => {
                 let messages = messages
                     .iter()
                     .map(|(role, content)| ChatTemplateMessage::new(role, content))
@@ -1786,6 +1793,19 @@ impl GgufTokenizer {
                 }
                 out.push_str("<|im_start|>assistant\n");
                 out
+            }
+            ChatStyle::Qwen4 => {
+                let messages = messages
+                    .iter()
+                    .map(|(role, content)| ChatTemplateMessage::new(role, content))
+                    .collect::<Vec<_>>();
+                let effort = reasoning_effort.or((thinking_state == Some(false)).then_some("off"));
+                format_qwen4_chat(
+                    &messages,
+                    &ChatTemplateOptions::new([]).with_reasoning_effort(effort.map(str::to_owned)),
+                    ToolFormat::Qwen,
+                )
+                .expect("plain Qwen 4 chat requires supported message roles")
             }
             ChatStyle::Qwen3 => {
                 let mut enable_thinking =
@@ -2233,6 +2253,9 @@ impl GgufTokenizer {
                 ChatStyle::DeepSeekV41 => matches!(effort, "none" | "low" | "high" | "max"),
                 ChatStyle::MuseSpark => matches!(effort, "low" | "medium" | "high" | "xhigh"),
                 ChatStyle::Inkling2 => inkling_effort_level(effort).is_some(),
+                ChatStyle::Qwen4 => {
+                    matches!(effort, "none" | "off" | "low" | "high" | "xhigh")
+                }
                 ChatStyle::Qwen3 if self.qwen_default_xhigh_reasoning => {
                     matches!(effort, "none" | "low" | "medium" | "xhigh")
                 }
@@ -2291,6 +2314,10 @@ impl GgufTokenizer {
         if self.chat_style == ChatStyle::DeepSeekV41 {
             return deepseek41::format_chat(messages, options);
         }
+        if self.chat_style == ChatStyle::Qwen4 {
+            let format = self.selected_tool_format(messages, options);
+            return format_qwen4_chat(messages, options, format);
+        }
         if options.tools.is_empty()
             && options.reasoning_effort.is_none()
             && matches!(options.tool_choice, ChatTemplateToolChoice::None)
@@ -2347,6 +2374,7 @@ impl GgufTokenizer {
             ChatStyle::DeepSeekV41 => ToolFormat::DeepSeekV41,
             ChatStyle::MuseSpark => ToolFormat::Atem,
             ChatStyle::Inkling2 => ToolFormat::Inkling,
+            ChatStyle::Qwen4 => ToolFormat::Qwen,
             ChatStyle::Qwen3 if self.qwen_xml_tools => ToolFormat::Qwen,
             _ => ToolFormat::Json,
         }
@@ -2463,6 +2491,130 @@ fn format_inkling_chat(
     let mut options = ChatTemplateOptions::new([]).with_reasoning_effort(effort.map(str::to_owned));
     options.image_marker = image_marker.map(str::to_owned);
     inkling::format_chat(&messages, &options)
+}
+
+/// Match the released Qwen4 chat template: explicit leading reasoning-effort
+/// system turn (with optional tool declarations), native `tool` role turns,
+/// preserved `<think>...</think>` assistant history, and `<think>` / `<think></think>`
+/// generation prefix.
+fn format_qwen4_chat(
+    messages: &[ChatTemplateMessage],
+    options: &ChatTemplateOptions,
+    format: ToolFormat,
+) -> Result<String> {
+    let effort = match options.reasoning_effort.as_deref() {
+        None | Some("high") => "high",
+        Some("none" | "off") => "off",
+        Some("low") => "low",
+        Some("xhigh") => "xhigh",
+        Some(other) => anyhow::bail!("reasoning_effort {other:?} is not supported by this model"),
+    };
+
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    let has_instruction =
+        !options.tools.is_empty() || !matches!(options.tool_choice, ChatTemplateToolChoice::None);
+    if has_instruction {
+        let instruction = canonical_tool_instruction(options, format)?;
+        out.push_str("\n\n");
+        out.push_str(&instruction);
+    }
+    out.push_str("<|im_end|>\n");
+
+    let mut source = messages.to_vec();
+    if format == ToolFormat::Json {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        for message in &mut source {
+            for call in &mut message.tool_calls {
+                if let Some(id) = call.id.as_mut() {
+                    let short = format!("call_{next}");
+                    next += 1;
+                    ids.insert(id.clone(), short.clone());
+                    *id = short;
+                }
+            }
+            if let Some(id) = message.tool_call_id.as_mut()
+                && let Some(short) = ids.get(id)
+            {
+                *id = short.clone();
+            }
+        }
+    }
+    let ordered = order_tool_results(source);
+
+    for message in &ordered {
+        let role = match message.role.as_str() {
+            "developer" => "system",
+            "function" => "tool",
+            other => other,
+        };
+        match role {
+            "system" | "user" => {
+                let content = if let Some(name) = message.name.as_deref() {
+                    format!(
+                        "<named_message>{}</named_message>",
+                        escape_tool_envelope_json(serde_json::to_string(&serde_json::json!({
+                            "name": name,
+                            "content": message.content,
+                        }))?)
+                    )
+                } else {
+                    message.content.clone()
+                };
+                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+            }
+            "assistant" => {
+                let (reasoning, visible) =
+                    if let Some(reasoning) = message.reasoning_content.as_deref() {
+                        (
+                            reasoning.trim().to_owned(),
+                            message.content.trim().to_owned(),
+                        )
+                    } else {
+                        let trimmed = message.content.trim();
+                        if let Some(first_close) = trimmed.find("</think>") {
+                            let last_close = trimmed.rfind("</think>").unwrap_or(first_close);
+                            let visible = trimmed[last_close + "</think>".len()..].trim();
+                            let reasoning = trimmed[..first_close]
+                                .rsplit("<think>")
+                                .next()
+                                .unwrap_or_default()
+                                .trim();
+                            (reasoning.to_owned(), visible.to_owned())
+                        } else {
+                            (String::new(), trimmed.to_owned())
+                        }
+                    };
+                out.push_str("<|im_start|>assistant\n<think>");
+                out.push_str(&reasoning);
+                out.push_str("</think>");
+                out.push_str(&visible);
+                for call in &message.tool_calls {
+                    out.push_str(&native_tool_call(call, format)?);
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let body = if format == ToolFormat::Json {
+                    tool_response_json(message)?
+                } else {
+                    message.content.clone()
+                };
+                out.push_str(&format!("<|im_start|>tool\n{body}\n<|im_end|>\n"));
+            }
+            other => anyhow::bail!("unsupported Qwen 4 chat role {other:?}"),
+        }
+    }
+
+    out.push_str("<|im_start|>assistant\n<think>");
+    if effort == "off" {
+        out.push_str("</think>");
+    }
+    anyhow::ensure!(
+        out.len() <= MAX_CHAT_TEMPLATE_PROMPT_BYTES,
+        "Qwen 4 prompt exceeds the size limit"
+    );
+    Ok(out)
 }
 
 fn muse_escape(value: &str) -> String {
@@ -7303,5 +7455,169 @@ mod muse_artifact_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn qwen4_pretokenizer_ignore_merges_and_chat_template() {
+        let vocab = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "hello",
+            "world",
+            " ",
+        ];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String((*t).to_string()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
+
+        let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
+        assert_eq!(tok.chat_style, ChatStyle::Qwen4);
+        assert!(
+            tok.ignore_merges,
+            "qwen4 pretokenizer must set ignore_merges=true"
+        );
+        assert_eq!(tok.qwen_pretokenizer, Some(QwenPretokenizer::V35));
+        assert!(tok.stop_token_ids().contains(&1));
+        assert!(tok.stop_token_ids().contains(&3));
+
+        // Default effort is "high" and opens `<think>` (no trailing newline after `<think>`).
+        let user = [ChatTemplateMessage::new("user", "Hi")];
+        let default_prompt = tok
+            .format_chat_with_tool_options(&user, &ChatTemplateOptions::new([]))
+            .unwrap();
+        assert_eq!(
+            default_prompt,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+
+        // "none" and "off" both render "Reasoning effort is set to off." and close `<think></think>`.
+        for effort in ["none", "off"] {
+            let prompt = tok
+                .format_chat_with_tool_options(
+                    &user,
+                    &ChatTemplateOptions::new([]).with_reasoning_effort(Some(effort.into())),
+                )
+                .unwrap();
+            assert_eq!(
+                prompt,
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+                 <|im_start|>user\nHi<|im_end|>\n\
+                 <|im_start|>assistant\n<think></think>"
+            );
+        }
+
+        // "low" and "xhigh" succeed; unsupported values like "medium" fail cleanly.
+        for effort in ["low", "xhigh"] {
+            let prompt = tok
+                .format_chat_with_tool_options(
+                    &user,
+                    &ChatTemplateOptions::new([]).with_reasoning_effort(Some(effort.into())),
+                )
+                .unwrap();
+            assert!(prompt.starts_with(&format!(
+                "<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"
+            )));
+            assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+        }
+        assert!(
+            tok.format_chat_with_tool_options(
+                &user,
+                &ChatTemplateOptions::new([]).with_reasoning_effort(Some("medium".into())),
+            )
+            .is_err()
+        );
+
+        // Native tool definitions, XML tool calls, and `<|im_start|>tool` responses.
+        let tool = ChatTemplateTool {
+            name: "get_weather".into(),
+            description: Some("Fetch weather".into()),
+            parameters_json: Some(
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "city": { "type": "string", "description": "City name" } },
+                    "required": ["city"],
+                    "additionalProperties": false
+                })
+                .to_string(),
+            ),
+        };
+        let mut assistant_call = ChatTemplateMessage::new("assistant", "");
+        assistant_call.reasoning_content = Some("Checking weather.".into());
+        assistant_call.tool_calls = vec![ChatTemplateToolCall {
+            id: Some("call_1".into()),
+            name: "get_weather".into(),
+            arguments_json: r#"{"city":"Tokyo"}"#.into(),
+        }];
+        let mut tool_msg = ChatTemplateMessage::new("tool", r#"{"temp":21}"#);
+        tool_msg.tool_call_id = Some("call_1".into());
+        let messages = [
+            ChatTemplateMessage::new("system", "Be concise."),
+            ChatTemplateMessage::new("user", "Weather in Tokyo?"),
+            assistant_call,
+            tool_msg,
+        ];
+        let prompt = tok
+            .format_chat_with_tool_options(
+                &messages,
+                &ChatTemplateOptions::new([tool])
+                    .with_native_tool_formats(true)
+                    .with_reasoning_effort(Some("low".into())),
+            )
+            .unwrap();
+        assert!(
+            prompt.starts_with("<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n")
+        );
+        assert!(prompt.contains("<|im_start|>system\nBe concise.<|im_end|>\n"));
+        assert!(prompt.contains(
+            "<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>"
+        ));
+        assert!(prompt.contains("<|im_start|>tool\n{\"temp\":21}\n<|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
     }
 }

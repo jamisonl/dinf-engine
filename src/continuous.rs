@@ -124,6 +124,28 @@ pub struct GenerationStep {
     pub finished: bool,
 }
 
+/// Prompt-processing compute counters collected by a generation session.
+///
+/// Tracks only synchronized forward-pass prompt evaluation (excluding
+/// prompt-cache restore/fork, snapshot capture, and disk checkpoint
+/// persistence) so callers report prompt compute throughput rather than
+/// cache management overhead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefillStats {
+    /// Prompt tokens evaluated by forward passes in this session (excluding
+    /// tokens skipped via prompt-cache reuse).
+    pub compute_tokens: usize,
+    /// Synchronized device compute time spent evaluating those tokens.
+    pub compute_time: Duration,
+}
+
+impl PrefillStats {
+    fn record_chunk(&mut self, tokens: usize, elapsed: Duration) {
+        self.compute_tokens = self.compute_tokens.saturating_add(tokens);
+        self.compute_time = self.compute_time.saturating_add(elapsed);
+    }
+}
+
 /// Timing and acceptance counters collected by speculative decoding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpeculativeStats {
@@ -197,6 +219,7 @@ pub struct GenerationSession {
     speculative_speed: SpeculativeSpeedMonitor,
     speculative_disabled: bool,
     speculative_stats: SpeculativeStats,
+    prefill_stats: PrefillStats,
     finished: bool,
     rng: SamplingRng,
     prompt_cache_scope: Option<String>,
@@ -462,6 +485,7 @@ impl GenerationSession {
             speculative_speed: SpeculativeSpeedMonitor::default(),
             speculative_disabled: false,
             speculative_stats: SpeculativeStats::default(),
+            prefill_stats: PrefillStats::default(),
             finished: false,
             rng,
             prompt_cache_scope: None,
@@ -566,6 +590,7 @@ impl GenerationSession {
                     embeddings,
                     MropePositionIds::text_with_delta(start_pos, delta, 1)?,
                 )
+                .with_tokens(vec![token])
             } else {
                 StageInput::Tokens(vec![token])
             };
@@ -595,6 +620,7 @@ impl GenerationSession {
         // Scalar probes still capture target features and inject them into
         // the draft cache. Its position must stay aligned before drafting.
         // Image prompts and M-RoPE decode rows feed it too.
+        let prefill_compute_started = first_step.then(Instant::now);
         let output = if speculative_eligible {
             stage.speculative_prefill_with_session(&mut self.cache, input, seq_len, start_pos)?
         } else if first_step {
@@ -618,7 +644,14 @@ impl GenerationSession {
             StageOutput::Activations(_) => anyhow::bail!("solo stage returned activations"),
         };
         self.cache.mrope_decode_delta = self.mrope_decode_delta;
-        if first_step
+        let will_capture = first_step && self.prompt_cache_scope.is_some();
+        let captured_compute_elapsed = if will_capture {
+            stage.device().synchronize()?;
+            prefill_compute_started.map(|started| started.elapsed())
+        } else {
+            None
+        };
+        if will_capture
             && let Some(scope) = self.prompt_cache_scope.as_deref()
             && let Some(ticket) = stage.capture_prompt_with_images(
                 scope,
@@ -634,6 +667,11 @@ impl GenerationSession {
             self.prompt_cache_tickets.push(ticket);
         }
         let token = self.sample_logits(&logits)?;
+        if let Some(elapsed) =
+            captured_compute_elapsed.or_else(|| prefill_compute_started.map(|s| s.elapsed()))
+        {
+            self.prefill_stats.record_chunk(seq_len, elapsed);
+        }
         if measure_scalar {
             self.speculative_speed
                 .record_scalar(scalar_started.elapsed());
@@ -733,6 +771,7 @@ impl GenerationSession {
         }
 
         let mut remaining = max_tokens;
+        let mut device_synced = false;
         while remaining > 0 {
             let start = self.effective_skip;
             let mut end = start
@@ -776,6 +815,7 @@ impl GenerationSession {
             // at sampling/checkpoint boundaries, and leave draft captures on
             // their existing path so target/draft positions stay aligned.
             if !needs_logits && !speculative_eligible {
+                let compute_started = Instant::now();
                 if let Some(context) = context {
                     stage.prefill_text_cache_only_with_session(
                         &mut self.cache,
@@ -787,19 +827,24 @@ impl GenerationSession {
                 } else {
                     stage.prefill_cache_only_with_session(&mut self.cache, input, len, start)?;
                 }
+                // Wait for GPU completion so temporary Metal buffers are
+                // released before the next chunk or checkpoint copy, and
+                // `compute_started` covers device execution rather than host
+                // command submission alone.
+                stage.device().synchronize()?;
+                self.prefill_stats
+                    .record_chunk(len, compute_started.elapsed());
+                device_synced = true;
                 self.effective_skip = end;
                 self.prune_consumed_image_spans(end);
                 if disk_checkpoint == Some(end) {
                     self.persist_disk_checkpoint(stage, end);
                 }
                 remaining = remaining.saturating_sub(len);
-                if remaining > 0 {
-                    // Metal retains a pass's temporary buffers until a device
-                    // wait; release them before queuing the next chunk.
-                    stage.device().synchronize()?;
-                }
                 continue;
             }
+            device_synced = false;
+            let compute_started = Instant::now();
             let output = if speculative_eligible {
                 stage.speculative_prefill_with_session(&mut self.cache, input, len, start)?
             } else if let Some(context) = context {
@@ -813,11 +858,22 @@ impl GenerationSession {
             let can_capture_text = !self.has_prompt_images && !self.cache.has_embedded_prompt;
             let can_capture_multimodal =
                 capture_boundary && self.has_prompt_images && self.prompt_image_keys.is_some();
-            if capture_boundary
+            let will_capture = capture_boundary
                 && (can_capture_text || can_capture_multimodal)
                 && self.mrope_decode_delta.is_none()
-                && let Some(scope) = self.prompt_cache_scope.as_deref()
-            {
+                && self.prompt_cache_scope.is_some();
+            let will_persist_disk = !will_capture && disk_checkpoint == Some(end);
+            let chunk_elapsed = if will_capture || will_persist_disk || !complete {
+                // Synchronize before prompt-cache capture/checkpointing or
+                // yielding so prefill compute timing covers GPU execution
+                // without counting cache forks or disk CPU copies.
+                stage.device().synchronize()?;
+                device_synced = true;
+                Some(compute_started.elapsed())
+            } else {
+                None
+            };
+            if will_capture && let Some(scope) = self.prompt_cache_scope.as_deref() {
                 let captured_images: Vec<crate::architectures::ImageSpanKey> =
                     if can_capture_multimodal {
                         self.prompt_image_keys
@@ -842,7 +898,10 @@ impl GenerationSession {
                 )? {
                     self.prompt_cache_tickets.push(ticket);
                 }
-            } else if disk_checkpoint == Some(end) {
+                // RAM snapshot capture forks GPU cache buffers asynchronously;
+                // ensure a sync runs before queuing another chunk or yielding.
+                device_synced = false;
+            } else if will_persist_disk {
                 self.persist_disk_checkpoint(stage, end);
             }
             self.effective_skip = end;
@@ -852,6 +911,10 @@ impl GenerationSession {
                 self.cache.mrope_decode_delta = self.mrope_decode_delta;
                 self.prompt_positions = None;
                 let token = self.sample_logits(&logits)?;
+                self.prefill_stats.record_chunk(
+                    len,
+                    chunk_elapsed.unwrap_or_else(|| compute_started.elapsed()),
+                );
                 // Only a reserved scope that may retain a cancelled prefix
                 // needs an extra full-device completion barrier here. Other
                 // requests keep their existing sampling/error ordering.
@@ -866,15 +929,20 @@ impl GenerationSession {
                 }
                 return Ok(Some(self.accept_token(token)));
             }
-            if remaining > 0 {
+            self.prefill_stats
+                .record_chunk(len, chunk_elapsed.expect("non-complete chunk synced above"));
+            if remaining > 0 && !device_synced {
                 // As for cache-only chunks: release this pass's temporaries
                 // (and a draft injection's) before queuing the next chunk.
                 stage.device().synchronize()?;
+                device_synced = true;
             }
         }
         // Bound completed work, not just command submission. This also exposes
         // GPU failures before a sibling lane's token leaves this scheduler tick.
-        stage.device().synchronize()?;
+        if !device_synced {
+            stage.device().synchronize()?;
+        }
         self.completed_input_cursor = (!self.has_prompt_images).then_some(self.effective_skip);
         Ok(None)
     }
@@ -1013,13 +1081,15 @@ impl GenerationSession {
                 return Ok(StageInput::positioned_activations(
                     stage.embed_tokens(tokens)?,
                     positions.slice(start, len)?,
-                ));
+                )
+                .with_tokens(tokens.to_vec()));
             }
             if let Some(delta) = self.mrope_decode_delta {
                 return Ok(StageInput::positioned_activations(
                     stage.embed_tokens(tokens)?,
                     MropePositionIds::text_with_delta(start, delta, len)?,
-                ));
+                )
+                .with_tokens(tokens.to_vec()));
             }
             return Ok(StageInput::Tokens(tokens.to_vec()));
         }
@@ -1070,12 +1140,13 @@ impl GenerationSession {
                 embeddings,
                 bidirectional_spans,
                 positions.slice(start, len)?,
-            ))
+            )
+            .with_tokens(tokens.to_vec()))
         } else {
-            Ok(StageInput::activations_with_spans(
-                embeddings,
-                bidirectional_spans,
-            ))
+            Ok(
+                StageInput::activations_with_spans(embeddings, bidirectional_spans)
+                    .with_tokens(tokens.to_vec()),
+            )
         }
     }
 
@@ -1633,6 +1704,11 @@ impl GenerationSession {
         self.speculative_stats
     }
 
+    /// Return the prompt-prefill compute counters collected so far.
+    pub fn prefill_stats(&self) -> PrefillStats {
+        self.prefill_stats
+    }
+
     /// Apply the caller's speculative-decoding policy before this request starts.
     ///
     /// A greedy or seeded request decodes without its draft unless `stage`'s
@@ -1961,7 +2037,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use super::{ContinuousScheduler, GenerationSession, SpeculativeSpeedMonitor};
+    use super::{ContinuousScheduler, GenerationSession, PrefillStats, SpeculativeSpeedMonitor};
     use candle_core::{Device, Tensor};
 
     use crate::architectures::{ImageEmbeddingSpan, MropePositionIds, StageInput};
@@ -3905,6 +3981,81 @@ mod tests {
         plain.discard_cache(&mut stage);
         stage.clear_prompt_cache();
         assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_stats_tracks_only_evaluated_prompt_tokens_and_excludes_cache_hits()
+    -> anyhow::Result<()> {
+        let (mut stage, _) = crate::session_state_tests::speculative_boundary_stage(32, Some(64))?;
+        stage.set_prompt_cache_limits(1 << 20, 8, Duration::from_secs(60));
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 3,
+            ..Default::default()
+        };
+        let scope = "prefill-stats-scope";
+
+        // Cold multi-chunk prompt: evaluates all 6 tokens across 3 chunks of 2,
+        // and subsequent decode steps leave prefill_stats unchanged.
+        let prompt = vec![0u32, 1, 0, 1, 0, 1];
+        let mut cold = GenerationSession::new(&stage, prompt.clone(), params.clone(), vec![]);
+        cold.enable_prompt_cache(scope.into());
+        assert_eq!(cold.prefill_stats(), PrefillStats::default());
+        assert!(cold.step_with_prefill_budget(&mut stage, 2)?.is_none());
+        assert_eq!(cold.prefill_stats().compute_tokens, 2);
+        assert!(cold.prefill_stats().compute_time > Duration::ZERO);
+        assert!(cold.step_with_prefill_budget(&mut stage, 2)?.is_none());
+        assert_eq!(cold.prefill_stats().compute_tokens, 4);
+        assert!(cold.step_with_prefill_budget(&mut stage, 2)?.is_some());
+        let after_prefill = cold.prefill_stats();
+        assert_eq!(after_prefill.compute_tokens, 6);
+        assert!(after_prefill.compute_time > Duration::ZERO);
+        // Decode steps must not alter prefill_stats.
+        while !cold.is_finished() {
+            cold.step_with_prefill_budget(&mut stage, 2)?;
+        }
+        assert_eq!(cold.prefill_stats(), after_prefill);
+        cold.publish_prompt_cache(&mut stage);
+        cold.discard_cache(&mut stage);
+
+        // Exact prompt-cache hit: zero prefill compute tokens and zero compute time.
+        let mut exact = GenerationSession::new(&stage, prompt.clone(), params.clone(), vec![]);
+        exact.enable_prompt_cache(scope.into());
+        assert!(exact.step_with_prefill_budget(&mut stage, 6)?.is_some());
+        assert_eq!(exact.reused_prompt_tokens(), 6);
+        assert_eq!(exact.prefill_stats(), PrefillStats::default());
+        exact.discard_cache(&mut stage);
+
+        // Partial prompt-cache hit: counts only the 3 newly evaluated tail tokens.
+        let mut extended = prompt;
+        extended.extend_from_slice(&[1, 0, 1]);
+        let mut warm = GenerationSession::new(&stage, extended, params.clone(), vec![]);
+        warm.enable_prompt_cache(scope.into());
+        assert!(warm.step_with_prefill_budget(&mut stage, 16)?.is_some());
+        assert_eq!(warm.reused_prompt_tokens(), 6);
+        assert_eq!(warm.prefill_stats().compute_tokens, 3);
+        assert!(warm.prefill_stats().compute_time > Duration::ZERO);
+        warm.discard_cache(&mut stage);
+
+        // Embedded prompt first step counts seq_len; subsequent decode does not.
+        let embeddings = stage.embed_tokens(&[0u32, 1, 0, 1])?;
+        let mut embedded = GenerationSession::new_with_embeddings(
+            &stage,
+            vec![0u32, 1, 0, 1],
+            embeddings,
+            params,
+            vec![],
+        )?;
+        embedded.step(&mut stage)?;
+        let embedded_after_prefill = embedded.prefill_stats();
+        assert_eq!(embedded_after_prefill.compute_tokens, 4);
+        assert!(embedded_after_prefill.compute_time > Duration::ZERO);
+        embedded.step(&mut stage)?;
+        assert_eq!(embedded.prefill_stats(), embedded_after_prefill);
+        embedded.discard_cache(&mut stage);
+
+        stage.clear_prompt_cache();
         Ok(())
     }
 }

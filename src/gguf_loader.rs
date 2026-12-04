@@ -537,6 +537,62 @@ pub struct GgufMetadata {
     pub swiglu_clamp_shexp: Vec<f64>,
     /// Looped Inkling 2 parameters; `None` for every other architecture.
     pub inkling2_loop: Option<Inkling2LoopMetadata>,
+    /// Qwen4 (`qwen4exp`) hybrid MoE parameters; `None` for every other architecture.
+    pub qwen4exp: Option<Qwen4ExpMetadata>,
+}
+
+/// Header parameters of the Qwen4 (`qwen4exp`) hybrid MoE architecture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4ExpMetadata {
+    /// Hyper-connection residual stream count (e.g. 4).
+    pub hc_count: usize,
+    /// Bottleneck rank of the hyper-connection mixer (e.g. 256).
+    pub hc_low_rank: usize,
+    /// Shared expert FFN intermediate dimension (e.g. 512).
+    pub shared_expert_ffn_dim: usize,
+    /// Per-layer flag: `true` for Gated DeltaNet, `false` for QSA attention.
+    pub recurrent_layers: Vec<bool>,
+    /// QSA key-pool compression ratio (0 = dense attention, >1 = k-pool, e.g. 4).
+    pub indexer_kpool: usize,
+    /// Optional Per-Layer N-gram Embedding (PLE) hash table parameters.
+    pub ple: Option<Qwen4PleMetadata>,
+}
+
+/// Per-Layer N-gram Embedding (PLE) parameters for Qwen4 (`qwen4exp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4PleMetadata {
+    /// 0-based transformer layer indices carrying a PLE module (e.g. `[1]`).
+    pub layers: Vec<usize>,
+    /// Maximum n-gram width (e.g. 3 for bigrams and trigrams).
+    pub ngram_size: usize,
+    /// Hash heads per n-gram order (e.g. 8, giving `(3 - 1) * 8 = 16` heads).
+    pub heads_per_ngram: usize,
+    /// Depthwise causal convolution kernel width (e.g. 4).
+    pub conv_kernel: usize,
+    /// Token ID that resets the n-gram context window (e.g. 248044).
+    pub eos_token_id: u32,
+    /// Stand-in token ID hashed for image embedding positions (e.g. 248056).
+    pub image_token_id: u32,
+    /// Per-head row width of `per_layer_token_embd.weight` (e.g. 128).
+    pub head_dim: usize,
+    /// Exact 64-bit multiplicative hash constants, length `ngram_size`.
+    pub layer_multipliers: Vec<u64>,
+    /// Row offset in `per_layer_token_embd.weight` per head.
+    pub head_offsets: Vec<u32>,
+    /// Prime modulus / table partition size per head.
+    pub head_vocab_sizes: Vec<u32>,
+}
+
+impl Qwen4PleMetadata {
+    /// Total n-gram hash heads gathered per token (`(ngram_size - 1) * heads_per_ngram`).
+    pub fn num_heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    /// Concatenated PLE embedding width per token (`num_heads() * head_dim`).
+    pub fn embed_dim(&self) -> usize {
+        self.num_heads() * self.head_dim
+    }
 }
 
 /// Header parameters of the looped Inkling 2 architecture (`inkling2_loop`).
@@ -607,6 +663,22 @@ impl GgufMetadata {
         let layer_end = layer_end.min(self.num_layers);
         if layer_start >= layer_end {
             return 0;
+        }
+        if let Some(qwen4) = &self.qwen4exp {
+            let attn_kv = usize_to_u64(self.num_kv_heads)
+                .saturating_mul(usize_to_u64(self.head_dim))
+                .saturating_mul(4); // K + V in F16
+            let idx_bytes = if qwen4.indexer_kpool > 0 {
+                // Raw F16 indexer key + pooled F16 slot budget per QSA layer.
+                usize_to_u64(self.indexer_head_dim).saturating_mul(4)
+            } else {
+                0
+            };
+            let per_qsa = attn_kv.saturating_add(idx_bytes);
+            let qsa_layers = (layer_start..layer_end)
+                .filter(|&layer| !qwen4.recurrent_layers.get(layer).copied().unwrap_or(false))
+                .count() as u64;
+            return qsa_layers.saturating_mul(per_qsa);
         }
         if let Some(inkling) = &self.inkling2_loop {
             // Only full-attention visits grow with the context. Sliding
@@ -683,6 +755,10 @@ impl GgufMetadata {
         if layer_start >= layer_end {
             return 0;
         }
+        if self.architecture == "qwen4exp" {
+            // QSA keeps F16 KV and indexer keys (no TurboQuant).
+            return self.kv_bytes_per_token(layer_start, layer_end);
+        }
         if self.architecture == "deepseek41" {
             // Reporting must not invent an F16/TurboQuant fallback; construction
             // explicitly rejects TurboQuant for this native cache.
@@ -744,6 +820,11 @@ impl GgufMetadata {
 
     /// Count attention layers in a range (handles dense, hybrid, and per-layer-array models).
     fn attention_layer_count(&self, layer_start: usize, layer_end: usize) -> u64 {
+        if let Some(qwen4) = &self.qwen4exp {
+            return (layer_start..layer_end)
+                .filter(|&i| !qwen4.recurrent_layers.get(i).copied().unwrap_or(false))
+                .count() as u64;
+        }
         if !self.head_count_kv_arr.is_empty() {
             // Per-layer arrays: attention layers have head_count_kv > 0.
             (layer_start..layer_end)
@@ -993,6 +1074,39 @@ fn md_get_usize_array_or_scalar(
     }
 }
 
+/// Read an array of non-negative 64-bit integers from GGUF metadata without
+/// narrowing through F32/U32 (needed for 45-bit PLE hash multipliers).
+/// Returns empty vec if key is missing.
+fn md_get_u64_array(md: &HashMap<String, gguf_file::Value>, key: &str) -> Result<Vec<u64>> {
+    let Some(value) = md.get(key) else {
+        return Ok(Vec::new());
+    };
+    let gguf_file::Value::Array(values) = value else {
+        anyhow::bail!(
+            "invalid GGUF metadata key {key}: expected an integer array, got {:?}",
+            value.value_type()
+        );
+    };
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match value {
+            gguf_file::Value::U64(n) => Ok(*n),
+            gguf_file::Value::I64(n) => u64::try_from(*n).with_context(|| {
+                format!("GGUF metadata key {key} array value {index} must be non-negative")
+            }),
+            gguf_file::Value::U32(n) => Ok(u64::from(*n)),
+            gguf_file::Value::I32(n) => u64::try_from(*n).with_context(|| {
+                format!("GGUF metadata key {key} array value {index} must be non-negative")
+            }),
+            value => anyhow::bail!(
+                "invalid GGUF metadata key {key} array value {index}: expected an integer, got {:?}",
+                value.value_type()
+            ),
+        })
+        .collect()
+}
+
 /// Read an array of booleans from GGUF metadata.
 /// Returns empty vec if key is missing.
 fn md_get_bool_array(md: &HashMap<String, gguf_file::Value>, key: &str) -> Result<Vec<bool>> {
@@ -1180,8 +1294,11 @@ fn parse_canonical_metadata(md: &HashMap<String, gguf_file::Value>) -> Result<Gg
 
     let physical_num_layers = md_get_usize(md, &format!("{prefix}.block_count"))?;
     validate_layer_count(physical_num_layers, "GGUF physical layer count")?;
-    let num_layers = if matches!(architecture.as_str(), "glm5next" | "glm5-next" | "qwen35") {
-        // GLM5-Next and some Qwen3.5-family files carry physical NextN/MTP
+    let num_layers = if matches!(
+        architecture.as_str(),
+        "glm5next" | "glm5-next" | "qwen35" | "qwen4exp"
+    ) {
+        // GLM5-Next, Qwen3.5, and Qwen4 files may carry physical NextN/MTP
         // blocks after the ordinary trunk. They are not executable by DINF's
         // pipeline stage and must not become assignable layers.
         let nextn_predict_layers =
@@ -1593,6 +1710,25 @@ fn parse_canonical_metadata(md: &HashMap<String, gguf_file::Value>) -> Result<Gg
     } else {
         None
     };
+    let qwen4exp = if architecture == "qwen4exp" {
+        Some(parse_qwen4exp_metadata(
+            md,
+            num_layers,
+            full_attention_interval,
+            ssm_state_size,
+            ssm_conv_kernel,
+            ssm_group_count,
+            ssm_time_step_rank,
+            ssm_inner_size,
+            indexer_head_count,
+            indexer_head_dim,
+            indexer_top_k,
+            &compress_ratios,
+            hyperconnection_count,
+        )?)
+    } else {
+        None
+    };
 
     Ok(GgufMetadata {
         architecture,
@@ -1664,6 +1800,193 @@ fn parse_canonical_metadata(md: &HashMap<String, gguf_file::Value>) -> Result<Gg
         swiglu_clamp_exp,
         swiglu_clamp_shexp,
         inkling2_loop,
+        qwen4exp,
+    })
+}
+
+/// Read and validate `qwen4exp.*` metadata (HyperConnections, QSA k-pool,
+/// recurrent layout, and optional PLE n-gram embedding table).
+#[allow(clippy::too_many_arguments)]
+fn parse_qwen4exp_metadata(
+    md: &HashMap<String, gguf_file::Value>,
+    num_layers: usize,
+    full_attention_interval: usize,
+    ssm_state_size: usize,
+    ssm_conv_kernel: usize,
+    ssm_group_count: usize,
+    ssm_time_step_rank: usize,
+    ssm_inner_size: usize,
+    indexer_head_count: usize,
+    indexer_head_dim: usize,
+    indexer_top_k: usize,
+    compress_ratios: &[usize],
+    hyperconnection_count: usize,
+) -> Result<Qwen4ExpMetadata> {
+    let prefix = "qwen4exp";
+    anyhow::ensure!(
+        ssm_conv_kernel > 0
+            && ssm_inner_size > 0
+            && ssm_state_size > 0
+            && ssm_time_step_rank > 0
+            && ssm_group_count > 0,
+        "qwen4exp requires positive SSM parameters"
+    );
+    anyhow::ensure!(
+        ssm_inner_size == ssm_state_size.saturating_mul(ssm_time_step_rank),
+        "qwen4exp ssm.inner_size ({ssm_inner_size}) must equal state_size ({ssm_state_size}) * time_step_rank ({ssm_time_step_rank})"
+    );
+    anyhow::ensure!(
+        ssm_time_step_rank.is_multiple_of(ssm_group_count),
+        "qwen4exp ssm.time_step_rank ({ssm_time_step_rank}) must be divisible by ssm.group_count ({ssm_group_count})"
+    );
+    anyhow::ensure!(
+        hyperconnection_count > 1,
+        "qwen4exp.hyper_connection.count must be greater than one, got {hyperconnection_count}"
+    );
+    let hc_low_rank = md_get_usize(md, &format!("{prefix}.hyper_connection.low_rank"))?;
+    anyhow::ensure!(
+        hc_low_rank > 0,
+        "qwen4exp.hyper_connection.low_rank must be positive"
+    );
+    anyhow::ensure!(
+        indexer_head_count > 0 && indexer_head_dim > 0 && indexer_top_k > 0,
+        "qwen4exp requires positive QSA indexer head count, key length, and top_k"
+    );
+
+    let mut indexer_kpool = 0usize;
+    for &ratio in compress_ratios.iter().take(num_layers) {
+        if ratio == 0 {
+            continue;
+        }
+        if indexer_kpool != 0 && ratio != indexer_kpool {
+            anyhow::bail!(
+                "qwen4exp QSA layers must share one compress ratio, got {indexer_kpool} and {ratio}"
+            );
+        }
+        indexer_kpool = ratio;
+    }
+    anyhow::ensure!(
+        indexer_kpool == 0 || (indexer_kpool > 1 && indexer_top_k.is_multiple_of(indexer_kpool)),
+        "qwen4exp QSA needs a compress ratio > 1 dividing top_k, got {indexer_kpool} and {indexer_top_k}"
+    );
+
+    let recurrent_key = format!("{prefix}.attention.recurrent_layers");
+    let recurrent_layers = if md.contains_key(&recurrent_key) {
+        let flags = md_get_bool_array(md, &recurrent_key)?;
+        anyhow::ensure!(
+            flags.len() >= num_layers,
+            "{recurrent_key} has {} entries, expected at least {num_layers}",
+            flags.len()
+        );
+        flags[..num_layers].to_vec()
+    } else {
+        let interval = if full_attention_interval > 0 {
+            full_attention_interval
+        } else {
+            4
+        };
+        (0..num_layers)
+            .map(|layer| !(layer + 1).is_multiple_of(interval))
+            .collect()
+    };
+
+    let shared_expert_ffn_dim = md_get_usize_or(
+        md,
+        &format!("{prefix}.expert_shared_feed_forward_length"),
+        0,
+    )?;
+
+    let ple_layers_key = format!("{prefix}.ple.layers");
+    let ple_layers = md_get_usize_array(md, &ple_layers_key)?;
+    let ple = if ple_layers.is_empty() {
+        None
+    } else {
+        anyhow::ensure!(
+            ple_layers.len() == 1,
+            "{ple_layers_key} lists {} layers, but only one PLE layer is supported",
+            ple_layers.len()
+        );
+        for &layer in &ple_layers {
+            anyhow::ensure!(
+                layer < num_layers,
+                "qwen4exp PLE layer {layer} is out of range"
+            );
+            anyhow::ensure!(
+                recurrent_layers[layer],
+                "qwen4exp PLE layer {layer} must be a linear attention layer"
+            );
+        }
+        let ngram_size = md_get_usize(md, &format!("{prefix}.ple.ngram_size"))?;
+        let heads_per_ngram = md_get_usize(md, &format!("{prefix}.ple.heads_per_ngram"))?;
+        let conv_kernel = md_get_usize(md, &format!("{prefix}.ple.conv_kernel"))?;
+        let eos_token_id = u32::try_from(md_get_usize(md, &format!("{prefix}.ple.eos_token_id"))?)
+            .context("qwen4exp.ple.eos_token_id exceeds u32")?;
+        let image_token_id =
+            match md_get_optional_usize(md, &format!("{prefix}.ple.image_token_id"))? {
+                Some(id) if id != 0 => {
+                    u32::try_from(id).context("qwen4exp.ple.image_token_id exceeds u32")?
+                }
+                _ => eos_token_id,
+            };
+        let head_dim = md_get_usize(md, &format!("{prefix}.embedding_length_per_layer_input"))?;
+        anyhow::ensure!(
+            (2..=8).contains(&ngram_size),
+            "qwen4exp PLE ngram_size {ngram_size} is out of range"
+        );
+        let n_heads = (ngram_size - 1)
+            .checked_mul(heads_per_ngram)
+            .context("qwen4exp PLE head count overflow")?;
+        anyhow::ensure!(
+            (1..=64).contains(&n_heads) && conv_kernel > 0 && head_dim > 0,
+            "qwen4exp PLE dimensions are invalid"
+        );
+        let layer_multipliers = md_get_u64_array(md, &format!("{prefix}.ple.layer_multipliers"))?;
+        let head_offsets_u64 = md_get_u64_array(md, &format!("{prefix}.ple.head_offsets"))?;
+        let head_vocab_sizes_u64 = md_get_u64_array(md, &format!("{prefix}.ple.head_vocab_sizes"))?;
+        anyhow::ensure!(
+            layer_multipliers.len() >= ngram_size
+                && head_offsets_u64.len() >= n_heads
+                && head_vocab_sizes_u64.len() >= n_heads,
+            "qwen4exp PLE hash arrays are shorter than required"
+        );
+        let mut head_offsets = Vec::with_capacity(n_heads);
+        let mut head_vocab_sizes = Vec::with_capacity(n_heads);
+        for h in 0..n_heads {
+            let offset = head_offsets_u64[h];
+            let vocab = head_vocab_sizes_u64[h];
+            anyhow::ensure!(
+                vocab > 0
+                    && offset <= i32::MAX as u64
+                    && vocab <= i32::MAX as u64
+                    && offset
+                        .checked_add(vocab)
+                        .is_some_and(|end| end <= i32::MAX as u64),
+                "qwen4exp PLE head {h} range ({offset} + {vocab}) does not fit i32"
+            );
+            head_offsets.push(offset as u32);
+            head_vocab_sizes.push(vocab as u32);
+        }
+        Some(Qwen4PleMetadata {
+            layers: ple_layers,
+            ngram_size,
+            heads_per_ngram,
+            conv_kernel,
+            eos_token_id,
+            image_token_id,
+            head_dim,
+            layer_multipliers: layer_multipliers[..ngram_size].to_vec(),
+            head_offsets,
+            head_vocab_sizes,
+        })
+    };
+
+    Ok(Qwen4ExpMetadata {
+        hc_count: hyperconnection_count,
+        hc_low_rank,
+        shared_expert_ffn_dim,
+        recurrent_layers,
+        indexer_kpool,
+        ple,
     })
 }
 
@@ -2080,6 +2403,7 @@ pub fn executable_layer_count(md: &HashMap<String, gguf_file::Value>) -> Result<
         "qwen2",
         "qwen3moe",
         "qwen35",
+        "qwen4exp",
         "llama4",
         "deepseek4",
         "glm5next",
@@ -2099,7 +2423,7 @@ pub fn executable_layer_count(md: &HashMap<String, gguf_file::Value>) -> Result<
         };
         validate_layer_count(physical, "GGUF physical layer count")?;
 
-        if matches!(prefix, "glm5next" | "glm5-next" | "qwen35") {
+        if matches!(prefix, "glm5next" | "glm5-next" | "qwen35" | "qwen4exp") {
             let nextn_key = format!("{prefix}.nextn_predict_layers");
             let nextn = md_get_optional_usize(md, &nextn_key)?.unwrap_or(0);
             anyhow::ensure!(
@@ -2146,12 +2470,20 @@ fn tensor_belongs_to_stage(name: &str, range: &LayerRange) -> bool {
         return range.is_tail();
     }
 
-    // V4 hyper-connection output tensors belong to the tail stage.
+    // V4 and Qwen4 hyper-connection output tensors belong to the tail stage.
     if name == "output_hc_fn.weight"
         || name == "output_hc_base.weight"
         || name == "output_hc_scale.weight"
+        || name == "output_hc_norm.weight"
+        || name == "output_hc_down.weight"
+        || name == "output_hc_up.weight"
     {
         return range.is_tail();
+    }
+
+    // Optional scalar scale for FP8 Qwen4 PLE tables.
+    if name == "per_layer_token_embd.scale" {
+        return true;
     }
 
     // Output tensors — only for tail stage
@@ -2180,7 +2512,10 @@ fn qwen35_cpu_packed_embedding(
 ) -> bool {
     // Candle's Metal Q4K gather performs part of the scale math in F16.
     // Keep this lookup packed on CPU and transfer only selected F32 rows.
-    is_metal && architecture == "qwen35" && name == "token_embd.weight" && dtype == GgmlDType::Q4K
+    is_metal
+        && matches!(architecture, "qwen35" | "qwen4exp")
+        && name == "token_embd.weight"
+        && dtype == GgmlDType::Q4K
 }
 
 fn tensor_loads_on_cpu(architecture: &str, name: &str, dtype: GgmlDType, is_metal: bool) -> bool {
@@ -2414,6 +2749,13 @@ pub fn load_stage_tensors(
         return load_stage_tensors_deepseek4(&shard_paths, range, device);
     }
 
+    // Qwen4 keeps its 14-41 GB per-layer n-gram table lazy on disk through
+    // `RawGgufSource` (including FP8 tables Candle does not parse) while
+    // loading resident transformer tensors normally.
+    if architecture == "qwen4exp" {
+        return load_stage_tensors_qwen4exp(&shard_paths, range, device);
+    }
+
     // On Metal and CUDA, Inkling 2 always takes the byte-preserving reader so
     // expert banks and BF16 weights can go to the GPU as raw bytes.
     if architecture == "inkling2_loop"
@@ -2542,7 +2884,7 @@ pub(crate) struct StageTensorLoader {
 pub(crate) fn uses_streaming_sources(architecture: &str) -> bool {
     matches!(
         architecture,
-        "glm5next" | "glm5-next" | "minimax-m2" | "muse-spark"
+        "glm5next" | "glm5-next" | "minimax-m2" | "muse-spark" | "qwen4exp"
     )
 }
 
@@ -3304,12 +3646,19 @@ fn estimate_inkling2_accelerator_profile(
 /// the accelerator, everything else in host memory. Each is read into a host
 /// buffer first, so that buffer is the layer's CPU construction peak.
 fn account_raw_only_tensors(
+    architecture: &str,
     raw_only: &[EstimateRawTensor],
     device: &Device,
     profile: &mut StageMemoryProfile,
 ) -> Result<()> {
     use deepseek4_gguf::DeepSeek4DType;
     for tensor in raw_only {
+        if architecture == "qwen4exp" && tensor.name == "per_layer_token_embd.weight" {
+            // Lazy disk-backed PLE table: never loaded into RAM/VRAM.
+            profile.common_cpu_transient_bytes =
+                profile.common_cpu_transient_bytes.max(1024 * 1024);
+            continue;
+        }
         let layer = tensor
             .name
             .strip_prefix("blk.")
@@ -3490,6 +3839,261 @@ fn load_stage_tensors_mixed(
         raw_source: None,
         device: device.clone(),
     })
+}
+
+/// Load Qwen4 (`qwen4exp`) stage tensors while keeping `per_layer_token_embd.weight`
+/// lazily backed on disk via `RawGgufSource`.
+fn load_stage_tensors_qwen4exp(
+    shard_paths: &[PathBuf],
+    range: LayerRange,
+    device: &Device,
+) -> Result<StageTensors> {
+    anyhow::ensure!(
+        range.is_solo(),
+        "Qwen4 (qwen4exp) requires a full solo layer range; partial stages are unsupported"
+    );
+    let mut shard_files: Vec<(std::fs::File, RawGgufContent)> =
+        Vec::with_capacity(shard_paths.len());
+    let mut aggregate_header_bytes = 0u64;
+    let mut tensor_owners = HashMap::new();
+    let mut shard_metadata = ShardMetadata::new(shard_paths.len());
+    for (shard_index, path) in shard_paths.iter().enumerate() {
+        let (mut file, stats) = open_validated_gguf(path)?;
+        let content = RawGgufContent::read(&mut file)
+            .with_context(|| format!("Failed to parse Qwen4 GGUF header: {}", path.display()))?;
+        account_split_header_bytes(
+            &mut aggregate_header_bytes,
+            stats.parsed_bytes(content.tensor_data_offset),
+        )?;
+        register_shard_tensors(&mut tensor_owners, shard_index, content.tensor_infos.keys())?;
+        shard_metadata.record(shard_index, &content.metadata, content.tensor_infos.len())?;
+        shard_files.push((file, content));
+    }
+    shard_metadata.finish()?;
+
+    let metadata = parse_gguf_metadata(&shard_files[0].1.metadata)?;
+    for (_, content) in &shard_files {
+        if let Some(info) = content.tensor_infos.get("token_embd.weight") {
+            validate_embedding_vocabulary(&metadata, &info.shape)?;
+        }
+    }
+    anyhow::ensure!(
+        range.total_layers == metadata.num_layers,
+        "Layer range total_layers ({}) doesn't match model num_layers ({})",
+        range.total_layers,
+        metadata.num_layers
+    );
+
+    let has_output_weight = tensor_owners.contains_key("output.weight");
+    let mut raw_source: Option<Arc<RawGgufSource>> = None;
+    let mut tensors = HashMap::new();
+    let mut raw_tensors = HashMap::new();
+
+    for (file, content) in &mut shard_files {
+        if content
+            .tensor_infos
+            .contains_key("per_layer_token_embd.weight")
+        {
+            let cloned = file
+                .try_clone()
+                .context("failed to clone Qwen4 GGUF descriptor for lazy PLE reads")?;
+            raw_source = Some(Arc::new(RawGgufSource::new(cloned)?));
+        }
+        let mut names = content
+            .tensor_infos
+            .iter()
+            .map(|(name, info)| (info.offset, name.clone()))
+            .collect::<Vec<_>>();
+        names.sort();
+        for (_, name) in names {
+            if name == "per_layer_token_embd.weight"
+                || !tensor_belongs_to_stage(&name, &range)
+                || (!range.is_head() && has_output_weight && is_token_embedding(&name))
+            {
+                continue;
+            }
+            let (info, bytes) = content
+                .read_tensor_bytes(file, &name)
+                .with_context(|| format!("Failed to read Qwen4 tensor: {name}"))?;
+            match info.dtype.candle_dtype() {
+                Some(dtype) => {
+                    let load_device = if tensor_loads_on_cpu(
+                        &metadata.architecture,
+                        &name,
+                        dtype,
+                        device.is_metal(),
+                    ) {
+                        &Device::Cpu
+                    } else {
+                        device
+                    };
+                    let tensor = gguf_file_qtensor(dtype, &bytes, info.shape.clone(), load_device)
+                        .with_context(|| format!("Failed to load Qwen4 tensor: {name}"))?;
+                    tensors.insert(name, Arc::new(tensor));
+                }
+                None => {
+                    let len = bytes.len();
+                    let raw = RawTensor::new(
+                        info.shape.clone(),
+                        info.dtype,
+                        candle_core::Tensor::from_vec(bytes, len, &Device::Cpu)?,
+                    )?;
+                    raw_tensors.insert(name, Arc::new(raw));
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        "Loaded {} tensors ({} raw, lazy PLE={}) for layers [{}, {}) (arch: {}, {} total layers)",
+        tensors.len(),
+        raw_tensors.len(),
+        raw_source.is_some(),
+        range.start,
+        range.end,
+        metadata.architecture,
+        metadata.num_layers,
+    );
+
+    Ok(StageTensors {
+        range,
+        metadata,
+        tensors,
+        raw_tensors,
+        raw_source,
+        device: device.clone(),
+    })
+}
+
+/// Streaming per-layer GGUF reader for Qwen4 (`qwen4exp`).
+///
+/// Reads global tensors first and then one decoder layer at a time so the
+/// 34+ GB of 3D MoE expert banks never coexist in CPU heap and Metal VRAM
+/// simultaneously, while keeping `per_layer_token_embd.weight` lazily backed
+/// on disk via [`RawGgufSource`].
+pub(crate) struct Qwen4StreamingLoader {
+    shard_files: Vec<(std::fs::File, RawGgufContent)>,
+    metadata: GgufMetadata,
+    raw_source: Option<Arc<RawGgufSource>>,
+}
+
+impl Qwen4StreamingLoader {
+    pub(crate) fn open(gguf_path: &Path) -> Result<Self> {
+        let shard_paths = discover_shard_paths(gguf_path)?;
+        let mut shard_files: Vec<(std::fs::File, RawGgufContent)> =
+            Vec::with_capacity(shard_paths.len());
+        let mut aggregate_header_bytes = 0u64;
+        let mut tensor_owners = HashMap::new();
+        let mut shard_metadata = ShardMetadata::new(shard_paths.len());
+        for (shard_index, path) in shard_paths.iter().enumerate() {
+            let (mut file, stats) = open_validated_gguf(path)?;
+            let content = RawGgufContent::read(&mut file).with_context(|| {
+                format!("Failed to parse Qwen4 GGUF header: {}", path.display())
+            })?;
+            account_split_header_bytes(
+                &mut aggregate_header_bytes,
+                stats.parsed_bytes(content.tensor_data_offset),
+            )?;
+            register_shard_tensors(&mut tensor_owners, shard_index, content.tensor_infos.keys())?;
+            shard_metadata.record(shard_index, &content.metadata, content.tensor_infos.len())?;
+            shard_files.push((file, content));
+        }
+        shard_metadata.finish()?;
+
+        let metadata = parse_gguf_metadata(&shard_files[0].1.metadata)?;
+        anyhow::ensure!(
+            metadata.architecture == "qwen4exp",
+            "expected qwen4exp GGUF, got {}",
+            metadata.architecture
+        );
+        for (_, content) in &shard_files {
+            if let Some(info) = content.tensor_infos.get("token_embd.weight") {
+                validate_embedding_vocabulary(&metadata, &info.shape)?;
+            }
+        }
+        let mut raw_source = None;
+        for (file, content) in &shard_files {
+            if content
+                .tensor_infos
+                .contains_key("per_layer_token_embd.weight")
+            {
+                let cloned = file
+                    .try_clone()
+                    .context("failed to clone Qwen4 GGUF descriptor for lazy PLE reads")?;
+                raw_source = Some(Arc::new(RawGgufSource::new(cloned)?));
+                break;
+            }
+        }
+        Ok(Self {
+            shard_files,
+            metadata,
+            raw_source,
+        })
+    }
+
+    pub(crate) fn metadata(&self) -> &GgufMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn raw_source(&self) -> Option<Arc<RawGgufSource>> {
+        self.raw_source.clone()
+    }
+
+    pub(crate) fn load_global(
+        &mut self,
+        device: &Device,
+    ) -> Result<HashMap<String, Arc<candle_core::quantized::QTensor>>> {
+        self.load_matching(device, |name| !name.starts_with("blk."))
+    }
+
+    pub(crate) fn load_layer(
+        &mut self,
+        layer_idx: usize,
+        device: &Device,
+    ) -> Result<HashMap<String, Arc<candle_core::quantized::QTensor>>> {
+        let prefix = format!("blk.{layer_idx}.");
+        self.load_matching(device, |name| name.starts_with(&prefix))
+    }
+
+    fn load_matching(
+        &mut self,
+        device: &Device,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<HashMap<String, Arc<candle_core::quantized::QTensor>>> {
+        let mut tensors = HashMap::new();
+        for (file, content) in &mut self.shard_files {
+            let mut names = content
+                .tensor_infos
+                .iter()
+                .filter(|(name, _)| *name != "per_layer_token_embd.weight" && predicate(name))
+                .map(|(name, info)| (info.offset, name.clone()))
+                .collect::<Vec<_>>();
+            names.sort();
+            for (_, name) in names {
+                let (info, bytes) = content
+                    .read_tensor_bytes(file, &name)
+                    .with_context(|| format!("Failed to read Qwen4 tensor: {name}"))?;
+                let dtype = info.dtype.candle_dtype().with_context(|| {
+                    format!(
+                        "Unsupported raw Qwen4 tensor dtype {:?} for {name}",
+                        info.dtype
+                    )
+                })?;
+                let load_on_cpu =
+                    tensor_loads_on_cpu(
+                        &self.metadata.architecture,
+                        &name,
+                        dtype,
+                        device.is_metal(),
+                    ) || (device.is_metal() && dtype == GgmlDType::BF16 && info.shape.len() == 2);
+                let load_device = if load_on_cpu { &Device::Cpu } else { device };
+                let tensor = gguf_file_qtensor(dtype, &bytes, info.shape.clone(), load_device)
+                    .with_context(|| format!("Failed to load Qwen4 tensor: {name}"))?;
+                tensors.insert(name, Arc::new(tensor));
+            }
+        }
+        Ok(tensors)
+    }
 }
 
 fn gguf_file_qtensor(
@@ -4169,12 +4773,18 @@ pub fn estimate_stage_memory_profile(
             &content.metadata,
             content.tensor_infos.len() + content.raw_only.len(),
         )?;
-        account_raw_only_tensors(&content.raw_only, device, &mut profile)?;
+        account_raw_only_tensors(&architecture, &content.raw_only, device, &mut profile)?;
 
         if let Some(info) = content.tensor_infos.get("token_embd.weight") {
             validate_embedding_vocabulary(&metadata, info.shape.dims())?;
         }
         for (name, info) in content.tensor_infos.iter() {
+            if architecture == "qwen4exp" && name == "per_layer_token_embd.weight" {
+                // Lazy disk-backed PLE table: charge only the bounded host read buffer.
+                profile.common_cpu_transient_bytes =
+                    profile.common_cpu_transient_bytes.max(1024 * 1024);
+                continue;
+            }
             has_output_weight |= name == "output.weight";
             let elem_count = info.shape.elem_count();
             let block_size = info.ggml_dtype.block_size();
@@ -4311,6 +4921,7 @@ pub fn estimate_stage_memory_profile(
                 || name == "output.weight"
                 || name.starts_with("output_norm.")
                 || name.starts_with("output.")
+                || name.starts_with("output_hc_")
             {
                 profile.output_gpu_bytes = profile
                     .output_gpu_bytes
@@ -8028,16 +8639,20 @@ mod tests {
             layer_cpu_transient_bytes: vec![0; 2],
             ..StageMemoryProfile::default()
         };
-        account_raw_only_tensors(&banks, &Device::Cpu, &mut cpu).unwrap();
+        account_raw_only_tensors("inkling2_loop", &banks, &Device::Cpu, &mut cpu).unwrap();
         // Without an accelerator every bank stays in host memory.
         assert_eq!(cpu.layer_gpu_bytes, vec![0, 0]);
         assert_eq!(cpu.layer_cpu_bytes, vec![1000, 320]);
         assert_eq!(cpu.layer_cpu_transient_bytes, vec![1000, 300]);
 
         let outside = [raw("token_embd.weight", 8, DeepSeek4DType::NVFP4)];
-        assert!(account_raw_only_tensors(&outside, &Device::Cpu, &mut cpu).is_err());
+        assert!(
+            account_raw_only_tensors("inkling2_loop", &outside, &Device::Cpu, &mut cpu).is_err()
+        );
         let beyond = [raw("blk.2.ffn_down_exps.weight", 8, DeepSeek4DType::NVFP4)];
-        assert!(account_raw_only_tensors(&beyond, &Device::Cpu, &mut cpu).is_err());
+        assert!(
+            account_raw_only_tensors("inkling2_loop", &beyond, &Device::Cpu, &mut cpu).is_err()
+        );
     }
 
     /// The official Inkling 2 Mini NVFP4 GGUF must pass the memory
@@ -8863,6 +9478,7 @@ mod tests {
             swiglu_clamp_exp: Vec::new(),
             swiglu_clamp_shexp: Vec::new(),
             inkling2_loop: None,
+            qwen4exp: None,
         }
     }
 
@@ -9547,6 +10163,149 @@ mod tests {
             let (file, _) = sparse(&maya_metadata(false), &[(name, &shape, 0, 0)]);
             assert!(load_stage_tensors(file.path(), LayerRange::solo(40), &device).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4exp_metadata_and_lazy_ple_memory_profile() -> Result<()> {
+        use candle_core::{
+            DType, Tensor,
+            quantized::{
+                GgmlDType, QTensor,
+                gguf_file::{self, Value},
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("qwen4exp-meta.gguf");
+        let mult_hi: u64 = 35_184_372_088_823; // 45-bit prime (> u32::MAX)
+        let compress_ratios: Vec<Value> = (0..40)
+            .map(|i| Value::U32(if (i + 1) % 4 == 0 { 4 } else { 0 }))
+            .collect();
+        let metadata = vec![
+            ("general.architecture", Value::String("qwen4exp".into())),
+            ("qwen4exp.block_count", Value::U32(41)),
+            ("qwen4exp.nextn_predict_layers", Value::U32(1)),
+            ("qwen4exp.embedding_length", Value::U32(2048)),
+            ("qwen4exp.context_length", Value::U32(1_048_576)),
+            ("qwen4exp.attention.head_count", Value::U32(16)),
+            ("qwen4exp.attention.head_count_kv", Value::U32(4)),
+            ("qwen4exp.attention.key_length", Value::U32(256)),
+            ("qwen4exp.attention.value_length", Value::U32(256)),
+            (
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                Value::F32(1e-6),
+            ),
+            ("qwen4exp.full_attention_interval", Value::U32(4)),
+            ("qwen4exp.rope.dimension_count", Value::U32(64)),
+            ("qwen4exp.rope.freq_base", Value::F32(10_000_000.0)),
+            (
+                "qwen4exp.rope.dimension_sections",
+                Value::Array(vec![
+                    Value::I32(11),
+                    Value::I32(11),
+                    Value::I32(10),
+                    Value::I32(0),
+                ]),
+            ),
+            ("qwen4exp.expert_count", Value::U32(256)),
+            ("qwen4exp.expert_used_count", Value::U32(8)),
+            ("qwen4exp.expert_feed_forward_length", Value::U32(512)),
+            (
+                "qwen4exp.expert_shared_feed_forward_length",
+                Value::U32(512),
+            ),
+            ("qwen4exp.ssm.conv_kernel", Value::U32(4)),
+            ("qwen4exp.ssm.state_size", Value::U32(128)),
+            ("qwen4exp.ssm.group_count", Value::U32(16)),
+            ("qwen4exp.ssm.time_step_rank", Value::U32(32)),
+            ("qwen4exp.ssm.inner_size", Value::U32(4096)),
+            ("qwen4exp.hyper_connection.count", Value::U32(4)),
+            ("qwen4exp.hyper_connection.low_rank", Value::U32(256)),
+            ("qwen4exp.attention.indexer.head_count", Value::U32(8)),
+            ("qwen4exp.attention.indexer.key_length", Value::U32(128)),
+            ("qwen4exp.attention.indexer.top_k", Value::U32(2048)),
+            (
+                "qwen4exp.attention.compress_ratios",
+                Value::Array(compress_ratios),
+            ),
+            ("qwen4exp.embedding_length_per_layer_input", Value::U32(128)),
+            ("qwen4exp.ple.layers", Value::Array(vec![Value::U32(1)])),
+            ("qwen4exp.ple.ngram_size", Value::U32(3)),
+            ("qwen4exp.ple.heads_per_ngram", Value::U32(8)),
+            ("qwen4exp.ple.conv_kernel", Value::U32(4)),
+            ("qwen4exp.ple.eos_token_id", Value::U32(248044)),
+            ("qwen4exp.ple.image_token_id", Value::U32(248056)),
+            (
+                "qwen4exp.ple.layer_multipliers",
+                Value::Array(vec![
+                    Value::U64(mult_hi),
+                    Value::U64(35_184_372_088_821),
+                    Value::U64(35_184_372_088_799),
+                ]),
+            ),
+            (
+                "qwen4exp.ple.head_offsets",
+                Value::Array((0..16).map(|i| Value::U64(i * 64)).collect()),
+            ),
+            (
+                "qwen4exp.ple.head_vocab_sizes",
+                Value::Array((0..16).map(|_| Value::U64(64)).collect()),
+            ),
+            (
+                "tokenizer.ggml.tokens",
+                Value::Array((0..16).map(|i| Value::String(format!("tok{i}"))).collect()),
+            ),
+        ];
+        let meta_refs: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (*k, v)).collect();
+        let emb = QTensor::quantize(
+            &Tensor::zeros((16, 2048), DType::F32, &Device::Cpu)?,
+            GgmlDType::F32,
+        )?;
+        // Large PLE table (4 MiB) that must stay lazy on disk and NOT bloat resident memory.
+        let ple = QTensor::quantize(
+            &Tensor::zeros((1024, 1024), DType::F32, &Device::Cpu)?,
+            GgmlDType::F32,
+        )?;
+        let out_norm = QTensor::quantize(
+            &Tensor::ones(2048, DType::F32, &Device::Cpu)?,
+            GgmlDType::F32,
+        )?;
+        let mut f = std::fs::File::create(&path)?;
+        gguf_file::write(
+            &mut f,
+            &meta_refs,
+            &[
+                ("token_embd.weight", &emb),
+                ("per_layer_token_embd.weight", &ple),
+                ("output_norm.weight", &out_norm),
+            ],
+        )?;
+        drop(f);
+
+        let parsed = read_gguf_metadata(&path)?;
+        assert_eq!(parsed.architecture, "qwen4exp");
+        assert_eq!(
+            parsed.num_layers, 40,
+            "nextn_predict_layers must be subtracted"
+        );
+        assert_eq!(parsed.kv_bytes_per_token(0, 40), 46_080);
+        let q4 = parsed.qwen4exp.as_ref().expect("qwen4exp metadata");
+        assert_eq!(q4.hc_count, 4);
+        assert_eq!(q4.hc_low_rank, 256);
+        assert_eq!(q4.indexer_kpool, 4);
+        let ple_meta = q4.ple.as_ref().expect("ple metadata");
+        assert_eq!(ple_meta.layer_multipliers[0], mult_hi);
+        assert_eq!(ple_meta.num_heads(), 16);
+        assert_eq!(ple_meta.embed_dim(), 2048);
+
+        let profile = estimate_stage_memory_profile(&path, "qwen4-test", 40, &Device::Cpu)?;
+        let (gpu_bytes, cpu_bytes, _) = profile.stage_memory_components(0, 40, 40).unwrap();
+        let total_resident = gpu_bytes + cpu_bytes;
+        let ple_bytes = 1024u64 * 1024 * 4;
+        assert!(
+            total_resident < ple_bytes,
+            "lazy disk PLE ({ple_bytes} B) must not be charged as resident RAM ({total_resident} B)"
+        );
         Ok(())
     }
 }
