@@ -2,7 +2,7 @@
 //!
 //! cargo run --release --example generate_text -- MODEL.gguf cpu|metal PROMPT [MAX_TOKENS] [PREFILL_CHUNK]
 //!
-//! PROMPT is encoded as given, so it may spell the model's control tokens
+//! PROMPT is encoded as given (`@FILE` reads it from a file), so it may spell the model's control tokens
 //! (its chat format) directly; no chat template is applied. Decoding stops at
 //! the tokenizer's stop IDs or after MAX_TOKENS (default 64). The output is
 //! printed with control tokens, followed by prefill and decode timing.
@@ -21,6 +21,13 @@ fn main() -> Result<()> {
     let path = std::path::PathBuf::from(args.next().context("missing MODEL.gguf")?);
     let backend = args.next().context("missing backend: cpu or metal")?;
     let prompt = args.next().context("missing PROMPT")?;
+    // `@FILE` takes the prompt from that file, for prompts too long or too
+    // multi-line for a command line.
+    let prompt = match prompt.strip_prefix('@') {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("could not read the prompt file {file}"))?,
+        None => prompt,
+    };
     let max_tokens = args
         .next()
         .map_or(Ok(64), |v| v.parse())

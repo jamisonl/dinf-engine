@@ -21,11 +21,11 @@ use candle_core::{DType, Device, Tensor};
 
 use super::dspark::{DraftProposal, DraftSampling};
 use super::qwen4exp::{
-    HcMixModule, ImRopeConfig, QsaAttentionBlock, QsaLayerCache, Qwen4Linear, Qwen4MoeFfn,
-    grouped_rms_norm, hc_combine, hc_combine_and_norm, load_f32_tensor, load_qmatmul,
+    HcMixModule, ImRopeConfig, QsaAttentionBlock, QsaExportedTensors, QsaLayerCache, Qwen4Linear,
+    Qwen4MoeFfn, grouped_rms_norm, hc_combine, hc_combine_and_norm, load_f32_tensor, load_qmatmul,
     resolve_axis_positions, rms_norm_f32,
 };
-use super::{ModelArchitecture, copy_persistent_tensor};
+use super::{ModelArchitecture, MropePositionIds, copy_persistent_tensor};
 use crate::gguf_loader::parse_gguf_metadata;
 
 /// Default speculative block size: 1 anchor + 3 drafted tokens
@@ -69,10 +69,12 @@ fn find_mtp_block_index(content: &gguf_file::Content) -> Result<usize> {
 }
 
 /// Cached step-0 MTP QSA state from the most recent `draft_with_sampling` call,
-/// reusable directly by `inject` at the matching `start_pos` without recomputing
-/// row 0 `(emb(anchor), pending_h)`.
+/// reusable directly by `inject` at the matching `(start_pos, anchor, step0_pos)`
+/// without recomputing row 0 `(emb(anchor), pending_h)`.
 struct MtpStep0Reuse {
     start_pos: usize,
+    anchor: u32,
+    step0_pos: [u32; 3],
     qsa: Option<QsaLayerCache>,
 }
 
@@ -84,6 +86,9 @@ pub(crate) struct Qwen4MtpCache {
     /// Last committed trunk wide residual `[1, hc * hidden]` at position
     /// `target_position - 1`, waiting to be paired with token `target_position`.
     pending_h: Option<Tensor>,
+    /// 3-axis M-RoPE coordinates of `pending_h` (at target logical position
+    /// `target_position - 1`).
+    pending_pos: Option<[u32; 3]>,
     /// Next target token position expected by `inject` / `draft`.
     target_position: usize,
     /// Optional step-0 QSA cache captured during `draft_with_sampling` at
@@ -96,6 +101,7 @@ impl Clone for Qwen4MtpCache {
         Self {
             qsa: self.qsa.as_ref().map(QsaLayerCache::checkpoint),
             pending_h: self.pending_h.clone(),
+            pending_pos: self.pending_pos,
             target_position: self.target_position,
             step0_reuse: Mutex::new(None),
         }
@@ -107,6 +113,7 @@ impl Qwen4MtpCache {
         Self {
             qsa: None,
             pending_h: None,
+            pending_pos: None,
             target_position: 0,
             step0_reuse: Mutex::new(None),
         }
@@ -120,6 +127,7 @@ impl Qwen4MtpCache {
                 .as_ref()
                 .map(copy_persistent_tensor)
                 .transpose()?,
+            pending_pos: self.pending_pos,
             target_position: self.target_position,
             step0_reuse: Mutex::new(None),
         })
@@ -137,7 +145,14 @@ impl Qwen4MtpCache {
     pub(crate) fn clear(&mut self) {
         self.qsa = None;
         self.pending_h = None;
+        self.pending_pos = None;
         self.target_position = 0;
+        if let Ok(mut slot) = self.step0_reuse.lock() {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn clear_pending_reuse(&mut self) {
         if let Ok(mut slot) = self.step0_reuse.lock() {
             *slot = None;
         }
@@ -145,6 +160,66 @@ impl Qwen4MtpCache {
 
     pub(crate) fn next_position(&self) -> usize {
         self.target_position
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qsa_k_tensor_id(&self) -> Option<candle_core::TensorId> {
+        self.qsa.as_ref().map(QsaLayerCache::kv_k_id)
+    }
+
+    pub(crate) fn export_tensors(
+        &self,
+    ) -> Result<(usize, Option<QsaExportedTensors>, Option<Tensor>)> {
+        let qsa = self
+            .qsa
+            .as_ref()
+            .map(QsaLayerCache::export_disk_tensors)
+            .transpose()?;
+        Ok((self.target_position, qsa, self.pending_h.clone()))
+    }
+
+    pub(crate) fn import_tensors(
+        position: usize,
+        qsa: Option<QsaExportedTensors>,
+        pending_h: Option<Tensor>,
+    ) -> Result<Self> {
+        let qsa = match qsa {
+            Some(exported) => {
+                let restored = QsaLayerCache::import_disk_tensors(
+                    exported.kpool,
+                    exported.kv.0,
+                    exported.kv.1,
+                    exported.idx_pooled_k,
+                    exported.idx_tail_k,
+                )?;
+                let expected = position.saturating_sub(1);
+                anyhow::ensure!(
+                    restored.len() == expected,
+                    "Qwen4 MTP disk restore KV len {} != expected {expected}",
+                    restored.len()
+                );
+                Some(restored)
+            }
+            None => None,
+        };
+        let pending_h = pending_h
+            .as_ref()
+            .map(copy_persistent_tensor)
+            .transpose()?;
+        let pending_pos = if position > 0 {
+            let p = u32::try_from(position - 1)
+                .context("Qwen4 MTP disk restore position exceeds u32")?;
+            Some([p, p, p])
+        } else {
+            None
+        };
+        Ok(Self {
+            qsa,
+            pending_h,
+            pending_pos,
+            target_position: position,
+            step0_reuse: Mutex::new(None),
+        })
     }
 }
 
@@ -357,8 +432,8 @@ impl Qwen4MtpDraft {
         Qwen4MtpCache::new()
     }
 
-    /// Run the single MTP QSA+MoE block on `T` `(tok_embd, h)` pairs at MTP
-    /// positions `mtp_start_pos .. mtp_start_pos + T`.
+    /// Run the single MTP QSA+MoE block on `T` `(tok_embd, h)` pairs at the
+    /// caller-supplied 3-axis M-RoPE positions `axis_positions`.
     ///
     /// Returns `(next_h [T, hc * hidden], optional head_mixed [T, hidden])`.
     fn run_block(
@@ -366,15 +441,18 @@ impl Qwen4MtpDraft {
         qsa_cache: &mut Option<QsaLayerCache>,
         tok_embd: &Tensor, // [T, hidden]
         h: &Tensor,        // [T, hc * hidden]
-        mtp_start_pos: usize,
+        axis_positions: &[[u32; 3]],
         compute_head: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let (t, hidden) = tok_embd.dims2()?;
         anyhow::ensure!(
-            hidden == self.hidden_dim && h.dims2()? == (t, self.hc_count * self.hidden_dim),
-            "Qwen4 MTP input shape mismatch: embd={:?}, h={:?}",
+            hidden == self.hidden_dim
+                && h.dims2()? == (t, self.hc_count * self.hidden_dim)
+                && axis_positions.len() == t,
+            "Qwen4 MTP input shape mismatch: embd={:?}, h={:?}, positions={}",
             tok_embd.dims(),
-            h.dims()
+            h.dims(),
+            axis_positions.len()
         );
 
         let h_3d = h.reshape((t, self.hc_count, self.hidden_dim))?;
@@ -392,18 +470,17 @@ impl Qwen4MtpDraft {
             .forward(&eh_cat)?
             .reshape((t, self.hc_count, self.hidden_dim))?;
 
-        let axis_positions = resolve_axis_positions(mtp_start_pos, t, None)?;
         let (attn_in, attn_inj) = self.hc_attn.forward(&res_hc)?;
         let attn_inj = attn_inj.context("MTP missing HC attention inject weights")?;
         let attn_out = self
             .attn
-            .forward(&attn_in, qsa_cache, &axis_positions, None, false)?;
+            .forward(&attn_in, qsa_cache, axis_positions, None, None, false)?;
         let (res_after_attn, ffn_xn) =
             hc_combine_and_norm(&res_hc, &attn_out, &attn_inj, &self.hc_ffn)?;
 
         let (ffn_in, ffn_inj) = self.hc_ffn.forward_normed(&ffn_xn)?;
         let ffn_inj = ffn_inj.context("MTP missing HC FFN inject weights")?;
-        let ffn_out = self.ffn.forward(&ffn_in)?;
+        let ffn_out = self.ffn.forward_for_hc(&ffn_in)?;
         let (res_hc, head) = if compute_head {
             let (res_final, head_xn) =
                 hc_combine_and_norm(&res_after_attn, &ffn_out, &ffn_inj, &self.hc_head)?;
@@ -418,11 +495,13 @@ impl Qwen4MtpDraft {
     }
 
     /// Feed committed target rows `[h, inp_embd]` at `start_pos` into MTP's cache.
-    pub(crate) fn inject(
+    pub(crate) fn inject_with_anchor(
         &self,
         cache: &mut Qwen4MtpCache,
         features: &[Tensor],
         start_pos: usize,
+        expected_anchor: Option<u32>,
+        positions: Option<&MropePositionIds>,
     ) -> Result<()> {
         anyhow::ensure!(
             features.len() == 2,
@@ -441,6 +520,7 @@ impl Qwen4MtpDraft {
             t > 0 && e.dim(0)? == t,
             "Qwen4 MTP inject empty or mismatched rows"
         );
+        let axis_positions = resolve_axis_positions(start_pos, t, positions)?;
 
         let step0_reuse = cache
             .step0_reuse
@@ -452,38 +532,56 @@ impl Qwen4MtpDraft {
             if t > 1 {
                 let e_in = e.narrow(0, 1, t - 1)?.contiguous()?;
                 let h_in = h.narrow(0, 0, t - 1)?.contiguous()?;
-                self.run_block(&mut cache.qsa, &e_in, &h_in, 0, false)?;
-            }
-        } else if let Some(reuse) = step0_reuse
-            && reuse.start_pos == start_pos
-        {
-            // Row 0 `(e[0], prev_h)` at `start_pos - 1` was already computed in
-            // step 0 of `draft_with_sampling`; adopt its QSA state directly and
-            // only advance the remaining `t - 1` accepted rows (0 work when t == 1!).
-            cache.qsa = reuse.qsa;
-            if let Some(qsa) = cache.qsa.as_mut() {
-                qsa.reset_unique_owner();
-            }
-            if t > 1 {
-                let e_rem = e.narrow(0, 1, t - 1)?.contiguous()?;
-                let h_rem = h.narrow(0, 0, t - 1)?.contiguous()?;
-                self.run_block(&mut cache.qsa, &e_rem, &h_rem, start_pos, false)?;
+                self.run_block(&mut cache.qsa, &e_in, &h_in, &axis_positions[..t - 1], false)?;
             }
         } else {
-            let prev_h = cache
-                .pending_h
-                .as_ref()
-                .context("Qwen4 MTP missing pending hidden state from previous step")?;
-            let h_in = if t == 1 {
-                prev_h.clone()
+            let prev_pos = cache.pending_pos.unwrap_or_else(|| {
+                let p = (start_pos - 1) as u32;
+                [p, p, p]
+            });
+            if let Some(reuse) = step0_reuse
+                && reuse.start_pos == start_pos
+                && expected_anchor == Some(reuse.anchor)
+                && reuse.step0_pos == prev_pos
+            {
+                // Row 0 `(e[0], prev_h)` at `prev_pos` was already computed in
+                // step 0 of `draft_with_sampling`; adopt its QSA state directly and
+                // only advance the remaining `t - 1` accepted rows (0 work when t == 1!).
+                cache.qsa = reuse.qsa;
+                if let Some(qsa) = cache.qsa.as_mut() {
+                    qsa.reset_unique_owner();
+                }
+                if t > 1 {
+                    let e_rem = e.narrow(0, 1, t - 1)?.contiguous()?;
+                    let h_rem = h.narrow(0, 0, t - 1)?.contiguous()?;
+                    self.run_block(
+                        &mut cache.qsa,
+                        &e_rem,
+                        &h_rem,
+                        &axis_positions[..t - 1],
+                        false,
+                    )?;
+                }
             } else {
-                Tensor::cat(&[prev_h, &h.narrow(0, 0, t - 1)?], 0)?.contiguous()?
-            };
-            let e_in = e.contiguous()?;
-            self.run_block(&mut cache.qsa, &e_in, &h_in, start_pos - 1, false)?;
+                let prev_h = cache
+                    .pending_h
+                    .as_ref()
+                    .context("Qwen4 MTP missing pending hidden state from previous step")?;
+                let h_in = if t == 1 {
+                    prev_h.clone()
+                } else {
+                    Tensor::cat(&[prev_h, &h.narrow(0, 0, t - 1)?], 0)?.contiguous()?
+                };
+                let e_in = e.contiguous()?;
+                let mut mtp_axes = Vec::with_capacity(t);
+                mtp_axes.push(prev_pos);
+                mtp_axes.extend_from_slice(&axis_positions[..t - 1]);
+                self.run_block(&mut cache.qsa, &e_in, &h_in, &mtp_axes, false)?;
+            }
         }
 
         cache.pending_h = Some(h.narrow(0, t - 1, 1)?.contiguous()?);
+        cache.pending_pos = Some(axis_positions[t - 1]);
         cache.target_position = start_pos + t;
         Ok(())
     }
@@ -492,6 +590,7 @@ impl Qwen4MtpDraft {
     /// dynamically trimming uncertain follow-on steps on Metal using exact
     /// top-1 softmax confidence so uncertain tokens verify cheaply (`T=2`)
     /// while high-confidence runs commit 2–3 drafted tokens per pass.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft_with_sampling(
         &self,
         cache: &Qwen4MtpCache,
@@ -500,6 +599,7 @@ impl Qwen4MtpDraft {
         block_size: usize,
         target: &dyn ModelArchitecture,
         _sampling: Option<&DraftSampling>,
+        mrope_decode_delta: Option<i64>,
     ) -> Result<DraftProposal> {
         anyhow::ensure!(
             block_size >= 2,
@@ -511,13 +611,58 @@ impl Qwen4MtpDraft {
             cache.target_position
         );
         let n_draft = block_size - 1;
+        let cache_was_unique = cache.qsa.as_ref().is_none_or(QsaLayerCache::is_unique_owner);
         let mut working_qsa = cache.qsa.as_ref().map(QsaLayerCache::checkpoint);
+        let mut step0_end: Option<usize> = None;
         let mut cur_h = cache
             .pending_h
             .as_ref()
             .context("Qwen4 MTP draft missing pending target hidden state")?
             .clone();
-        let mut mtp_pos = start_pos - 1;
+
+        // Build per-step 3-axis M-RoPE positions:
+        // - step 0 pairs `(emb(anchor), h[start_pos - 1])` at `cache.pending_pos`
+        // - step s >= 1 pairs `(emb(draft_{s-1}), h[start_pos + s - 1])` at
+        //   target decode position `(start_pos + s - 1) + mrope_decode_delta`.
+        let delta = mrope_decode_delta.unwrap_or(0);
+        let step_axis = |step: usize| -> Result<[u32; 3]> {
+            if step == 0
+                && let Some(pos) = cache.pending_pos
+            {
+                return Ok(pos);
+            }
+            let logical = start_pos
+                .checked_add(step)
+                .and_then(|v| v.checked_sub(1))
+                .context("Qwen4 MTP draft position underflow/overflow")?;
+            let shifted = i64::try_from(logical)
+                .map_err(|_| anyhow::anyhow!("Qwen4 MTP position exceeds i64"))?
+                .checked_add(delta)
+                .context("Qwen4 MTP M-RoPE position overflow")?;
+            anyhow::ensure!(shifted >= 0, "Qwen4 MTP M-RoPE position became negative");
+            let p = u32::try_from(shifted)
+                .map_err(|_| anyhow::anyhow!("Qwen4 MTP M-RoPE position exceeds u32"))?;
+            Ok([p, p, p])
+        };
+        let step0_pos = step_axis(0)?;
+
+        let finalize_step0_cow = |working_qsa: Option<QsaLayerCache>, step0_end: Option<usize>| {
+            // Drop ephemeral draft steps 1..n_draft before releasing their
+            // high-water mark: when `cache.qsa` was uniquely owned beforehand,
+            // only `cache.qsa` (`0..L`) and `step0_reuse` (`0..L+1`) still share
+            // the backing, so capping `state_owner` at `L+1` keeps both
+            // protected while allowing `inject` to append `L+1..` in place even
+            // while `commit_speculative_verification` holds `draft_checkpoint`.
+            drop(working_qsa);
+            if cache_was_unique
+                && let Some(end) = step0_end
+                && let Ok(slot) = cache.step0_reuse.lock()
+                && let Some(reuse) = slot.as_ref()
+                && let Some(qsa) = reuse.qsa.as_ref()
+            {
+                qsa.reset_protected_end_if_only(2, end);
+            }
+        };
 
         // Metal fast path: GPU-side argmax+prob for adaptive confidence trimming
         // and step-0 QSA state reuse for `inject`.
@@ -536,16 +681,20 @@ impl Qwen4MtpDraft {
             let mut cum_prob = 1.0f32;
 
             for step in 0..n_draft {
+                let axis = step_axis(step)?;
                 let emb = shared.token_embedding.embedding(&cur_tok_gpu)?; // [1, hidden]
                 let (next_h, head_mixed) =
-                    self.run_block(&mut working_qsa, &emb, &cur_h, mtp_pos, true)?;
-                if step == 0
-                    && let Ok(mut slot) = cache.step0_reuse.lock()
-                {
-                    *slot = Some(MtpStep0Reuse {
-                        start_pos,
-                        qsa: working_qsa.as_ref().map(QsaLayerCache::checkpoint),
-                    });
+                    self.run_block(&mut working_qsa, &emb, &cur_h, &[axis], true)?;
+                if step == 0 {
+                    step0_end = working_qsa.as_ref().map(QsaLayerCache::kv_end);
+                    if let Ok(mut slot) = cache.step0_reuse.lock() {
+                        *slot = Some(MtpStep0Reuse {
+                            start_pos,
+                            anchor,
+                            step0_pos,
+                            qsa: working_qsa.as_ref().map(QsaLayerCache::checkpoint),
+                        });
+                    }
                 }
                 let head_mixed = head_mixed.expect("compute_head=true");
                 let logits = shared
@@ -579,8 +728,8 @@ impl Qwen4MtpDraft {
                     cur_tok_gpu = next_tok_gpu;
                 }
                 cur_h = next_h;
-                mtp_pos += 1;
             }
+            finalize_step0_cow(working_qsa, step0_end);
             return Ok(DraftProposal {
                 tokens: proposed,
                 distributions: None,
@@ -590,16 +739,20 @@ impl Qwen4MtpDraft {
         let mut cur_tok = anchor;
         let mut proposed = Vec::with_capacity(n_draft);
         for step in 0..n_draft {
+            let axis = step_axis(step)?;
             let emb = target.speculative_embed_normed(&[cur_tok])?; // [1, hidden]
             let (next_h, head_mixed) =
-                self.run_block(&mut working_qsa, &emb, &cur_h, mtp_pos, true)?;
-            if step == 0
-                && let Ok(mut slot) = cache.step0_reuse.lock()
-            {
-                *slot = Some(MtpStep0Reuse {
-                    start_pos,
-                    qsa: working_qsa.as_ref().map(QsaLayerCache::checkpoint),
-                });
+                self.run_block(&mut working_qsa, &emb, &cur_h, &[axis], true)?;
+            if step == 0 {
+                step0_end = working_qsa.as_ref().map(QsaLayerCache::kv_end);
+                if let Ok(mut slot) = cache.step0_reuse.lock() {
+                    *slot = Some(MtpStep0Reuse {
+                        start_pos,
+                        anchor,
+                        step0_pos,
+                        qsa: working_qsa.as_ref().map(QsaLayerCache::checkpoint),
+                    });
+                }
             }
             let head_mixed = head_mixed.expect("compute_head=true");
             let logits = target
@@ -610,8 +763,8 @@ impl Qwen4MtpDraft {
             proposed.push(next_tok);
             cur_tok = next_tok;
             cur_h = next_h;
-            mtp_pos += 1;
         }
+        finalize_step0_cow(working_qsa, step0_end);
 
         Ok(DraftProposal {
             tokens: proposed,

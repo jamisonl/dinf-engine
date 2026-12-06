@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 
-use super::ModelArchitecture;
+use super::{ModelArchitecture, MropePositionIds};
 use super::dflash2::{DFlash2Cache, DFlash2Draft};
 pub(crate) use super::dspark::{DSparkCache, DSparkDraft, DraftProposal, DraftSampling};
 use super::qwen4_mtp::{Qwen4MtpCache, Qwen4MtpDraft};
@@ -168,11 +168,26 @@ impl SpeculativeDraft {
     }
 
     /// Feed committed target rows (one tensor per target feature) to the drafter.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn inject(
         &self,
         cache: &mut SpeculativeCache,
         features: &[Tensor],
         start_pos: usize,
+    ) -> Result<()> {
+        self.inject_with_anchor_and_positions(cache, features, start_pos, None, None)
+    }
+
+    /// Feed committed target rows to the drafter, optionally naming the verified
+    /// anchor token and M-RoPE positions so drafters can preserve 3D rotary
+    /// schedules and safely reuse cached step-0 state.
+    pub(crate) fn inject_with_anchor_and_positions(
+        &self,
+        cache: &mut SpeculativeCache,
+        features: &[Tensor],
+        start_pos: usize,
+        expected_anchor: Option<u32>,
+        positions: Option<&MropePositionIds>,
     ) -> Result<()> {
         match (self, cache) {
             (Self::DFlash2(draft), SpeculativeCache::DFlash2(cache)) => {
@@ -182,7 +197,7 @@ impl SpeculativeDraft {
                 draft.inject(cache, features, start_pos)
             }
             (Self::Qwen4Mtp(draft), SpeculativeCache::Qwen4Mtp(cache)) => {
-                draft.inject(cache, features, start_pos)
+                draft.inject_with_anchor(cache, features, start_pos, expected_anchor, positions)
             }
             _ => anyhow::bail!("draft cache belongs to another drafter"),
         }
@@ -198,13 +213,14 @@ impl SpeculativeDraft {
     }
 
     /// [`Self::inject`] for a `seq_len`-row pass whose `features` may hold
-    /// only the newest [`Self::retained_past`] rows.
-    pub(crate) fn inject_tail(
+    /// only the newest [`Self::retained_past`] rows, with optional M-RoPE positions.
+    pub(crate) fn inject_tail_with_positions(
         &self,
         cache: &mut SpeculativeCache,
         features: &[Tensor],
         start_pos: usize,
         seq_len: usize,
+        positions: Option<&MropePositionIds>,
     ) -> Result<()> {
         match (self, cache) {
             (Self::DFlash2(draft), SpeculativeCache::DFlash2(cache)) => {
@@ -219,7 +235,7 @@ impl SpeculativeDraft {
                         .is_none_or(|rows| rows == seq_len),
                     "this drafter needs every row of the target pass"
                 );
-                this.inject(cache, features, start_pos)
+                this.inject_with_anchor_and_positions(cache, features, start_pos, None, positions)
             }
         }
     }
@@ -234,14 +250,15 @@ impl SpeculativeDraft {
         target: &dyn ModelArchitecture,
     ) -> Result<Vec<u32>> {
         Ok(self
-            .draft_with_sampling(cache, anchor, start_pos, block_size, target, None)?
+            .draft_with_sampling_and_mrope(cache, anchor, start_pos, block_size, target, None, None)?
             .tokens)
     }
 
     /// Propose up to `block_size - 1` tokens after `anchor`, optionally
     /// sampling from the draft's sparse distribution for exact rejection
-    /// sampling verification.
-    pub(crate) fn draft_with_sampling(
+    /// sampling verification and applying any post-image M-RoPE decode delta.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_with_sampling_and_mrope(
         &self,
         cache: &SpeculativeCache,
         anchor: u32,
@@ -249,6 +266,7 @@ impl SpeculativeDraft {
         block_size: usize,
         target: &dyn ModelArchitecture,
         sampling: Option<&DraftSampling>,
+        mrope_decode_delta: Option<i64>,
     ) -> Result<DraftProposal> {
         match (self, cache) {
             (Self::DFlash2(draft), SpeculativeCache::DFlash2(cache)) => Ok(DraftProposal {
@@ -258,9 +276,16 @@ impl SpeculativeDraft {
             (Self::DSpark(draft), SpeculativeCache::DSpark(cache)) => {
                 draft.draft_with_sampling(cache, anchor, start_pos, block_size, target, sampling)
             }
-            (Self::Qwen4Mtp(draft), SpeculativeCache::Qwen4Mtp(cache)) => {
-                draft.draft_with_sampling(cache, anchor, start_pos, block_size, target, sampling)
-            }
+            (Self::Qwen4Mtp(draft), SpeculativeCache::Qwen4Mtp(cache)) => draft
+                .draft_with_sampling(
+                    cache,
+                    anchor,
+                    start_pos,
+                    block_size,
+                    target,
+                    sampling,
+                    mrope_decode_delta,
+                ),
             _ => anyhow::bail!("draft cache belongs to another drafter"),
         }
     }
@@ -298,6 +323,12 @@ impl SpeculativeCache {
             Self::DFlash2(cache) => cache.clear(),
             Self::DSpark(cache) => cache.clear(),
             Self::Qwen4Mtp(cache) => cache.clear(),
+        }
+    }
+
+    pub(crate) fn clear_pending_reuse(&mut self) {
+        if let Self::Qwen4Mtp(cache) = self {
+            cache.clear_pending_reuse();
         }
     }
 

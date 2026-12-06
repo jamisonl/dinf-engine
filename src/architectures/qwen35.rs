@@ -421,6 +421,23 @@ impl Qwen35QMatMul {
         }
     }
 
+    /// A prompt projection of `x` `[1, T, in]` with its output columns cut
+    /// into `widths`, each written as a contiguous `[1, T, width]` plane.
+    /// `None` where the grouped prompt kernel does not apply.
+    #[cfg(target_os = "macos")]
+    pub(super) fn forward_prefill_planes(
+        &self,
+        x: &Tensor,
+        widths: &[usize],
+    ) -> Result<Option<Vec<Tensor>>> {
+        match self {
+            Self::MetalTensor(matmul) => {
+                matmul.forward_prefill_planes(x, widths).map_err(Into::into)
+            }
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn supports_half_input(&self, tokens: usize) -> bool {
         match self {

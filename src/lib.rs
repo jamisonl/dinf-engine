@@ -160,6 +160,15 @@ pub(crate) fn decode_layer_boundary(layer_index: usize) {
     #[cfg(not(feature = "cuda"))]
     let _ = layer_index;
 }
+/// Name the kernel sequence of the decode step being recorded, so steps that
+/// cycle through a few sequences reuse each one's CUDA graphs.
+#[inline]
+pub(crate) fn decode_step_variant(variant: usize) {
+    #[cfg(feature = "cuda")]
+    cuda_graph::set_step_variant(variant);
+    #[cfg(not(feature = "cuda"))]
+    let _ = variant;
+}
 pub(crate) mod deepseek4_gguf;
 mod device_stages;
 /// Native image diffusion, independent of autoregressive generation sessions.
@@ -1195,6 +1204,16 @@ impl PipelineStage {
                 && Arc::strong_count(&self.kv_token_budget) == 1,
             "attach the speculative draft before target inference starts or session states are created"
         );
+        // Qwen4's MTP draft runs on CUDA, but draft verification there is not
+        // yet fused and an attached draft keeps decode steps out of CUDA
+        // graphs, so plain decode is about twice as fast. Callers that treat
+        // a failed attach as "decode without a draft" get the faster path.
+        anyhow::ensure!(
+            !(self.device.is_cuda() && self.arch.family() == "qwen4exp")
+                || self.options.speculative.attach_slower_drafts,
+            "Qwen4 MTP drafting is slower than plain decode on CUDA; set \
+             EngineOptions::speculative.attach_slower_drafts to attach it anyway"
+        );
         let draft = architectures::speculative_draft::SpeculativeDraft::from_gguf(
             gguf_path,
             &self.device,
@@ -1889,7 +1908,7 @@ impl PipelineStage {
         }
 
         if (self.preallocated_kv_cache || self.quant_config.is_some())
-            && !matches!(self.arch.family(), "deepseek41" | "glm5next")
+            && !matches!(self.arch.family(), "deepseek41" | "glm5next" | "qwen4exp")
         {
             eviction = amortized_rolling_eviction(
                 eviction,
@@ -1917,6 +1936,10 @@ impl PipelineStage {
         anyhow::ensure!(
             eviction == 0 || self.arch.family() != "glm5next",
             "GLM5-Next sparse attention pool cannot be evicted; context/cache budget exhausted"
+        );
+        anyhow::ensure!(
+            eviction == 0 || self.arch.family() != "qwen4exp",
+            "Qwen4 QSA/PLE state cannot be evicted; context/cache budget exhausted"
         );
         Ok(eviction)
     }
@@ -2811,6 +2834,16 @@ impl PipelineStage {
                 }
                 continue;
             }
+            if let Some(architectures::LayerCache::Qwen4(qwen4)) = layer {
+                match qwen4.pregrow_metal_attention(rows) {
+                    Ok(moved) => grew |= moved,
+                    Err(error) => {
+                        grow_error = Some(error);
+                        break;
+                    }
+                }
+                continue;
+            }
             if let Some(architectures::LayerCache::Attention(
                 architectures::KvCache::PreallocatedF16(dense),
             )) = layer
@@ -2936,6 +2969,10 @@ impl PipelineStage {
             .as_ref()
             .and_then(|draft| draft.retained_past())
             .filter(|_| seq_len > 1);
+        let prefill_positions = match &input {
+            StageInput::Activations { positions, .. } => positions.clone(),
+            StageInput::Tokens(_) => None,
+        };
         let (output, captures) = match self.forward_with_session_pass(
             state,
             input,
@@ -2979,7 +3016,13 @@ impl PipelineStage {
                 .speculative_cache
                 .as_mut()
                 .context("session has no DFlash cache")?;
-            draft.inject_tail(cache, &captures, start_pos, seq_len)?;
+            draft.inject_tail_with_positions(
+                cache,
+                &captures,
+                start_pos,
+                seq_len,
+                prefill_positions.as_ref(),
+            )?;
             Ok(())
         })();
         if let Err(error) = inject_result {
@@ -3032,13 +3075,14 @@ impl PipelineStage {
             .as_ref()
             .context("session has no DFlash cache")?;
         let draft_started = Instant::now();
-        let proposal = draft.draft_with_sampling(
+        let proposal = draft.draft_with_sampling_and_mrope(
             draft_cache,
             anchor,
             start_pos,
             block_size,
             self.arch.as_ref(),
             sampling,
+            state.mrope_decode_delta,
         )?;
         let draft_time = draft_started.elapsed();
         let proposed = proposal.tokens;
@@ -3097,15 +3141,24 @@ impl PipelineStage {
             Ok(result) => result,
             Err(error) => {
                 self.restore_session_checkpoint(state, checkpoint);
+                if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                    draft_cache.clear_pending_reuse();
+                }
                 return Err(error.context("DFlash target verification failed"));
             }
         };
         let StageOutput::Logits(logits) = output else {
             self.restore_session_checkpoint(state, checkpoint);
+            if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                draft_cache.clear_pending_reuse();
+            }
             anyhow::bail!("DFlash target verification returned activations");
         };
         if logits.dims() != [inputs.len(), self.vocab_size] {
             self.restore_session_checkpoint(state, checkpoint);
+            if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                draft_cache.clear_pending_reuse();
+            }
             anyhow::bail!("DFlash target verification logit shape changed");
         }
         Ok(Some(SpeculativeVerification {
@@ -3191,7 +3244,19 @@ impl PipelineStage {
                 .speculative_cache
                 .as_mut()
                 .context("session has no DFlash cache")?;
-            draft.inject(cache, &captures, start_pos)?;
+            let commit_positions = match state.mrope_decode_delta {
+                Some(delta) => Some(MropePositionIds::text_with_delta(
+                    start_pos, delta, replay_len,
+                )?),
+                None => None,
+            };
+            draft.inject_with_anchor_and_positions(
+                cache,
+                &captures,
+                start_pos,
+                verification.inputs.first().copied(),
+                commit_positions.as_ref(),
+            )?;
             draft.observe_pass_timing(proposed_tokens, pass_elapsed);
             Ok(())
         })();
@@ -3210,6 +3275,9 @@ impl PipelineStage {
         verification: SpeculativeVerification,
     ) {
         self.restore_session_checkpoint(state, verification.checkpoint);
+        if let Some(draft_cache) = state.speculative_cache.as_mut() {
+            draft_cache.clear_pending_reuse();
+        }
     }
 
     /// Drop all cache data held by a logical session.
@@ -4323,6 +4391,17 @@ impl PipelineStage {
             }
             return;
         }
+        if self.arch.family() == "qwen4exp"
+            || self
+                .cache
+                .iter()
+                .any(|c| matches!(c, Some(LayerCache::Qwen4(_))))
+        {
+            if count > 0 {
+                tracing::warn!("Qwen4 outer eviction rejected; request state preserved");
+            }
+            return;
+        }
         if let Err(error) = self.try_evict_oldest(count) {
             // The public API cannot return the error. Make the documented
             // fallback true for every failure, including validation failures
@@ -4363,10 +4442,11 @@ impl PipelineStage {
             "Inkling 2 visit state cannot be evicted; start a new request within the cache budget"
         );
         anyhow::ensure!(
-            !self
-                .cache
-                .iter()
-                .any(|entry| matches!(entry, Some(LayerCache::Qwen4(_)))),
+            self.arch.family() != "qwen4exp"
+                && !self
+                    .cache
+                    .iter()
+                    .any(|entry| matches!(entry, Some(LayerCache::Qwen4(_)))),
             "Qwen4 QSA/PLE state cannot be evicted; start a new request within the cache budget"
         );
         anyhow::ensure!(

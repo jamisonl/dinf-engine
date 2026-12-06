@@ -123,6 +123,8 @@ mod qwen35_deltanet_metal;
 pub mod qwen35_vision;
 /// Qwen 3 Mixture-of-Experts decoder stage.
 pub mod qwen3moe;
+#[cfg(feature = "cuda")]
+mod qwen4_cuda;
 #[cfg(target_os = "macos")]
 mod qwen4_metal;
 /// Qwen 4 official 1-layer Multi-Token Prediction (MTP) speculative draft.
@@ -659,8 +661,13 @@ impl PreallocatedKvCache {
     /// private storage first.
     pub(crate) fn share_checkpoint(&self) -> Self {
         let protected_end = self.start.saturating_add(self.len);
-        self.state_owner
-            .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
+        if Arc::strong_count(&self.state_owner) <= 1 {
+            self.state_owner
+                .store(protected_end, std::sync::atomic::Ordering::Release);
+        } else {
+            self.state_owner
+                .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
+        }
         Self {
             k: self.k.clone(),
             v: self.v.clone(),
@@ -669,6 +676,17 @@ impl PreallocatedKvCache {
             capacity: self.capacity,
             allocation_lanes: self.allocation_lanes,
             state_owner: Arc::clone(&self.state_owner),
+        }
+    }
+
+    pub(crate) fn is_unique_owner(&self) -> bool {
+        Arc::strong_count(&self.state_owner) <= 1
+    }
+
+    pub(crate) fn reset_protected_end_if_only(&self, max_holders: usize, protected_end: usize) {
+        if Arc::strong_count(&self.state_owner) <= max_holders {
+            self.state_owner
+                .store(protected_end, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -925,9 +943,8 @@ impl PreallocatedKvCache {
         let next_v =
             Self::allocate_f16_storage((v_batch, v_heads, capacity, v_head_dim), self.v.device())?;
         if self.len > 0 {
-            let (active_k, active_v) = self.active_f16()?;
-            Self::scatter_append(&next_k, &active_k.contiguous()?, 0)?;
-            Self::scatter_append(&next_v, &active_v.contiguous()?, 0)?;
+            Self::copy_active_rows(&next_k, &self.k, self.start, self.len)?;
+            Self::copy_active_rows(&next_v, &self.v, self.start, self.len)?;
         }
         Self::scatter_append(&next_k, &k, self.len)?;
         Self::scatter_append(&next_v, &v, self.len)?;
@@ -939,12 +956,28 @@ impl PreallocatedKvCache {
         self.capacity = capacity;
         self.allocation_lanes = k_batch;
         self.state_owner = Self::new_owner();
-        // Synchronize after this rare growth/compaction so the replaced Metal
-        // private buffers release before the next attention layer grows,
-        // bounding peak copy-on-grow overlap to a single layer.
         #[cfg(target_os = "macos")]
-        if self.k.device().is_metal() {
-            self.k.device().synchronize()?;
+        self.sync_after_move_if_memory_is_tight()?;
+        Ok(())
+    }
+
+    /// After the storage moved to a new backing on Metal: wait for the GPU
+    /// when memory is tight, so the replaced private buffers release before
+    /// the next attention layer grows and the copy-on-grow overlap stays at
+    /// one layer. With room for every layer's replaced buffers the pass
+    /// keeps encoding; a wait in each attention layer of a long prompt chunk
+    /// leaves the GPU idle while the next layer is encoded.
+    #[cfg(target_os = "macos")]
+    fn sync_after_move_if_memory_is_tight(&self) -> Result<()> {
+        if let Device::Metal(metal) = self.k.device() {
+            let headroom = metal
+                .device()
+                .recommended_max_working_set_size()
+                .saturating_sub(metal.device().current_allocated_size());
+            let layer_bytes = self.k.elem_count().saturating_mul(4);
+            if headroom < layer_bytes.saturating_mul(128).max(2 * 1024 * 1024 * 1024) {
+                self.k.device().synchronize()?;
+            }
         }
         Ok(())
     }
@@ -1094,9 +1127,8 @@ impl PreallocatedKvCache {
                 self.v.device(),
             )?;
             if self.len > 0 {
-                let (active_k, active_v) = self.active_f16()?;
-                Self::scatter_append(&next_k, &active_k.contiguous()?, 0)?;
-                Self::scatter_append(&next_v, &active_v.contiguous()?, 0)?;
+                Self::copy_active_rows(&next_k, &self.k, self.start, self.len)?;
+                Self::copy_active_rows(&next_v, &self.v, self.start, self.len)?;
             }
             self.k = next_k;
             self.v = next_v;
@@ -1105,16 +1137,7 @@ impl PreallocatedKvCache {
             self.allocation_lanes = batch;
             self.state_owner = Self::new_owner();
             #[cfg(target_os = "macos")]
-            if let Device::Metal(metal) = self.k.device() {
-                let headroom = metal
-                    .device()
-                    .recommended_max_working_set_size()
-                    .saturating_sub(metal.device().current_allocated_size());
-                let layer_bytes = self.k.elem_count().saturating_mul(4);
-                if headroom < layer_bytes.saturating_mul(128).max(2 * 1024 * 1024 * 1024) {
-                    self.k.device().synchronize()?;
-                }
-            }
+            self.sync_after_move_if_memory_is_tight()?;
         }
         Ok((self.k.clone(), self.v.clone(), self.start + self.len))
     }
@@ -1180,6 +1203,27 @@ impl PreallocatedKvCache {
             .max(required)
             .checked_next_multiple_of(Self::CAPACITY_ALIGNMENT)
             .ok_or_else(|| anyhow::anyhow!("KV capacity alignment overflow"))
+    }
+
+    /// Copy rows `start..start + len` of every head of `src` to the front of
+    /// `dst` when storage grows or compacts. Each head's rows are one
+    /// contiguous run, so this is one device copy per head; gathering the
+    /// active rows into a contiguous tensor first copied them twice, the
+    /// first time through the much slower strided path.
+    fn copy_active_rows(dst: &Tensor, src: &Tensor, start: usize, len: usize) -> Result<()> {
+        let (batch, heads, _, _) = src.dims4()?;
+        for lane in 0..batch {
+            for head in 0..heads {
+                let rows = src
+                    .narrow(0, lane, 1)?
+                    .narrow(1, head, 1)?
+                    .narrow(2, start, len)?;
+                dst.narrow(0, lane, 1)?
+                    .narrow(1, head, 1)?
+                    .slice_set(&rows, 2, 0)?;
+            }
+        }
+        Ok(())
     }
 
     fn scatter_append(dst: &Tensor, src: &Tensor, start: usize) -> Result<()> {
@@ -1315,6 +1359,7 @@ pub(crate) fn attention_append_moves_storage(cache: &[Option<LayerCache>], rows:
                 && (dense.start.saturating_add(dense.len).saturating_add(rows) > dense.capacity
                     || dense.would_detach_for_write(dense.start.saturating_add(dense.len)))
         }
+        LayerCache::Qwen4(qwen4) => qwen4.attention_append_moves_metal(rows),
         _ => false,
     })
 }

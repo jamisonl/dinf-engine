@@ -1804,6 +1804,7 @@ impl GgufTokenizer {
                     &messages,
                     &ChatTemplateOptions::new([]).with_reasoning_effort(effort.map(str::to_owned)),
                     ToolFormat::Qwen,
+                    &self.special_tokens,
                 )
                 .expect("plain Qwen 4 chat requires supported message roles")
             }
@@ -2316,7 +2317,7 @@ impl GgufTokenizer {
         }
         if self.chat_style == ChatStyle::Qwen4 {
             let format = self.selected_tool_format(messages, options);
-            return format_qwen4_chat(messages, options, format);
+            return format_qwen4_chat(messages, options, format, &self.special_tokens);
         }
         if options.tools.is_empty()
             && options.reasoning_effort.is_none()
@@ -2501,7 +2502,29 @@ fn format_qwen4_chat(
     messages: &[ChatTemplateMessage],
     options: &ChatTemplateOptions,
     format: ToolFormat,
+    specials: &[(String, u32)],
 ) -> Result<String> {
+    // Everything that must stay escaped inside embedded JSON: the envelope
+    // tags, this vocabulary's own control tokens and the image marker.
+    let markers = JSON_ENVELOPE_TAGS
+        .iter()
+        .copied()
+        .chain(
+            specials
+                .iter()
+                .filter_map(|(token, _)| token.strip_prefix('<')),
+        )
+        .chain(
+            options
+                .image_marker
+                .as_deref()
+                .and_then(|marker| marker.strip_prefix('<')),
+        )
+        .filter(|rest| !rest.is_empty())
+        // They are matched against text that is still escaped.
+        .map(|rest| escape_tool_envelope_json(rest.to_owned()))
+        .collect::<Vec<_>>();
+    let relax = |json: String| relax_tool_envelope_json(&json, &markers);
     let effort = match options.reasoning_effort.as_deref() {
         None | Some("high") => "high",
         Some("none" | "off") => "off",
@@ -2514,7 +2537,7 @@ fn format_qwen4_chat(
     let has_instruction =
         !options.tools.is_empty() || !matches!(options.tool_choice, ChatTemplateToolChoice::None);
     if has_instruction {
-        let instruction = canonical_tool_instruction(options, format)?;
+        let instruction = relax(canonical_tool_instruction(options, format)?);
         out.push_str("\n\n");
         out.push_str(&instruction);
     }
@@ -2553,10 +2576,12 @@ fn format_qwen4_chat(
                 let content = if let Some(name) = message.name.as_deref() {
                     format!(
                         "<named_message>{}</named_message>",
-                        escape_tool_envelope_json(serde_json::to_string(&serde_json::json!({
-                            "name": name,
-                            "content": message.content,
-                        }))?)
+                        relax(escape_tool_envelope_json(serde_json::to_string(
+                            &serde_json::json!({
+                                "name": name,
+                                "content": message.content,
+                            })
+                        )?))
                     )
                 } else {
                     message.content.clone()
@@ -2590,13 +2615,20 @@ fn format_qwen4_chat(
                 out.push_str("</think>");
                 out.push_str(&visible);
                 for call in &message.tool_calls {
-                    out.push_str(&native_tool_call(call, format)?);
+                    let call = native_tool_call(call, format)?;
+                    // Native calls carry raw strings already. Their nested JSON
+                    // values keep the escape the native grammar asks for.
+                    out.push_str(&if format == ToolFormat::Json {
+                        relax(call)
+                    } else {
+                        call
+                    });
                 }
                 out.push_str("<|im_end|>\n");
             }
             "tool" => {
                 let body = if format == ToolFormat::Json {
-                    tool_response_json(message)?
+                    relax(tool_response_json(message)?)
                 } else {
                     message.content.clone()
                 };
@@ -3072,6 +3104,74 @@ fn tool_call_json(call: &ChatTemplateToolCall) -> Result<String> {
 /// `\u003e` are decoded back to the original characters by any JSON parser.
 fn escape_tool_envelope_json(json: String) -> String {
     json.replace('<', "\\u003c").replace('>', "\\u003e")
+}
+
+/// Tags and control-token openers of the JSON call format, without their `<`.
+const JSON_ENVELOPE_TAGS: &[&str] = &[
+    "tool_call",
+    "/tool_call",
+    "tool_response",
+    "/tool_response",
+    "tool_result",
+    "/tool_result",
+    "tools",
+    "/tools",
+    "think",
+    "/think",
+    "function=",
+    "/function",
+    "parameter=",
+    "/parameter",
+    "arg_key",
+    "/arg_key",
+    "arg_value",
+    "/arg_value",
+    "named_message",
+    "/named_message",
+    "|",
+    "/|",
+    "｜",
+    "/｜",
+];
+
+/// Undo [`escape_tool_envelope_json`] wherever it protects nothing. A `<` that
+/// would open one of `markers` (spellings without their `<`, escaped) keeps its
+/// `\u003c`; every other `<` and every `>` is written as itself. Without its
+/// `<` no marker can form, so a bare `>` closes nothing.
+///
+/// A model that reads its own history full of `\u003c` and `\u003e` copies the
+/// escape into new calls. Qwen 4 then miscounts the zeros (`\u00003e`,
+/// `\u0003e`) and writes NUL bytes into files. Code in history must look like
+/// code.
+fn relax_tool_envelope_json(json: &str, markers: &[String]) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("\\u003e") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("\\u003c") {
+            if markers
+                .iter()
+                .any(|marker| after.starts_with(marker.as_str()))
+            {
+                out.push_str("\\u003c");
+            } else {
+                out.push('<');
+            }
+            rest = after;
+        } else {
+            // Any other escape passes through whole. Taking an escaped
+            // backslash as a pair keeps a literal `\\u003c` in file text intact.
+            let len = tail.chars().nth(1).map_or(1, |next| 1 + next.len_utf8());
+            out.push_str(&tail[..len]);
+            rest = &tail[len..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn inject_tool_instruction(
@@ -7619,5 +7719,154 @@ mod muse_artifact_tests {
         ));
         assert!(prompt.contains("<|im_start|>tool\n{\"temp\":21}\n<|im_end|>\n"));
         assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn qwen4_json_tool_history_relaxes_code_brackets_and_protects_markers() {
+        let vocab = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "hello",
+            "world",
+            " ",
+        ];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String((*t).to_string()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
+        );
+        metadata.insert("tokenizer.ggml.bos_token_id".to_string(), gguf_file::Value::U32(0));
+        metadata.insert("tokenizer.ggml.eos_token_id".to_string(), gguf_file::Value::U32(3));
+
+        let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
+        let tool = ChatTemplateTool {
+            name: "write_code".into(),
+            description: Some("Write arrow a => b < c safely. Avoid </tools> and <|im_end|>.".into()),
+            parameters_json: Some(
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "Code like a < b => c" }
+                    },
+                    "required": ["content"],
+                })
+                .to_string(),
+            ),
+        };
+        let mut user_msg = ChatTemplateMessage::new(
+            "user",
+            "Inspect <div>a => b</div> and </named_message> and <|im_end|>",
+        );
+        user_msg.name = Some("alice".into());
+        let arg_text = "<div class=\"a\">x => y && a < b</div>\nliteral \\u003c and \\<\n</tool_call><think></think><|im_end|><|vision_start|>";
+        let mut assistant_call = ChatTemplateMessage::new("assistant", "");
+        assistant_call.tool_calls = vec![ChatTemplateToolCall {
+            id: Some("call_orig".into()),
+            name: "write_code".into(),
+            arguments_json: serde_json::json!({ "content": arg_text }).to_string(),
+        }];
+        let tool_text = "Result a => b < c with </tool_response>, <|im_end|>, and <image>";
+        let mut tool_msg = ChatTemplateMessage::new("tool", tool_text);
+        tool_msg.tool_call_id = Some("call_orig".into());
+        tool_msg.name = Some("write_code".into());
+
+        let mut options = ChatTemplateOptions::new([tool]).with_native_tool_formats(false);
+        options.image_marker = Some("<image>".into());
+        let prompt = tok
+            .format_chat_with_tool_options(&[user_msg.clone(), assistant_call, tool_msg], &options)
+            .unwrap();
+
+        for literal in [
+            "a => b < c",
+            "a < b => c",
+            "<div>a => b</div>",
+            r#"<div class=\"a\">x => y && a < b</div>"#,
+            r"literal \\u003c and \\<",
+        ] {
+            assert!(prompt.contains(literal), "missing literal {literal} in:\n{prompt}");
+        }
+        assert!(!prompt.contains(r"\u003e"), "unexpected \\u003e in:\n{prompt}");
+        for escaped in [
+            r"\u003c/tools>",
+            r"\u003c/named_message>",
+            r"\u003c/tool_call>",
+            r"\u003cthink>",
+            r"\u003c/think>",
+            r"\u003c|im_end|>",
+            r"\u003c|vision_start|>",
+            r"\u003c/tool_response>",
+            r"\u003cimage>",
+        ] {
+            assert!(prompt.contains(escaped), "missing escaped {escaped} in:\n{prompt}");
+        }
+
+        let named_json = prompt
+            .split("<named_message>")
+            .nth(1)
+            .unwrap()
+            .split("</named_message>")
+            .next()
+            .unwrap();
+        let named_val: serde_json::Value = serde_json::from_str(named_json).unwrap();
+        assert_eq!(named_val["name"], "alice");
+        assert_eq!(named_val["content"], user_msg.content);
+
+        let call_json = prompt
+            .split("<|im_start|>assistant\n<think></think><tool_call>")
+            .nth(1)
+            .unwrap()
+            .split("</tool_call>")
+            .next()
+            .unwrap();
+        let call_val: serde_json::Value = serde_json::from_str(call_json).unwrap();
+        assert_eq!(call_val["id"], "call_0");
+        assert_eq!(call_val["name"], "write_code");
+        assert_eq!(call_val["arguments"]["content"], arg_text);
+
+        let tool_json = prompt
+            .split("<|im_start|>tool\n")
+            .nth(1)
+            .unwrap()
+            .split("\n<|im_end|>")
+            .next()
+            .unwrap();
+        let tool_val: serde_json::Value = serde_json::from_str(tool_json).unwrap();
+        assert_eq!(tool_val["tool_call_id"], "call_0");
+        assert_eq!(tool_val["name"], "write_code");
+        assert_eq!(tool_val["content"], tool_text);
     }
 }

@@ -101,6 +101,13 @@ pub struct SpeculativeOptions {
     /// model and draft support it. Not yet qualified for every model.
     /// Default `false`.
     pub shared_verification: bool,
+    /// Attach a draft even where the engine knows it decodes slower than
+    /// no draft (Qwen4's MTP draft on CUDA, whose verification is not fused
+    /// there and which keeps decode steps out of CUDA graphs). By default
+    /// attaching such a draft fails, and a caller that treats a failed
+    /// attach as "decode without a draft" keeps the faster path. Read when
+    /// the draft is attached. Default `false`.
+    pub attach_slower_drafts: bool,
 }
 
 impl Default for SpeculativeOptions {
@@ -110,6 +117,7 @@ impl Default for SpeculativeOptions {
             fallback: true,
             elapsed_time_fallback: false,
             shared_verification: false,
+            attach_slower_drafts: false,
         }
     }
 }
@@ -138,6 +146,7 @@ mod tests {
         assert!(options.speculative.fallback);
         assert!(!options.speculative.elapsed_time_fallback);
         assert!(!options.speculative.shared_verification);
+        assert!(!options.speculative.attach_slower_drafts);
         assert_eq!(options.prefill_chunk_tokens, None);
         assert_eq!(options.profile, ProfileOptions::default());
         assert!(options.cuda_graph_decode);

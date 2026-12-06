@@ -400,9 +400,21 @@ impl GenerationSession {
             positions.len(),
             prompt_tokens.len()
         );
+        let mut keys = Vec::with_capacity(image_spans.len());
+        let mut all_digests = !image_spans.is_empty();
+        for span in &image_spans {
+            match span.span_key()? {
+                Some(key) => keys.push(key),
+                None => {
+                    all_digests = false;
+                    break;
+                }
+            }
+        }
         let decode_delta = positions.decode_delta(prompt_tokens.len())?;
         let mut session = Self::new(stage, prompt_tokens, params, stop_ids);
         session.prompt_image_spans = image_spans;
+        session.prompt_image_keys = all_digests.then_some(keys);
         session.has_prompt_images = true;
         session.prompt_positions = Some(positions);
         session.mrope_decode_delta = Some(decode_delta);
@@ -711,20 +723,24 @@ impl GenerationSession {
         {
             if self.has_prompt_images {
                 if let Some(image_keys) = self.prompt_image_keys.as_deref()
-                    && self.prompt_positions.is_none()
-                    && self.mrope_decode_delta.is_none()
+                    && (self.mrope_decode_delta.is_none() || self.prompt_positions.is_some())
                 {
-                    if let Some((cache, logits, reused)) = stage.reuse_multimodal_prompt(
+                    if let Some((mut cache, logits, reused)) = stage.reuse_multimodal_prompt(
                         scope,
                         &self.prompt_tokens,
                         image_keys,
+                        self.prompt_positions.as_ref(),
                         self.speculative_eligible(stage),
                     )? {
+                        if reused == self.prompt_tokens.len() {
+                            cache.mrope_decode_delta = self.mrope_decode_delta;
+                        }
                         self.cache = cache;
                         self.effective_skip = reused;
                         self.reused_prompt_tokens = reused;
                         self.prune_consumed_image_spans(reused);
                         if reused == self.prompt_tokens.len() {
+                            self.prompt_positions = None;
                             let logits =
                                 logits.context("exact prompt cache hit requires logits")?;
                             let token = self.sample_logits(&logits)?;
@@ -855,12 +871,15 @@ impl GenerationSession {
             let StageOutput::Logits(logits) = output else {
                 anyhow::bail!("solo stage returned activations")
             };
-            let can_capture_text = !self.has_prompt_images && !self.cache.has_embedded_prompt;
-            let can_capture_multimodal =
-                capture_boundary && self.has_prompt_images && self.prompt_image_keys.is_some();
+            let can_capture_text = !self.has_prompt_images
+                && !self.cache.has_embedded_prompt
+                && self.mrope_decode_delta.is_none();
+            let can_capture_multimodal = capture_boundary
+                && self.has_prompt_images
+                && self.prompt_image_keys.is_some()
+                && (self.mrope_decode_delta.is_none() || self.prompt_positions.is_some());
             let will_capture = capture_boundary
                 && (can_capture_text || can_capture_multimodal)
-                && self.mrope_decode_delta.is_none()
                 && self.prompt_cache_scope.is_some();
             let will_persist_disk = !will_capture && disk_checkpoint == Some(end);
             let chunk_elapsed = if will_capture || will_persist_disk || !complete {
@@ -886,10 +905,19 @@ impl GenerationSession {
                     } else {
                         Vec::new()
                     };
-                if let Some(ticket) = stage.capture_prompt_with_images(
+                let captured_mrope = if can_capture_multimodal
+                    && let Some(positions) = self.prompt_positions.as_ref()
+                    && (!captured_images.is_empty() || !positions.is_identity_prefix(end))
+                {
+                    Some(positions.slice(0, end)?)
+                } else {
+                    None
+                };
+                if let Some(ticket) = stage.capture_prompt_with_images_and_mrope(
                     scope,
                     &self.prompt_tokens[..end],
                     &captured_images,
+                    captured_mrope,
                     self.speculative_eligible(stage),
                     &self.cache,
                     &logits,
@@ -1258,41 +1286,39 @@ impl GenerationSession {
             };
             // Sample only visited rows (including the rejection/bonus row),
             // so batching readback never consumes extra RNG draws.
-            let mut rows = if greedy.is_none() && !verification.logits.device().is_cpu() {
-                Some(
-                    verification
-                        .logits
-                        .to_dtype(DType::F32)?
-                        .to_vec2::<f32>()?
-                        .into_iter(),
-                )
+            let host = if greedy.is_none() && !verification.logits.device().is_cpu() {
+                Some(crate::sampling::HostLogits::read(&verification.logits)?)
             } else {
                 None
             };
+            let vocab = verification.logits.dim(candle_core::D::Minus1)?;
+            let mut rows = host.as_ref().map(|host| host.values().chunks_exact(vocab));
 
             for (index, proposed) in verification.proposed.iter().copied().enumerate() {
                 let (token, step_accepted) = if let Some(greedy) = greedy.as_ref() {
                     let tok = greedy[index];
                     (tok, tok == proposed)
                 } else if let Some(dists) = verification.draft_distributions.as_ref() {
+                    let owned;
                     let row = if let Some(rows) = &mut rows {
                         rows.next().context("missing verification row")?
                     } else {
-                        verification
+                        owned = verification
                             .logits
                             .get(index)?
                             .to_dtype(DType::F32)?
-                            .to_vec1::<f32>()?
+                            .to_vec1::<f32>()?;
+                        owned.as_slice()
                     };
                     crate::sampling::verify_rejection_sample_host(
-                        &row,
+                        row,
                         proposed,
                         &dists[index],
                         &self.params,
                         &mut rng,
                     )?
                 } else if let Some(rows) = &mut rows {
-                    let tok = history.sample_host(
+                    let tok = history.sample_host_slice(
                         rows.next().context("missing verification row")?,
                         &self.params,
                         &mut rng,
@@ -1323,7 +1349,7 @@ impl GenerationSession {
                 let token = if let Some(greedy) = greedy.as_ref() {
                     greedy[proposed_count]
                 } else if let Some(rows) = &mut rows {
-                    history.sample_host(
+                    history.sample_host_slice(
                         rows.next().context("missing bonus row")?,
                         &self.params,
                         &mut rng,
@@ -1820,11 +1846,15 @@ impl GenerationSession {
                     .iter()
                     .any(|key| key.start < tokens && tokens < key.start.saturating_add(key.len))
             });
+        let mrope_allowed = self.mrope_decode_delta.is_none()
+            || (self.has_prompt_images
+                && self.prompt_image_keys.is_some()
+                && self.prompt_positions.is_some());
         self.generated.is_empty()
             && self.prompt_embeddings.is_none()
             && image_prefix_allowed
             && !self.cache.has_embedded_prompt
-            && self.mrope_decode_delta.is_none()
+            && mrope_allowed
             && tokens >= 64
             && tokens < self.prompt_tokens.len()
     }

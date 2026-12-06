@@ -459,6 +459,13 @@ impl RawExperts {
         beta: f32,
         linear_beta: f32,
     ) -> Result<Option<Tensor>> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (down, x, x_f16, ids, weights, beta, linear_beta);
+            Ok(None)
+        }
+        #[cfg(target_os = "macos")]
+        {
         use super::raw_prompt_moe_metal::Bank;
         if !(self.bytes.device().is_metal() && self.runs_on(x.device()) && down.runs_on(x.device()))
         {
@@ -484,6 +491,7 @@ impl RawExperts {
             beta,
             linear_beta,
         )?)
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -2739,6 +2739,10 @@ struct FusedDecode<'a> {
     /// Reuse `state`'s exact private buffer in place when uniquely owned by
     /// the caller, avoiding a fresh multi-MiB private allocation per token.
     in_place_state: bool,
+    /// An exact-size private buffer the caller owns alone, to receive the
+    /// next convolution state instead of a new allocation. Never the buffer
+    /// the current convolution state is read from.
+    reuse_conv_output: Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>,
     /// The step output and next convolution state. The op itself returns the
     /// next recurrent state; these two ride along so every result owns its
     /// own buffer and no persistent state is a view into a larger one.
@@ -2844,13 +2848,20 @@ impl CustomOp3 for FusedDecode<'_> {
         } else {
             device.new_private_buffer(state_elements, DType::F32, "qwen35-deltanet-state")?
         };
-        let conv_output =
-            device.new_private_buffer(conv_state_elements, DType::F32, "qwen35-deltanet-conv")?;
-        let y_output = device
-            .new_buffer_builder()
-            .with_size_for(y_elements, DType::F32)
-            .with_label("qwen35-deltanet-fused-decode")
-            .build()?;
+        let conv_output = match &self.reuse_conv_output {
+            Some(buffer) => std::sync::Arc::clone(buffer),
+            None => device.new_private_buffer(
+                conv_state_elements,
+                DType::F32,
+                "qwen35-deltanet-conv",
+            )?,
+        };
+        // The step output lives for one layer; the scratch pool keeps its
+        // buffer across the token's synchronization.
+        let y_output = super::inkling2_metal::alloc_scratch_buffer(
+            device,
+            y_elements * DType::F32.size_in_bytes(),
+        )?;
         if self.specialized && (self.key_dim != 128 || self.value_dim != 128) {
             candle_core::bail!("Qwen3.5 specialized fused decode requires 128x128 heads")
         }
@@ -2989,12 +3000,15 @@ fn fused_decode(
     kernel_size: usize,
     specialized: bool,
     in_place_state: bool,
+    reuse_conv_state: Option<&Tensor>,
 ) -> anyhow::Result<(Tensor, Tensor, Tensor)> {
     let total_key_dim = n_k_heads * key_dim;
     let total_value_dim = n_v_heads * value_dim;
     let conv_dim = total_key_dim * 2 + total_value_dim;
     use anyhow::Context as _;
 
+    let reuse_conv_output = reuse_conv_state
+        .and_then(|target| reusable_private_f32_buffer(target, conv_state, conv_dim * kernel_size));
     let op = FusedDecode {
         conv_weight,
         alpha_raw,
@@ -3012,6 +3026,7 @@ fn fused_decode(
         kernel_size,
         specialized,
         in_place_state,
+        reuse_conv_output,
         side_outputs: Mutex::new(None),
     };
     let recurrent_state = recurrent_state.apply_op3_no_bwd(qkv, conv_state, &op)?;
@@ -3252,6 +3267,7 @@ pub(super) fn prefill_with_gate_mode_and_reuse(
             kernel_size,
             fused_decode_128_supported(key_dim, value_dim),
             in_place_state,
+            reuse_conv_state,
         )?;
         return Ok((output, conv_state, recurrent_state, None, active_mode != 0));
     }
@@ -4221,6 +4237,7 @@ mod tests {
                     kernel_size,
                     specialized,
                     false,
+                    None,
                 )?;
                 let mut packed = state.flatten_all()?.to_vec1::<f32>()?;
                 packed.extend(output.flatten_all()?.to_vec1::<f32>()?);

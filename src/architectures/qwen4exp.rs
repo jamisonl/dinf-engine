@@ -163,10 +163,42 @@ pub(super) enum Qwen4Linear {
     Quant(Qwen35QMatMul),
     #[cfg(target_os = "macos")]
     MetalBf16(Tensor),
+    /// Quantized rows the Qwen4 CUDA kernels read directly for a few tokens;
+    /// longer inputs use `matmul`.
+    #[cfg(feature = "cuda")]
+    CudaQuant {
+        weight: Arc<QTensor>,
+        matmul: Qwen35QMatMul,
+    },
+    /// BF16 `[rows, cols]` kept at two bytes per weight on CUDA.
+    #[cfg(feature = "cuda")]
+    CudaBf16(Tensor),
 }
 
 impl Qwen4Linear {
     pub(super) fn from_qtensor(qt: Arc<QTensor>, device: &Device) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() && qt.rank() == 2 {
+            let dims = qt.shape().dims().to_vec();
+            if qt.dtype() == GgmlDType::BF16 {
+                let mut vals = Vec::with_capacity(dims[0] * dims[1]);
+                {
+                    let raw = qt.data()?;
+                    for chunk in raw.chunks_exact(2) {
+                        vals.push(bf16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
+                }
+                drop(qt);
+                let tensor = Tensor::from_vec(vals, (dims[0], dims[1]), device)?;
+                return Ok(Self::CudaBf16(tensor));
+            }
+            if qt.device().is_cuda() && super::qwen4_cuda::supports_quant(qt.dtype(), dims[1]) {
+                return Ok(Self::CudaQuant {
+                    weight: Arc::clone(&qt),
+                    matmul: Qwen35QMatMul::from_qtensor(qt, device)?,
+                });
+            }
+        }
         #[cfg(target_os = "macos")]
         if device.is_metal()
             && qt.dtype() == GgmlDType::BF16
@@ -200,7 +232,23 @@ impl Qwen4Linear {
     fn metal_bf16(&self) -> Option<&Tensor> {
         match self {
             Self::MetalBf16(w) => Some(w),
-            Self::Quant(_) => None,
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_bf16(&self) -> Option<&Tensor> {
+        match self {
+            Self::CudaBf16(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_quant(&self) -> Option<&Arc<QTensor>> {
+        match self {
+            Self::CudaQuant { weight, .. } => Some(weight),
+            _ => None,
         }
     }
 
@@ -208,7 +256,7 @@ impl Qwen4Linear {
     fn metal_q8_0_weights(&self) -> Option<(&Tensor, usize, usize)> {
         match self {
             Self::Quant(q) => q.q8_0_weights(),
-            Self::MetalBf16(_) => None,
+            _ => None,
         }
     }
 
@@ -216,8 +264,54 @@ impl Qwen4Linear {
     fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
         match self {
             Self::Quant(q) => q.forward_half_input(x),
-            Self::MetalBf16(_) => Ok(None),
+            _ => Ok(None),
         }
+    }
+
+    /// `forward` of prompt rows already in F16 (`[T, in]`, the values a cast
+    /// of the F32 rows gives) through BF16 weights on the matrix units,
+    /// which read half. `None` for other weights and for passes short
+    /// enough for the mat-vec kernels.
+    #[cfg(target_os = "macos")]
+    fn forward_bf16_half_rows(&self, half: &Tensor) -> Result<Option<Tensor>> {
+        let Self::MetalBf16(weight) = self else {
+            return Ok(None);
+        };
+        if half.dtype() != DType::F16
+            || half.rank() != 2
+            || half.dim(0)? <= super::inkling2_metal::BF16_MATVEC_MAX_ROWS
+        {
+            return Ok(None);
+        }
+        super::tensor_qmatmul_metal::bf16_prefill_matmul(half, weight).map_err(Into::into)
+    }
+
+    /// Fewest prompt rows [`Self::forward_split`] takes. Shorter passes keep
+    /// the kernels `forward` picks for them (64-row tiles up to 192 rows).
+    #[cfg(target_os = "macos")]
+    const SPLIT_MIN_ROWS: usize = 193;
+
+    /// `forward` of prompt rows `x` `[T, in]` with the output columns cut
+    /// into `widths`, each a contiguous `[T, width]` tensor that the matmul
+    /// wrote in place: the same values as `forward` followed by a column
+    /// split, without the copy. `None` for passes and weights the grouped
+    /// prompt kernel does not take.
+    #[cfg(target_os = "macos")]
+    fn forward_split(&self, x: &Tensor, widths: &[usize]) -> Result<Option<Vec<Tensor>>> {
+        let Self::Quant(q) = self else {
+            return Ok(None);
+        };
+        if !x.device().is_metal() || x.rank() != 2 || x.dim(0)? < Self::SPLIT_MIN_ROWS {
+            return Ok(None);
+        }
+        let Some(planes) = q.forward_prefill_planes(&x.unsqueeze(0)?, widths)? else {
+            return Ok(None);
+        };
+        let planes = planes
+            .iter()
+            .map(|plane| plane.squeeze(0))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        Ok(Some(planes))
     }
 
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -237,6 +331,36 @@ impl Qwen4Linear {
                     }
                 }
                 q.forward(x)
+            }
+            #[cfg(feature = "cuda")]
+            Self::CudaQuant { weight, matmul } => {
+                if x.rank() == 2
+                    && x.dtype() == DType::F32
+                    && x.dim(0)? <= super::qwen4_cuda::MATVEC_MAX_ROWS
+                {
+                    return super::qwen4_cuda::qmatvec_dp4a(x, weight).map_err(Into::into);
+                }
+                matmul.forward(x)
+            }
+            #[cfg(feature = "cuda")]
+            Self::CudaBf16(weight) => {
+                let x_f32 = if x.dtype() == DType::F32 {
+                    x.clone()
+                } else {
+                    x.to_dtype(DType::F32)?
+                };
+                let dims = x_f32.dims().to_vec();
+                let cols = *dims.last().context("Qwen4 projection input has no dimensions")?;
+                let rows = x_f32.elem_count() / cols.max(1);
+                let flat = x_f32.reshape((rows, cols))?;
+                let out = if rows <= super::qwen4_cuda::MATVEC_MAX_ROWS {
+                    super::qwen4_cuda::bf16_matvec(&flat, weight)?
+                } else {
+                    super::inkling2_cuda::bf16_matmul(&flat.contiguous()?, weight)?
+                };
+                let mut out_dims = dims;
+                *out_dims.last_mut().unwrap() = weight.dim(0)?;
+                out.reshape(out_dims).map_err(Into::into)
             }
             #[cfg(target_os = "macos")]
             Self::MetalBf16(weight) => {
@@ -354,6 +478,11 @@ pub(super) fn grouped_rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<
         return super::qwen4_metal::hc_grouped_rmsnorm(&x_f32, weight, eps as f32)
             .map_err(Into::into);
     }
+    #[cfg(feature = "cuda")]
+    if x_f32.device().is_cuda() && x_f32.rank() == 3 {
+        let (_, xn) = super::qwen4_cuda::hc_norm(&x_f32, None, Some((weight, eps as f32)), false)?;
+        return xn.context("Qwen4 CUDA grouped norm returned nothing");
+    }
     let var = (&x_f32 * &x_f32)?.mean_keepdim(D::Minus1)?;
     let normed = x_f32.broadcast_div(&(var + eps)?.sqrt()?)?;
     normed
@@ -371,6 +500,14 @@ fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         && gate.shape() == up.shape()
     {
         return super::indexed_moe_metal::fused_silu_mul(gate, up).map_err(Into::into);
+    }
+    #[cfg(feature = "cuda")]
+    if gate.device().is_cuda()
+        && gate.dtype() == DType::F32
+        && up.dtype() == DType::F32
+        && gate.shape() == up.shape()
+    {
+        return super::indexed_moe_epilogue_cuda::silu_mul(gate, up);
     }
     let activated = candle_nn::Activation::Silu.forward(gate)?;
     (&activated * up).map_err(Into::into)
@@ -591,12 +728,47 @@ impl HcMixModule {
         &self.norm
     }
 
+    /// Whether a prompt chunk's down-projection runs on BF16 weights, whose
+    /// matmul reads half activations.
+    #[cfg(target_os = "macos")]
+    fn down_reads_half(&self) -> bool {
+        match &self.down_proj {
+            HcDownProjection::Merged(proj) => proj.metal_bf16().is_some(),
+            HcDownProjection::Separate { down, .. } => down.metal_bf16().is_some(),
+        }
+    }
+
     pub(super) fn eps(&self) -> f64 {
         self.eps
     }
 
     /// Mix already-normalized `xn` (`[T, hc, hidden]`) into `(mixed [T, hidden], inject Option<[T, hc]>)`.
     pub(super) fn forward_normed(&self, xn: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        self.forward_normed_half(xn, None)
+    }
+
+    /// The down-projection of the flattened streams. A prompt chunk whose
+    /// normalizing kernel also wrote them in F16 (`half`) projects from
+    /// that copy; the BF16 matmul would otherwise cast the F32 rows first.
+    fn project_down(proj: &Qwen4Linear, xn_flat: &Tensor, half: Option<&Tensor>) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let Some(half) = half
+            && let Some(out) = proj.forward_bf16_half_rows(half)?
+        {
+            return Ok(out);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = half;
+        proj.forward(xn_flat)
+    }
+
+    /// [`Self::forward_normed`] with `half`, the same streams in F16 as
+    /// `[T, hc * hidden]`, when the kernel that normalized them wrote it.
+    pub(super) fn forward_normed_half(
+        &self,
+        xn: &Tensor,
+        half: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let (t, hc, hidden) = xn.dims3()?;
         anyhow::ensure!(
             hc == self.hc && hidden == self.hidden_dim,
@@ -604,6 +776,12 @@ impl HcMixModule {
             self.hc,
             self.hidden_dim
         );
+        #[cfg(feature = "cuda")]
+        if xn.device().is_cuda()
+            && let Some(result) = self.forward_normed_cuda(xn)?
+        {
+            return Ok(result);
+        }
         let xn_flat = xn.reshape((t, hc * hidden))?;
         let inv_hc = 1.0 / (hc as f64);
 
@@ -623,7 +801,7 @@ impl HcMixModule {
                         inv_hc as f32,
                     )?
                 } else {
-                    let raw = proj.forward(&xn_flat)?;
+                    let raw = Self::project_down(proj, &xn_flat, half)?;
                     if raw.device().is_metal() {
                         let (lo_act, inject) = super::qwen4_metal::hc_scale_silu_split(
                             &raw,
@@ -664,7 +842,7 @@ impl HcMixModule {
                     )?
                     .0
                 } else {
-                    let raw_lo = down.forward(&xn_flat)?;
+                    let raw_lo = Self::project_down(down, &xn_flat, half)?;
                     if raw_lo.device().is_metal() {
                         super::qwen4_metal::scale_silu(&raw_lo, inv_hc as f32)?
                     } else {
@@ -677,7 +855,7 @@ impl HcMixModule {
                     candle_nn::Activation::Silu.forward(&(raw_lo * inv_hc)?)?
                 };
                 let inj = match inject {
-                    Some(proj) => Some((proj.forward(&xn_flat)? * inv_hc)?),
+                    Some(proj) => Some((Self::project_down(proj, &xn_flat, half)? * inv_hc)?),
                     None => None,
                 };
                 (lo_act, inj)
@@ -706,6 +884,45 @@ impl HcMixModule {
         Ok((mixed, inject))
     }
 
+    /// [`Self::forward_normed`] on the fused CUDA kernels: BF16 weights stay
+    /// packed, a few rows take the matrix-vector kernels and longer inputs
+    /// tensor-core products with fused epilogues.
+    #[cfg(feature = "cuda")]
+    fn forward_normed_cuda(&self, xn: &Tensor) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        use super::qwen4_cuda;
+        let (t, hc, hidden) = xn.dims3()?;
+        let Some(up_w) = self.up_proj.cuda_bf16() else {
+            return Ok(None);
+        };
+        let (down_w, separate_inject) = match &self.down_proj {
+            HcDownProjection::Merged(proj) => (proj.cuda_bf16(), None),
+            HcDownProjection::Separate { down, inject } => (down.cuda_bf16(), inject.as_ref()),
+        };
+        let Some(down_w) = down_w else {
+            return Ok(None);
+        };
+        let xn = xn.contiguous()?;
+        let xn_flat = xn.reshape((t, hc * hidden))?;
+        let inv_hc = 1.0 / (hc as f32);
+        let few = t <= qwen4_cuda::MATVEC_MAX_ROWS;
+        let (lo_act, mut inject) = if few {
+            qwen4_cuda::hc_down(&xn_flat, down_w, self.hc_low_rank, inv_hc)?
+        } else {
+            let raw = super::inkling2_cuda::bf16_matmul(&xn_flat, down_w)?;
+            qwen4_cuda::hc_down_post(&raw, self.hc_low_rank, inv_hc)?
+        };
+        if let Some(proj) = separate_inject {
+            inject = Some((proj.forward(&xn_flat)? * inv_hc as f64)?);
+        }
+        let mixed = if few {
+            qwen4_cuda::hc_up_mix(&lo_act, up_w, &xn)?
+        } else {
+            let gate = super::inkling2_cuda::bf16_matmul(&lo_act, up_w)?;
+            qwen4_cuda::hc_gate_mix(&gate, &xn)?
+        };
+        Ok(Some((mixed, inject)))
+    }
+
     /// Mix `x` (`[T, hc, hidden]`) into `(mixed [T, hidden], inject Option<[T, hc]>)`.
     pub(super) fn forward(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let xn = grouped_rms_norm(x, &self.norm, self.eps)?; // [T, hc, hidden]
@@ -721,9 +938,42 @@ pub(super) fn hc_combine(residual: &Tensor, block_out: &Tensor, inject: &Tensor)
         return super::qwen4_metal::hc_post_combine(residual, block_out, inject)
             .map_err(Into::into);
     }
+    #[cfg(feature = "cuda")]
+    if residual.device().is_cuda() {
+        let (res, _) =
+            super::qwen4_cuda::hc_norm(residual, Some((block_out, inject)), None, true)?;
+        return res.context("Qwen4 CUDA HC combine returned nothing");
+    }
     let w = (candle_nn::ops::sigmoid(inject)? * 2.0)?.unsqueeze(2)?; // [T, hc, 1]
     let scattered = block_out.unsqueeze(1)?.broadcast_mul(&w)?; // [T, hc, hidden]
     (residual + scattered).map_err(Into::into)
+}
+
+/// [`hc_combine_and_norm`] for the trunk: a Metal prompt chunk also gets the
+/// normalized streams in F16 (`[T, hc * hidden]`) for the next module's
+/// down-projection, written by the kernel that normalizes them.
+fn hc_combine_and_norm_half(
+    residual: &Tensor,
+    block_out: &Tensor,
+    inject: &Tensor,
+    next_hc: &HcMixModule,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    #[cfg(target_os = "macos")]
+    if residual.device().is_metal()
+        && residual.dim(0)? > super::inkling2_metal::BF16_MATVEC_MAX_ROWS
+        && next_hc.down_reads_half()
+    {
+        return super::qwen4_metal::hc_post_combine_gnorm_half(
+            residual,
+            block_out,
+            inject,
+            next_hc.norm_weight(),
+            next_hc.eps() as f32,
+        )
+        .map_err(Into::into);
+    }
+    let (res, xn) = hc_combine_and_norm(residual, block_out, inject, next_hc)?;
+    Ok((res, xn, None))
 }
 
 /// Fused `hc_combine` + next `HcMixModule` grouped RMSNorm -> `(new_res, xn)`.
@@ -744,12 +994,85 @@ pub(super) fn hc_combine_and_norm(
         )
         .map_err(Into::into);
     }
+    #[cfg(feature = "cuda")]
+    if residual.device().is_cuda() {
+        let (res, xn) = super::qwen4_cuda::hc_norm(
+            residual,
+            Some((block_out, inject)),
+            Some((next_hc.norm_weight(), next_hc.eps() as f32)),
+            true,
+        )?;
+        return Ok((
+            res.context("Qwen4 CUDA HC combine returned nothing")?,
+            xn.context("Qwen4 CUDA HC norm returned nothing")?,
+        ));
+    }
     let res = hc_combine(residual, block_out, inject)?;
     let xn = grouped_rms_norm(&res, next_hc.norm_weight(), next_hc.eps())?;
     Ok((res, xn))
 }
 
 // ── Per-Layer N-gram Embedding (PLE) ────────────────────────────────────────
+
+/// Rows a long pass reads before deciding whether it is reading from disk.
+const PLE_PROBE_ROWS: usize = 32;
+/// Probe rows that take this long include a page-in from disk; rows already
+/// in memory read and decode in a few microseconds together.
+const PLE_COLD_PROBE: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// Decode `rows` of the memory-mapped PLE table (`data`, the table's bytes
+/// at `table_offset` in `mmap`) into `out`, `head_dim` values a row.
+///
+/// The rows of a pass are scattered over a table that mostly stays on disk,
+/// and reading them in turn queues one page fault behind another. Asking for
+/// their pages together first lets the page-ins overlap. A decode step asks
+/// for its few rows outright. A long pass (one thread's share of a prompt
+/// chunk) reads [`PLE_PROBE_ROWS`] rows first and asks for the rest only
+/// when those came from disk, so a prompt whose rows are in memory makes no
+/// extra system calls.
+#[allow(clippy::too_many_arguments)]
+fn decode_mapped_ple_rows(
+    mmap: &memmap2::Mmap,
+    table_offset: usize,
+    data: &[u8],
+    rows: &[u32],
+    row_bytes: usize,
+    head_dim: usize,
+    dtype: DeepSeek4DType,
+    scale: f32,
+    out: &mut [f32],
+) -> Result<()> {
+    let decode = |rows: &[u32], out: &mut [f32]| -> Result<()> {
+        for (&row, dst) in rows.iter().zip(out.chunks_exact_mut(head_dim)) {
+            let start = row as usize * row_bytes;
+            dequant_ple_row_scaled(dtype, &data[start..start + row_bytes], dst, scale)?;
+        }
+        Ok(())
+    };
+    let probe = if rows.len() > PLE_PROBE_ROWS {
+        PLE_PROBE_ROWS
+    } else {
+        0
+    };
+    let (probe_rows, rest_rows) = rows.split_at(probe);
+    let (probe_out, rest_out) = out.split_at_mut(probe * head_dim);
+    let started = std::time::Instant::now();
+    decode(probe_rows, probe_out)?;
+    #[cfg(unix)]
+    if probe == 0 || started.elapsed() >= PLE_COLD_PROBE {
+        for &row in rest_rows {
+            // Advice only: a refusal leaves the plain page faults below.
+            let _ = mmap.advise_range(
+                memmap2::Advice::WillNeed,
+                table_offset + row as usize * row_bytes,
+                row_bytes,
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (mmap, table_offset, started);
+    decode(rest_rows, rest_out)
+}
 
 enum PleTable {
     DiskMmap {
@@ -1006,6 +1329,7 @@ impl PleTable {
                 let hd = *head_dim;
                 let dt = *dtype;
                 let sc = *scale;
+                let table_offset = *offset;
                 if count >= 64 {
                     let threads = std::thread::available_parallelism()
                         .map_or(4, usize::from)
@@ -1021,16 +1345,20 @@ impl PleTable {
                             let idx_slice = &row_indices[start..end];
                             let err_ref = &first_err;
                             scope.spawn(move || {
-                                for (local_i, &row_idx) in idx_slice.iter().enumerate() {
-                                    let byte_off = (row_idx as usize) * rb;
-                                    let raw = &data[byte_off..byte_off + rb];
-                                    let dst = &mut out_chunk[local_i * hd..(local_i + 1) * hd];
-                                    if let Err(e) = dequant_ple_row_scaled(dt, raw, dst, sc) {
-                                        let mut guard = err_ref.lock().unwrap();
-                                        if guard.is_none() {
-                                            *guard = Some(e);
-                                        }
-                                        return;
+                                if let Err(e) = decode_mapped_ple_rows(
+                                    mmap,
+                                    table_offset,
+                                    data,
+                                    idx_slice,
+                                    rb,
+                                    hd,
+                                    dt,
+                                    sc,
+                                    out_chunk,
+                                ) {
+                                    let mut guard = err_ref.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
                                     }
                                 }
                             });
@@ -1040,12 +1368,17 @@ impl PleTable {
                         return Err(e);
                     }
                 } else {
-                    for (i, &row_idx) in row_indices.iter().enumerate() {
-                        let byte_off = (row_idx as usize) * rb;
-                        let raw = &data[byte_off..byte_off + rb];
-                        let dst = &mut out[i * hd..(i + 1) * hd];
-                        dequant_ple_row_scaled(dt, raw, dst, sc)?;
-                    }
+                    decode_mapped_ple_rows(
+                        mmap,
+                        table_offset,
+                        data,
+                        row_indices,
+                        rb,
+                        hd,
+                        dt,
+                        sc,
+                        &mut out,
+                    )?;
                 }
                 Tensor::from_vec(out, (count, hd), device).map_err(Into::into)
             }
@@ -1165,7 +1498,7 @@ pub(crate) fn compute_ple_row_indices(
 
 struct PleModule {
     meta: Qwen4PleMetadata,
-    table: PleTable,
+    table: Arc<PleTable>,
     ple_key: Qwen4Linear,
     ple_value: Qwen4Linear,
     norm_key: Tensor,      // [hc, hidden]
@@ -1180,6 +1513,7 @@ impl PleModule {
     fn load(
         tensors: &mut HashMap<String, Arc<QTensor>>,
         raw_source: Option<&Arc<RawGgufSource>>,
+        shared_table: &mut Option<Arc<PleTable>>,
         meta: Qwen4PleMetadata,
         layer_idx: usize,
         hc: usize,
@@ -1187,7 +1521,14 @@ impl PleModule {
         eps: f64,
         device: &Device,
     ) -> Result<Self> {
-        let table = PleTable::from_stage(tensors, raw_source, &meta)?;
+        let table = match shared_table {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let loaded = Arc::new(PleTable::from_stage(tensors, raw_source, &meta)?);
+                *shared_table = Some(Arc::clone(&loaded));
+                loaded
+            }
+        };
         let hc_dim = hc * hidden_dim;
         let ple_key = load_qmatmul(tensors, &format!("blk.{layer_idx}.ple_key.weight"), device)?;
         let ple_value = load_qmatmul(
@@ -1236,12 +1577,16 @@ impl PleModule {
         self.meta.conv_kernel.saturating_sub(1) * self.meta.ngram_size
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         res_hc: &Tensor,
         tokens: &[u32],
         prev_tokens: &mut Vec<u32>,
         conv_state: &mut Option<Tensor>,
+        conv_owner: &mut Arc<()>,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        conv_retired: &mut Option<(Tensor, Arc<()>)>,
         keep_rollback: bool,
     ) -> Result<(Tensor, Option<PleRollback>)> {
         let (t, hc, hidden) = res_hc.dims3()?;
@@ -1268,6 +1613,94 @@ impl PleModule {
             }
         }
 
+        #[cfg(feature = "cuda")]
+        if device.is_cuda()
+            && t == 1
+            && !keep_rollback
+            && res_hc.dtype() == DType::F32
+            && self.meta.conv_kernel == 4
+            && self.meta.ngram_size == 3
+            && hidden <= 2048
+        {
+            let res_c = res_hc.contiguous()?;
+            let (key_raw, value) = if let (Some(pk), Some(pv)) =
+                (self.ple_key.cuda_quant(), self.ple_value.cuda_quant())
+            {
+                let (k, v, _, _, _) =
+                    super::qwen4_cuda::qmatvec5_dp4a(&emb, pk, pv, None, None, None)?;
+                (k, v)
+            } else {
+                (
+                    self.ple_key.forward(&emb)?.contiguous()?,
+                    self.ple_value.forward(&emb)?.contiguous()?,
+                )
+            };
+            let hist = self.conv_hist_cols();
+            let (in_conv, out_conv, next_owner) = match conv_state.take() {
+                Some(s) if s.is_contiguous() => {
+                    if Arc::strong_count(conv_owner) == 1 {
+                        let out = s.clone();
+                        let owner = Arc::clone(conv_owner);
+                        (s, out, owner)
+                    } else {
+                        let (out, owner) = match conv_retired.take() {
+                            Some((rs, ro))
+                                if Arc::strong_count(&ro) == 1
+                                    && rs.dims() == s.dims()
+                                    && rs.is_contiguous() =>
+                            {
+                                (rs, ro)
+                            }
+                            _ => (
+                                super::qwen4_cuda::alloc_uninit_f32((hc_dim, hist), device)?,
+                                Arc::new(()),
+                            ),
+                        };
+                        let prev_owner = std::mem::replace(conv_owner, Arc::clone(&owner));
+                        *conv_retired = Some((s.clone(), prev_owner));
+                        (s, out, owner)
+                    }
+                }
+                Some(s) => {
+                    *conv_retired = None;
+                    let s_c = copy_persistent_tensor(&s)?;
+                    let out = s_c.clone();
+                    let owner = Arc::new(());
+                    *conv_owner = Arc::clone(&owner);
+                    (s_c, out, owner)
+                }
+                None => {
+                    *conv_retired = None;
+                    let s_z = exact_zero_f32((hc_dim, hist), device)?;
+                    let out = s_z.clone();
+                    let owner = Arc::new(());
+                    *conv_owner = Arc::clone(&owner);
+                    (s_z, out, owner)
+                }
+            };
+            let out = super::qwen4_cuda::ple_post_1(
+                &res_c,
+                &key_raw,
+                &value,
+                &self.norm_key,
+                &self.norm_query,
+                &self.norm_conv,
+                &self.conv1d_weight,
+                &in_conv,
+                &out_conv,
+                self.eps as f32,
+            )?;
+            *conv_owner = next_owner;
+            *conv_state = Some(out_conv);
+            return Ok((out, None));
+        }
+
+        #[cfg(feature = "cuda")]
+        {
+            *conv_retired = None;
+        }
+        *conv_owner = Arc::new(());
+
         let key = grouped_rms_norm(
             &self.ple_key.forward(&emb)?.reshape((t, hc, hidden))?,
             &self.norm_key,
@@ -1284,7 +1717,18 @@ impl PleModule {
         let sgn = (pos - neg)?;
         let gate = candle_nn::ops::sigmoid(&(&sgn * &mag)?)?; // [T, hc, 1]
 
-        let gated = value.unsqueeze(1)?.broadcast_mul(&gate)?; // [T, hc, hidden]
+        #[cfg(target_os = "macos")]
+        let fused_gated = if device.is_metal() {
+            super::qwen4_metal::ple_gate_value(&value, &gate)?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fused_gated: Option<Tensor> = None;
+        let gated = match fused_gated {
+            Some(gated) => gated,
+            None => value.unsqueeze(1)?.broadcast_mul(&gate)?,
+        }; // [T, hc, hidden]
         let normalized =
             grouped_rms_norm(&gated, &self.norm_conv, self.eps)?.reshape((t, hc_dim))?; // [T, hc_dim]
 
@@ -1292,12 +1736,31 @@ impl PleModule {
         let kern = self.meta.conv_kernel;
         let dil = self.meta.ngram_size;
         let hist = self.conv_hist_cols();
-        let x_ct = normalized.transpose(0, 1)?.contiguous()?; // [hc_dim, T]
 
         let state = match conv_state.take() {
             Some(s) => s,
             None => exact_zero_f32((hc_dim, hist), device)?,
         };
+
+        // Without a rollback to record, Metal runs the convolution on the
+        // token-major rows as they are: one kernel in place of two
+        // transposing copies, the padded concatenation and a broadcast
+        // multiply and sum per tap, with the same value for every element.
+        #[cfg(target_os = "macos")]
+        if !keep_rollback
+            && device.is_metal()
+            && let Some((conv_acc, new_state)) =
+                super::qwen4_metal::ple_conv(&normalized, &state, &self.conv1d_weight, dil)?
+        {
+            *conv_state = Some(new_state);
+            let conv_out = candle_nn::Activation::Silu
+                .forward(&conv_acc)?
+                .reshape((t, hc, hidden))?;
+            let out = ((res_hc + &gated)? + &conv_out)?;
+            return Ok((out, None));
+        }
+
+        let x_ct = normalized.transpose(0, 1)?.contiguous()?; // [hc_dim, T]
         let initial_conv_state = keep_rollback.then(|| state.clone());
 
         let padded = Tensor::cat(&[&state, &x_ct], 1)?; // [hc_dim, hist + T]
@@ -1529,26 +1992,66 @@ impl Qwen4DeltaNetBlock {
         let (seq_len, _hidden) = cur.dims2()?;
         let device = cur.device();
 
+        #[cfg(feature = "cuda")]
+        let fused_qkv_ba = if device.is_cuda()
+            && cur.dtype() == DType::F32
+            && seq_len <= super::qwen4_cuda::MATVEC_MAX_ROWS
+            && let (DeltaNetQkvGate::Merged(qkv_proj), DeltaNetBetaAlpha::Merged(ba_proj)) =
+                (&self.qkv_gate, &self.beta_alpha)
+            && let (Some(qw), Some(baw)) = (qkv_proj.cuda_quant(), ba_proj.cuda_bf16())
+        {
+            Some(super::qwen4_cuda::qmatvec_ba_dp4a(cur, qw, baw)?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused_qkv_ba: Option<(Tensor, Tensor)> = None;
+        let (pre_qkvz, pre_ba) = match fused_qkv_ba {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+
         let (qkv_all, z_all) = match &self.qkv_gate {
             DeltaNetQkvGate::Merged(proj) => {
-                let qkvz = proj.forward(cur)?;
+                // A prompt chunk projects straight into the two column groups.
                 #[cfg(target_os = "macos")]
-                if device.is_metal() {
-                    super::qwen4_metal::split_2_cols(&qkvz, self.conv_dim, self.value_dim)?
-                } else {
-                    let qkv = qkvz.narrow(1, 0, self.conv_dim)?.contiguous()?;
-                    let z = qkvz
-                        .narrow(1, self.conv_dim, self.value_dim)?
-                        .contiguous()?;
-                    (qkv, z)
-                }
+                let planes = proj.forward_split(cur, &[self.conv_dim, self.value_dim])?;
                 #[cfg(not(target_os = "macos"))]
+                let planes: Option<Vec<Tensor>> = None;
+                if let Some(mut planes) = planes
+                    && planes.len() == 2
+                    && let (Some(z), Some(qkv)) = (planes.pop(), planes.pop())
                 {
-                    let qkv = qkvz.narrow(1, 0, self.conv_dim)?.contiguous()?;
-                    let z = qkvz
-                        .narrow(1, self.conv_dim, self.value_dim)?
-                        .contiguous()?;
                     (qkv, z)
+                } else {
+                    let qkvz = match pre_qkvz {
+                        Some(t) => t,
+                        None => proj.forward(cur)?,
+                    };
+                    #[cfg(target_os = "macos")]
+                    if device.is_metal() {
+                        super::qwen4_metal::split_2_cols(&qkvz, self.conv_dim, self.value_dim)?
+                    } else {
+                        let qkv = qkvz.narrow(1, 0, self.conv_dim)?.contiguous()?;
+                        let z = qkvz
+                            .narrow(1, self.conv_dim, self.value_dim)?
+                            .contiguous()?;
+                        (qkv, z)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let qkv = if seq_len == 1 && qkvz.is_contiguous() {
+                            qkvz.flatten_all()?
+                                .narrow(0, 0, self.conv_dim)?
+                                .reshape((1, self.conv_dim))?
+                        } else {
+                            qkvz.narrow(1, 0, self.conv_dim)?.contiguous()?
+                        };
+                        let z = qkvz.narrow(1, self.conv_dim, self.value_dim)?;
+                        // The CUDA gate kernel reads the gate columns in place.
+                        let z = if device.is_cuda() { z } else { z.contiguous()? };
+                        (qkv, z)
+                    }
                 }
             }
             DeltaNetQkvGate::Separate { qkv, gate } => (qkv.forward(cur)?, gate.forward(cur)?),
@@ -1557,7 +2060,10 @@ impl Qwen4DeltaNetBlock {
         // Note: merged `ssm_beta_alpha.weight` places beta FIRST, alpha SECOND.
         let (beta_all, alpha_all) = match &self.beta_alpha {
             DeltaNetBetaAlpha::Merged(proj) => {
-                let ba = proj.forward(cur)?;
+                let ba = match pre_ba {
+                    Some(t) => t,
+                    None => proj.forward(cur)?,
+                };
                 #[cfg(target_os = "macos")]
                 if device.is_metal() {
                     super::qwen4_metal::split_2_cols(&ba, self.num_v_heads, self.num_v_heads)?
@@ -1570,11 +2076,22 @@ impl Qwen4DeltaNetBlock {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let beta = ba.narrow(1, 0, self.num_v_heads)?.contiguous()?;
-                    let alpha = ba
-                        .narrow(1, self.num_v_heads, self.num_v_heads)?
-                        .contiguous()?;
-                    (beta, alpha)
+                    if seq_len == 1 && ba.is_contiguous() {
+                        let flat = ba.flatten_all()?;
+                        let beta = flat
+                            .narrow(0, 0, self.num_v_heads)?
+                            .reshape((1, self.num_v_heads))?;
+                        let alpha = flat
+                            .narrow(0, self.num_v_heads, self.num_v_heads)?
+                            .reshape((1, self.num_v_heads))?;
+                        (beta, alpha)
+                    } else {
+                        let beta = ba.narrow(1, 0, self.num_v_heads)?.contiguous()?;
+                        let alpha = ba
+                            .narrow(1, self.num_v_heads, self.num_v_heads)?
+                            .contiguous()?;
+                        (beta, alpha)
+                    }
                 }
             }
             DeltaNetBetaAlpha::Separate { beta, alpha } => {
@@ -1593,24 +2110,45 @@ impl Qwen4DeltaNetBlock {
                 None,
             ),
         };
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        let unique_owner = prev_owner
+            .as_ref()
+            .is_none_or(|owner| Arc::strong_count(owner) == 1);
         #[cfg(target_os = "macos")]
-        let (reuse_conv, reuse_rec) = if keep_speculative_snapshots {
-            (slot.scratch_conv.take(), slot.scratch_rec.take())
+        let in_place_state = seq_len == 1 && !keep_speculative_snapshots && unique_owner;
+        #[cfg(target_os = "macos")]
+        let (reuse_conv, reuse_rec) = if keep_speculative_snapshots || in_place_state {
+            let scratch_conv = slot.scratch_conv.take();
+            let scratch_rec = slot.scratch_rec.take();
+            let scratch_unique = slot
+                .scratch_owner
+                .take()
+                .is_some_and(|owner| Arc::strong_count(&owner) == 1);
+            if !scratch_unique {
+                (None, None)
+            } else if keep_speculative_snapshots {
+                (scratch_conv, scratch_rec)
+            } else {
+                // A decode step updates the recurrent state in place and
+                // needs only a convolution buffer to write.
+                slot.initial_owner = None;
+                (scratch_conv, None)
+            }
         } else {
             slot.scratch_conv = None;
             slot.scratch_rec = None;
+            slot.scratch_owner = None;
             slot.initial_owner = None;
             (None, None)
         };
         let initial_conv_state = keep_speculative_snapshots.then(|| conv_state.clone());
         #[cfg(target_os = "macos")]
         let initial_rec_state = keep_speculative_snapshots.then(|| rec_state.clone());
+        // A decode step that owns its states alone leaves the convolution
+        // state it read free; the next step writes into it, so the 30
+        // recurrent layers allocate no buffer per token.
         #[cfg(target_os = "macos")]
-        let unique_owner = prev_owner
-            .as_ref()
-            .is_none_or(|owner| Arc::strong_count(owner) == 1);
-        #[cfg(target_os = "macos")]
-        let in_place_state = seq_len == 1 && !keep_speculative_snapshots && unique_owner;
+        let recycled_conv = in_place_state.then(|| conv_state.clone());
 
         enum Rollback {
             Snapshots(Tensor),
@@ -1619,35 +2157,147 @@ impl Qwen4DeltaNetBlock {
         }
 
         #[cfg(feature = "cuda")]
-        let cuda_out = if !keep_speculative_snapshots
-            && device.is_cuda()
-            && super::qwen35_deltanet_cuda::supports(
-                seq_len,
-                self.conv_dim,
-                self.conv_kernel,
-                self.num_k_heads,
-                self.num_v_heads,
-                self.key_head_dim,
-                self.value_head_dim,
-            ) {
-            let (out, cs, rs) = super::qwen35_deltanet_cuda::prefill(
-                &qkv_all.contiguous()?,
+        let mut cuda_step_owner: Option<Arc<()>> = None;
+        #[cfg(feature = "cuda")]
+        let cuda_out = if device.is_cuda()
+            && seq_len == 1
+            && !keep_speculative_snapshots
+            && self.key_head_dim == 128
+            && self.value_head_dim == 128
+            && self.conv_kernel == 4
+            && qkv_all.dtype() == DType::F32
+            && z_all.dtype() == DType::F32
+            && conv_state.is_contiguous()
+            && rec_state.is_contiguous()
+            && (conv_state.layout().start_offset() & 3) == 0
+            && (self.conv1d_weight.layout().start_offset() & 3) == 0
+        {
+            let (out_conv, out_rec, next_owner) = if unique_owner {
+                (
+                    conv_state.clone(),
+                    rec_state.clone(),
+                    prev_owner.as_ref().map_or_else(|| Arc::new(()), Arc::clone),
+                )
+            } else {
+                let (oc, or, no) = match slot.retired.take() {
+                    Some((rc, rr, ro))
+                        if Arc::strong_count(&ro) == 1
+                            && rc.dims() == conv_state.dims()
+                            && rr.dims() == rec_state.dims()
+                            && rc.is_contiguous()
+                            && rr.is_contiguous()
+                            && (rc.layout().start_offset() & 3) == 0 =>
+                    {
+                        (rc, rr, ro)
+                    }
+                    _ => (
+                        super::qwen4_cuda::alloc_uninit_f32(
+                            (self.conv_dim, self.conv_kernel),
+                            device,
+                        )?,
+                        super::qwen4_cuda::alloc_uninit_f32(
+                            (self.num_v_heads, self.key_head_dim, self.value_head_dim),
+                            device,
+                        )?,
+                        Arc::new(()),
+                    ),
+                };
+                if let Some(po) = prev_owner.as_ref() {
+                    slot.retired = Some((conv_state.clone(), rec_state.clone(), Arc::clone(po)));
+                }
+                (oc, or, no)
+            };
+            let qkv = qkv_all.contiguous()?;
+            let alpha = alpha_all.contiguous()?;
+            let beta = beta_all.contiguous()?;
+            let gated = super::qwen4_cuda::dn_decode_step(
+                &qkv,
+                &z_all,
                 &conv_state,
+                &out_conv,
                 &rec_state,
+                &out_rec,
                 &self.conv1d_weight,
-                &alpha_all.contiguous()?,
-                &beta_all.contiguous()?,
+                &alpha,
+                &beta,
                 &self.a_log,
                 &self.dt_bias,
+                &self.ssm_norm,
                 self.num_k_heads,
                 self.num_v_heads,
-                self.key_head_dim,
-                self.value_head_dim,
-                self.conv_kernel,
+                self.eps as f32,
             )?;
-            Some((out, cs, rs, None, false))
+            cuda_step_owner = Some(next_owner);
+            Some((gated, out_conv, out_rec, None, true))
         } else {
-            None
+            slot.retired = None;
+            if device.is_cuda()
+                && super::qwen35_deltanet_cuda::supports(
+                    seq_len,
+                    self.conv_dim,
+                    self.conv_kernel,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.key_head_dim,
+                    self.value_head_dim,
+                )
+            {
+                let qkv = qkv_all.contiguous()?;
+                let alpha = alpha_all.contiguous()?;
+                let beta = beta_all.contiguous()?;
+                let scan =
+                    |qkv: &Tensor, alpha: &Tensor, beta: &Tensor, conv: &Tensor, rec: &Tensor| {
+                        super::qwen35_deltanet_cuda::prefill(
+                            qkv,
+                            conv,
+                            rec,
+                            &self.conv1d_weight,
+                            alpha,
+                            beta,
+                            &self.a_log,
+                            &self.dt_bias,
+                            self.num_k_heads,
+                            self.num_v_heads,
+                            self.key_head_dim,
+                            self.value_head_dim,
+                            self.conv_kernel,
+                        )
+                    };
+                if keep_speculative_snapshots {
+                    // Draft verification keeps the recurrent state after every
+                    // row for rollback: scan the few rows one at a time, which
+                    // matches single-token decode bit for bit.
+                    let mut conv = conv_state.clone();
+                    let mut rec = rec_state.clone();
+                    let mut outputs = Vec::with_capacity(seq_len);
+                    let mut snapshots = Vec::with_capacity(seq_len);
+                    for row in 0..seq_len {
+                        let (out, next_conv, next_rec) = scan(
+                            &qkv.narrow(0, row, 1)?,
+                            &alpha.narrow(0, row, 1)?,
+                            &beta.narrow(0, row, 1)?,
+                            &conv,
+                            &rec,
+                        )?;
+                        outputs.push(out);
+                        snapshots.push(next_rec.unsqueeze(0)?);
+                        conv = next_conv;
+                        rec = next_rec;
+                    }
+                    Some((
+                        Tensor::cat(&outputs, 0)?,
+                        conv,
+                        rec,
+                        Some(Rollback::Snapshots(Tensor::cat(&snapshots, 0)?)),
+                        false,
+                    ))
+                } else {
+                    let (out, cs, rs) = scan(&qkv, &alpha, &beta, &conv_state, &rec_state)?;
+                    Some((out, cs, rs, None, false))
+                }
+            } else {
+                None
+            }
         };
         #[cfg(not(feature = "cuda"))]
         let cuda_out: Option<(Tensor, Tensor, Tensor, Option<Rollback>, bool)> = None;
@@ -1694,6 +2344,8 @@ impl Qwen4DeltaNetBlock {
         #[cfg(not(target_os = "macos"))]
         let metal_out: Option<(Tensor, Tensor, Tensor, Option<Rollback>, bool)> = None;
 
+        #[cfg(target_os = "macos")]
+        let metal_out_ran = metal_out.is_some();
         let (recurrent_output, conv_state, rec_state, rollback_state, output_gated) =
             if let Some(res) = cuda_out.or(metal_out) {
                 res
@@ -1813,6 +2465,10 @@ impl Qwen4DeltaNetBlock {
         #[cfg(target_os = "macos")]
         let state_owner = if in_place_state {
             slot.initial_owner = None;
+            if metal_out_ran {
+                slot.scratch_conv = recycled_conv;
+                slot.scratch_owner = Some(Arc::new(()));
+            }
             prev_owner.unwrap_or_else(|| Arc::new(()))
         } else {
             slot.initial_owner = if keep_speculative_snapshots {
@@ -1824,8 +2480,16 @@ impl Qwen4DeltaNetBlock {
         };
         #[cfg(not(target_os = "macos"))]
         let state_owner = {
-            let _ = prev_owner;
-            Arc::new(())
+            #[cfg(feature = "cuda")]
+            {
+                let _ = prev_owner;
+                cuda_step_owner.unwrap_or_else(|| Arc::new(()))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = prev_owner;
+                Arc::new(())
+            }
         };
 
         slot.cache = Some(DeltaNetCache {
@@ -1868,9 +2532,32 @@ impl Qwen4DeltaNetBlock {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let normed = rms_norm_f32(&recurrent_output, &self.ssm_norm, self.eps)?;
-                let z_3d = z_all.reshape((seq_len, self.num_v_heads, self.value_head_dim))?;
-                (&normed * &candle_nn::ops::sigmoid(&z_3d)?)?.reshape((seq_len, self.value_dim))?
+                #[cfg(feature = "cuda")]
+                let fused = if device.is_cuda()
+                    && recurrent_output.dtype() == DType::F32
+                    && z_all.dtype() == DType::F32
+                {
+                    Some(super::qwen4_cuda::dn_gate(
+                        &recurrent_output,
+                        &z_all,
+                        &self.ssm_norm,
+                        self.eps as f32,
+                    )?)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let fused: Option<Tensor> = None;
+                match fused {
+                    Some(gated) => gated,
+                    None => {
+                        let normed = rms_norm_f32(&recurrent_output, &self.ssm_norm, self.eps)?;
+                        let z_3d =
+                            z_all.reshape((seq_len, self.num_v_heads, self.value_head_dim))?;
+                        (&normed * &candle_nn::ops::sigmoid(&z_3d)?)?
+                            .reshape((seq_len, self.value_dim))?
+                    }
+                }
             }
         };
         self.out_proj.forward(&gated)
@@ -1895,25 +2582,398 @@ struct QsaIdxRollback {
     pass_raw_k: Tensor,
 }
 
+const POOLED_K_MIN_CAPACITY: usize = 256;
+
+/// Preallocated, COW-safe F16 buffer for QSA indexer pooled keys `[capacity, idx_dim]`.
+/// Eliminates `O(L)` `Tensor::cat` reallocations every `kpool` tokens and supports
+/// zero-copy speculative checkpoints matching `PreallocatedKvCache`.
+pub(super) struct PreallocatedPooledK {
+    data: Tensor, // [capacity, idx_dim] F16 contiguous
+    len: usize,
+    capacity: usize,
+    idx_dim: usize,
+    state_owner: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PreallocatedPooledK {
+    fn new_owner() -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn next_capacity(current: usize, required: usize) -> Result<usize> {
+        let mut cap = current.max(POOLED_K_MIN_CAPACITY);
+        while cap < required {
+            cap = cap
+                .checked_mul(2)
+                .context("QSA pooled indexer key capacity overflow")?;
+        }
+        Ok(cap)
+    }
+
+    fn allocate_f16_storage(capacity: usize, idx_dim: usize, device: &Device) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let Device::Metal(metal) = device {
+            let elements = capacity
+                .checked_mul(idx_dim)
+                .context("QSA pooled indexer key element count overflow")?;
+            let byte_len = elements
+                .checked_mul(DType::F16.size_in_bytes())
+                .context("QSA pooled indexer key byte size overflow")?;
+            if byte_len > 0 {
+                let buffer = metal.new_private_buffer(elements, DType::F16, "qsa-pooled-k")?;
+                let mut blit = metal.blit_command_encoder()?;
+                blit.set_label("qsa-pooled-k-zero");
+                blit.fill_buffer(&buffer, (0, buffer.length()), 0);
+                let storage =
+                    candle_core::MetalStorage::new(buffer, metal.clone(), elements, DType::F16);
+                return Ok(Tensor::from((
+                    candle_core::Storage::Metal(storage),
+                    candle_core::Shape::from((capacity, idx_dim)),
+                )));
+            }
+        }
+        Tensor::zeros((capacity, idx_dim), DType::F16, device).map_err(Into::into)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn empty_f16(initial_pools: usize, idx_dim: usize, device: &Device) -> Result<Self> {
+        let capacity = Self::next_capacity(0, initial_pools.max(1))?;
+        let data = Self::allocate_f16_storage(capacity, idx_dim, device)?;
+        Ok(Self {
+            data,
+            len: 0,
+            capacity,
+            idx_dim,
+            state_owner: Self::new_owner(),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn commit_one(&mut self) {
+        self.len += 1;
+        self.record_in_place_write(self.len);
+    }
+
+    pub(super) fn from_initial_f16(rows: &Tensor) -> Result<Self> {
+        let rows_f16 = if rows.dtype() == DType::F16 {
+            rows.contiguous()?
+        } else {
+            rows.to_dtype(DType::F16)?.contiguous()?
+        };
+        let (len, idx_dim) = rows_f16.dims2()?;
+        anyhow::ensure!(len > 0, "cannot initialize empty QSA pooled key cache");
+        let capacity = Self::next_capacity(0, len)?;
+        let data = Self::allocate_f16_storage(capacity, idx_dim, rows_f16.device())?;
+        data.slice_set(&rows_f16, 0, 0)?;
+        Ok(Self {
+            data,
+            len,
+            capacity,
+            idx_dim,
+            state_owner: Self::new_owner(),
+        })
+    }
+
+    fn is_unique_owner(&self) -> bool {
+        Arc::strong_count(&self.state_owner) <= 1
+    }
+
+    fn must_detach_for_write(&self, write_start: usize) -> bool {
+        if Arc::strong_count(&self.state_owner) <= 1 {
+            self.state_owner
+                .store(0, std::sync::atomic::Ordering::Release);
+            false
+        } else {
+            write_start < self.state_owner.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn would_detach_for_write(&self, write_start: usize) -> bool {
+        Arc::strong_count(&self.state_owner) > 1
+            && write_start < self.state_owner.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn record_in_place_write(&self, write_end: usize) {
+        if Arc::strong_count(&self.state_owner) > 1 {
+            self.state_owner
+                .fetch_max(write_end, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn share_checkpoint(&self) -> Self {
+        if Arc::strong_count(&self.state_owner) <= 1 {
+            self.state_owner
+                .store(self.len, std::sync::atomic::Ordering::Release);
+        } else {
+            self.state_owner
+                .fetch_max(self.len, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self {
+            data: self.data.clone(),
+            len: self.len,
+            capacity: self.capacity,
+            idx_dim: self.idx_dim,
+            state_owner: Arc::clone(&self.state_owner),
+        }
+    }
+
+    fn reset_protected_end_if_only(&self, max_holders: usize, protected_end: usize) {
+        if Arc::strong_count(&self.state_owner) <= max_holders {
+            self.state_owner
+                .store(protected_end, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn reset_unique_owner(&mut self) {
+        if self.is_unique_owner() {
+            self.state_owner
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn fork(&self) -> Result<Self> {
+        let active = self.active_f16()?;
+        let data = copy_persistent_tensor(&active)?;
+        Ok(Self {
+            data,
+            len: self.len,
+            capacity: self.len,
+            idx_dim: self.idx_dim,
+            state_owner: Self::new_owner(),
+        })
+    }
+
+    fn reserve(&mut self, incoming: usize) -> Result<bool> {
+        if incoming == 0 {
+            return Ok(false);
+        }
+        let required = self.len.saturating_add(incoming);
+        if !self.must_detach_for_write(self.len) && required <= self.capacity {
+            return Ok(false);
+        }
+        let capacity = if required <= self.capacity {
+            self.capacity
+        } else {
+            Self::next_capacity(self.capacity, required)?
+        };
+        let next_data = Self::allocate_f16_storage(capacity, self.idx_dim, self.data.device())?;
+        if self.len > 0 {
+            let active = self.active_f16()?.contiguous()?;
+            next_data.slice_set(&active, 0, 0)?;
+        }
+        self.data = next_data;
+        self.capacity = capacity;
+        self.state_owner = Self::new_owner();
+        Ok(true)
+    }
+
+    fn append(&mut self, rows: &Tensor) -> Result<()> {
+        let rows_f16 = if rows.dtype() == DType::F16 {
+            rows.contiguous()?
+        } else {
+            rows.to_dtype(DType::F16)?.contiguous()?
+        };
+        let (n_add, idx_dim) = rows_f16.dims2()?;
+        anyhow::ensure!(
+            idx_dim == self.idx_dim,
+            "QSA pooled indexer key dim {idx_dim} != expected {}",
+            self.idx_dim
+        );
+        if n_add == 0 {
+            return Ok(());
+        }
+        if !self.must_detach_for_write(self.len) && self.len.saturating_add(n_add) <= self.capacity
+        {
+            self.data.slice_set(&rows_f16, 0, self.len)?;
+            self.len += n_add;
+            self.record_in_place_write(self.len);
+            return Ok(());
+        }
+        let required = self.len.saturating_add(n_add);
+        let capacity = if required <= self.capacity {
+            self.capacity
+        } else {
+            Self::next_capacity(self.capacity, required)?
+        };
+        let next_data = Self::allocate_f16_storage(capacity, self.idx_dim, self.data.device())?;
+        if self.len > 0 {
+            let active = self.active_f16()?.contiguous()?;
+            next_data.slice_set(&active, 0, 0)?;
+        }
+        next_data.slice_set(&rows_f16, 0, self.len)?;
+        self.data = next_data;
+        self.len = required;
+        self.capacity = capacity;
+        self.state_owner = Self::new_owner();
+        Ok(())
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.len);
+        self.len = new_len;
+    }
+
+    pub(super) fn active_f16(&self) -> Result<Tensor> {
+        self.data.narrow(0, 0, self.len).map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn backing_f16(&self) -> &Tensor {
+        &self.data
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn bytes(&self) -> usize {
+        self.len
+            .saturating_mul(self.idx_dim)
+            .saturating_mul(DType::F16.size_in_bytes())
+    }
+}
+
+/// Copy-on-write append-only `Vec<[u32; 3]>` so `checkpoint()` is O(1) on every decode step.
+struct SharedIdxPos {
+    shared: Arc<std::sync::Mutex<Vec<[u32; 3]>>>,
+    len: usize,
+}
+
+impl SharedIdxPos {
+    fn from_slice(positions: &[[u32; 3]]) -> Self {
+        Self {
+            shared: Arc::new(std::sync::Mutex::new(positions.to_vec())),
+            len: positions.len(),
+        }
+    }
+
+    fn from_vec(vec: Vec<[u32; 3]>) -> Self {
+        let len = vec.len();
+        Self {
+            shared: Arc::new(std::sync::Mutex::new(vec)),
+            len,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<[u32; 3]> {
+        if index >= self.len {
+            return None;
+        }
+        self.shared.lock().unwrap().get(index).copied()
+    }
+
+    #[inline]
+    fn at(&self, index: usize) -> [u32; 3] {
+        assert!(index < self.len, "SharedIdxPos index out of bounds");
+        self.shared.lock().unwrap()[index]
+    }
+
+    fn extend_from_slice(&mut self, positions: &[[u32; 3]]) {
+        if positions.is_empty() {
+            return;
+        }
+        if Arc::strong_count(&self.shared) == 1 {
+            let mut vec = self.shared.lock().unwrap();
+            vec.truncate(self.len);
+            vec.extend_from_slice(positions);
+            self.len = vec.len();
+            return;
+        }
+        let mut guard = self.shared.lock().unwrap();
+        if guard.len() == self.len {
+            guard.extend_from_slice(positions);
+            self.len = guard.len();
+        } else {
+            let mut forked = Vec::with_capacity(self.len + positions.len());
+            forked.extend_from_slice(&guard[..self.len]);
+            forked.extend_from_slice(positions);
+            drop(guard);
+            self.len = forked.len();
+            self.shared = Arc::new(std::sync::Mutex::new(forked));
+        }
+    }
+
+    fn truncate(&mut self, retained: usize) {
+        if retained < self.len {
+            self.len = retained;
+            if Arc::strong_count(&self.shared) == 1 {
+                self.shared.lock().unwrap().truncate(retained);
+            }
+        }
+    }
+
+    #[inline]
+    fn checkpoint(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            len: self.len,
+        }
+    }
+
+    fn fork(&self) -> Self {
+        let slice = {
+            let guard = self.shared.lock().unwrap();
+            guard[..self.len].to_vec()
+        };
+        Self {
+            len: slice.len(),
+            shared: Arc::new(std::sync::Mutex::new(slice)),
+        }
+    }
+}
+
+impl std::iter::FromIterator<[u32; 3]> for SharedIdxPos {
+    fn from_iter<I: IntoIterator<Item = [u32; 3]>>(iter: I) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
 pub(super) struct QsaLayerCache {
     kv: PreallocatedKvCache,
+    /// Per-layer indexer key pooling compression ratio (`0` when no indexer).
+    kpool: usize,
     /// Incomplete tail of raw indexer keys (before norm & RoPE): `[len % kpool, idx_dim]` F16.
     idx_tail_k: Option<Tensor>,
-    /// Pre-normed, pre-rotated pooled keys: `[len / kpool, idx_dim]` F16.
-    idx_pooled_k: Option<Tensor>,
+    /// Pre-normed, pre-rotated pooled keys: `[len / kpool, idx_dim]` F16 (preallocated COW buffer).
+    idx_pooled_k: Option<PreallocatedPooledK>,
+    /// Preallocated `[kpool, idx_dim]` F16 backing storage for single-token decode tail updates.
+    idx_tail_buf: Option<Tensor>,
+    /// Earliest `kv.len` with a live incomplete `idx_tail_k` view into `idx_tail_buf` (`usize::MAX` if none).
+    idx_tail_pin: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-token 3-axis M-RoPE positions for every cached key `0..len`.
-    idx_pos: Vec<[u32; 3]>,
+    idx_pos: SharedIdxPos,
     /// Bounded speculative rollback backup for `idx_tail_k`.
     idx_rollback: Option<QsaIdxRollback>,
 }
 
 impl QsaLayerCache {
     pub(super) fn checkpoint(&self) -> Self {
+        use std::sync::atomic::Ordering;
+        let tail_pin = if self.idx_tail_k.is_some() {
+            self.kv.len
+        } else {
+            usize::MAX
+        };
+        if Arc::strong_count(&self.idx_tail_pin) <= 1 {
+            self.idx_tail_pin.store(tail_pin, Ordering::Release);
+        } else {
+            self.idx_tail_pin.fetch_min(tail_pin, Ordering::AcqRel);
+        }
         Self {
             kv: self.kv.share_checkpoint(),
+            kpool: self.kpool,
             idx_tail_k: self.idx_tail_k.clone(),
-            idx_pooled_k: self.idx_pooled_k.clone(),
-            idx_pos: self.idx_pos.clone(),
+            idx_pooled_k: self.idx_pooled_k.as_ref().map(PreallocatedPooledK::share_checkpoint),
+            idx_tail_buf: self.idx_tail_buf.clone(),
+            idx_tail_pin: Arc::clone(&self.idx_tail_pin),
+            idx_pos: self.idx_pos.checkpoint(),
             idx_rollback: None,
         }
     }
@@ -1938,22 +2998,27 @@ impl QsaLayerCache {
         let idx_pooled_k = self
             .idx_pooled_k
             .as_ref()
-            .map(copy_persistent_tensor)
+            .map(PreallocatedPooledK::fork)
             .transpose()?;
         Ok(Self {
             kv,
+            kpool: self.kpool,
             idx_tail_k,
             idx_pooled_k,
-            idx_pos: self.idx_pos.clone(),
+            idx_tail_buf: None,
+            idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            idx_pos: self.idx_pos.fork(),
             idx_rollback: None,
         })
     }
 
-    pub(super) fn discard_newest(&mut self, count: usize, kpool: usize) -> Result<()> {
+    pub(super) fn discard_newest(&mut self, count: usize) -> Result<()> {
         let rb = self.idx_rollback.take();
         if count == 0 {
             return Ok(());
         }
+        self.idx_tail_buf = None;
+        self.idx_tail_pin = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         anyhow::ensure!(
             count < self.kv.len,
             "cannot discard all {} QSA KV tokens",
@@ -1961,12 +3026,13 @@ impl QsaLayerCache {
         );
         self.kv.len -= count;
         let retained = self.kv.len;
+        let kpool = self.kpool;
         if let Some(kept_pools) = retained.checked_div(kpool) {
             if let Some(pooled) = self.idx_pooled_k.as_mut() {
                 if kept_pools == 0 {
                     self.idx_pooled_k = None;
                 } else {
-                    *pooled = pooled.narrow(0, 0, kept_pools)?;
+                    pooled.truncate(kept_pools);
                 }
             }
             let rem = retained % kpool;
@@ -1998,11 +3064,17 @@ impl QsaLayerCache {
                     clen - rem,
                     rem,
                 )?)?);
-            } else if let Some(tail) = self.idx_tail_k.as_mut() {
+            } else {
+                let tail = self
+                    .idx_tail_k
+                    .as_mut()
+                    .context("QSA indexer rollback missing tail without speculative snapshot")?;
                 let tlen = tail.dim(0)?;
-                if tlen >= rem {
-                    *tail = tail.narrow(0, 0, rem)?;
-                }
+                anyhow::ensure!(
+                    tlen >= rem,
+                    "QSA indexer rollback without snapshot has tail length {tlen} < remainder {rem}"
+                );
+                *tail = tail.narrow(0, 0, rem)?;
             }
         }
         if self.idx_pos.len() > retained {
@@ -2027,7 +3099,7 @@ impl QsaLayerCache {
         let pooled_bytes = self
             .idx_pooled_k
             .as_ref()
-            .map_or(0, |t| t.elem_count() * t.dtype().size_in_bytes());
+            .map_or(0, PreallocatedPooledK::bytes);
         kv_bytes + tail_bytes + pooled_bytes + self.idx_pos.len() * std::mem::size_of::<[u32; 3]>()
     }
 
@@ -2041,15 +3113,129 @@ impl QsaLayerCache {
         self.kv.len
     }
 
+    pub(super) fn is_unique_owner(&self) -> bool {
+        self.kv.is_unique_owner()
+            && self
+                .idx_pooled_k
+                .as_ref()
+                .is_none_or(PreallocatedPooledK::is_unique_owner)
+    }
+
+    pub(super) fn kv_end(&self) -> usize {
+        self.kv.start.saturating_add(self.kv.len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn kv_k_id(&self) -> candle_core::TensorId {
+        self.kv.k.id()
+    }
+
+    pub(super) fn reset_protected_end_if_only(&self, max_holders: usize, protected_end: usize) {
+        self.kv
+            .reset_protected_end_if_only(max_holders, protected_end);
+        if self.kpool > 0
+            && let Some(pooled) = &self.idx_pooled_k
+        {
+            pooled.reset_protected_end_if_only(max_holders, protected_end / self.kpool);
+        }
+    }
+
     /// Clear copy-on-write high-water mark when this cache is the unique owner,
     /// so subsequent speculative checkpoints do not trigger spurious KV detach copies.
     pub(super) fn reset_unique_owner(&mut self) {
-        if Arc::strong_count(&self.kv.state_owner) <= 1 {
+        if self.kv.is_unique_owner() {
             self.kv
                 .state_owner
                 .store(0, std::sync::atomic::Ordering::Release);
         }
+        if let Some(pooled) = self.idx_pooled_k.as_mut() {
+            pooled.reset_unique_owner();
+        }
+        if Arc::strong_count(&self.idx_tail_pin) <= 1 {
+            self.idx_tail_pin
+                .store(usize::MAX, std::sync::atomic::Ordering::Release);
+        }
     }
+
+    pub(crate) fn export_disk_tensors(&self) -> Result<QsaExportedTensors> {
+        let kv = self.kv.active_f16()?;
+        let idx_pooled_k = self
+            .idx_pooled_k
+            .as_ref()
+            .map(PreallocatedPooledK::active_f16)
+            .transpose()?;
+        Ok(QsaExportedTensors {
+            kpool: self.kpool,
+            kv,
+            idx_pooled_k,
+            idx_tail_k: self.idx_tail_k.clone(),
+        })
+    }
+
+    pub(crate) fn import_disk_tensors(
+        kpool: usize,
+        k: Tensor,
+        v: Tensor,
+        idx_pooled_k: Option<Tensor>,
+        idx_tail_k: Option<Tensor>,
+    ) -> Result<Self> {
+        let kv = PreallocatedKvCache::from_f16(k, v)?;
+        let len = kv.len;
+        let idx_pooled_k = match idx_pooled_k {
+            Some(t) if t.elem_count() > 0 => Some(PreallocatedPooledK::from_initial_f16(&t)?),
+            _ => None,
+        };
+        let idx_tail_k = match idx_tail_k {
+            Some(t) if t.elem_count() > 0 => Some(copy_persistent_tensor(&t)?),
+            _ => None,
+        };
+        if kpool > 0 {
+            let expected_pools = len / kpool;
+            let actual_pools = idx_pooled_k.as_ref().map_or(0, PreallocatedPooledK::len);
+            anyhow::ensure!(
+                actual_pools == expected_pools,
+                "QSA disk restore pooled key count {actual_pools} != expected {expected_pools}"
+            );
+            let expected_rem = len % kpool;
+            let actual_rem = idx_tail_k
+                .as_ref()
+                .map(|t| t.dim(0))
+                .transpose()?
+                .unwrap_or(0);
+            anyhow::ensure!(
+                actual_rem == expected_rem,
+                "QSA disk restore tail length {actual_rem} != expected {expected_rem}"
+            );
+        }
+        let idx_pos = (0..len)
+            .map(|p| {
+                let pos = u32::try_from(p).context("QSA disk restore position exceeds u32")?;
+                Ok([pos, pos, pos])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            kv,
+            kpool,
+            idx_tail_k,
+            idx_pooled_k,
+            idx_tail_buf: None,
+            idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            idx_pos: SharedIdxPos::from_vec(idx_pos),
+            idx_rollback: None,
+        })
+    }
+}
+
+pub(crate) struct QsaExportedTensors {
+    pub(crate) kpool: usize,
+    pub(crate) kv: (Tensor, Tensor),
+    pub(crate) idx_pooled_k: Option<Tensor>,
+    pub(crate) idx_tail_k: Option<Tensor>,
+}
+
+pub(crate) enum Qwen4ExportedLayer {
+    DeltaNet(Option<(Tensor, Tensor)>),
+    Qsa(Option<QsaExportedTensors>),
 }
 
 enum QsaQkvProj {
@@ -2229,75 +3415,105 @@ impl QsaAttentionBlock {
         cache: &mut Option<QsaLayerCache>,
         axis_positions: &[[u32; 3]],
         cached_rope: Option<(&Tensor, &Tensor)>,
+        pool_rope: Option<(&Tensor, &Tensor)>,
         keep_speculative_snapshots: bool,
     ) -> Result<Tensor> {
         let (seq_len, _hidden) = cur.dims2()?;
         let device = cur.device();
+        let _ = pool_rope;
+
+        let prev_len = cache.as_ref().map_or(0, |c| c.kv.len);
+        let total_len = prev_len + seq_len;
+        let needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
+            let n_top_pools = idx.top_k / idx.compress_ratio;
+            let max_visible_pools = total_len / idx.compress_ratio;
+            max_visible_pools > n_top_pools
+        });
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let all_sparse = needs_sparse
+            && self.indexer.as_ref().is_some_and(|idx| {
+                let kpool = idx.compress_ratio;
+                let n_top_pools = idx.top_k / kpool;
+                prev_len > n_top_pools * kpool + kpool - 2
+            });
 
         let q_out_dim = self.num_heads * 2 * self.head_dim;
         let kv_out_dim = self.num_kv_heads * self.head_dim;
-        let (q_flat, k_flat, v_flat) = match &self.qkv_proj {
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut pre_idx_q_f32: Option<Tensor> = None;
+        let (q_flat, k_flat, v_flat, pre_idx_k_f32) = match &self.qkv_proj {
             QsaQkvProj::Grouped(proj) => {
-                let qkv = proj.forward(cur)?;
+                // A prompt chunk projects straight into the three column groups.
                 #[cfg(target_os = "macos")]
-                if device.is_metal() {
-                    super::qwen4_metal::split_3_cols(&qkv, q_out_dim, kv_out_dim, kv_out_dim)?
-                } else {
-                    let q = qkv.narrow(1, 0, q_out_dim)?.contiguous()?;
-                    let k = qkv.narrow(1, q_out_dim, kv_out_dim)?.contiguous()?;
-                    let v = qkv
-                        .narrow(1, q_out_dim + kv_out_dim, kv_out_dim)?
-                        .contiguous()?;
-                    (q, k, v)
-                }
+                let planes = proj.forward_split(cur, &[q_out_dim, kv_out_dim, kv_out_dim])?;
                 #[cfg(not(target_os = "macos"))]
+                let planes: Option<Vec<Tensor>> = None;
+                if let Some(mut planes) = planes
+                    && planes.len() == 3
+                    && let (Some(v), Some(k), Some(q)) = (planes.pop(), planes.pop(), planes.pop())
                 {
-                    let q = qkv.narrow(1, 0, q_out_dim)?.contiguous()?;
-                    let k = qkv.narrow(1, q_out_dim, kv_out_dim)?.contiguous()?;
-                    let v = qkv
-                        .narrow(1, q_out_dim + kv_out_dim, kv_out_dim)?
-                        .contiguous()?;
-                    (q, k, v)
+                    (q, k, v, None)
+                } else {
+                    let qkv = proj.forward(cur)?;
+                    #[cfg(target_os = "macos")]
+                    if device.is_metal() {
+                        let (q, k, v) = super::qwen4_metal::split_3_cols(
+                            &qkv, q_out_dim, kv_out_dim, kv_out_dim,
+                        )?;
+                        (q, k, v, None)
+                    } else {
+                        let q = qkv.narrow(1, 0, q_out_dim)?.contiguous()?;
+                        let k = qkv.narrow(1, q_out_dim, kv_out_dim)?.contiguous()?;
+                        let v = qkv
+                            .narrow(1, q_out_dim + kv_out_dim, kv_out_dim)?
+                            .contiguous()?;
+                        (q, k, v, None)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let q = qkv.narrow(1, 0, q_out_dim)?.contiguous()?;
+                        let k = qkv.narrow(1, q_out_dim, kv_out_dim)?.contiguous()?;
+                        let v = qkv
+                            .narrow(1, q_out_dim + kv_out_dim, kv_out_dim)?
+                            .contiguous()?;
+                        (q, k, v, None)
+                    }
                 }
             }
-            QsaQkvProj::Separate { q, k, v } => (q.forward(cur)?, k.forward(cur)?, v.forward(cur)?),
-        };
-
-        // Q projection outputs interleaved [q | gate] per head.
-        let (q_raw, gate) = {
-            #[cfg(target_os = "macos")]
-            if device.is_metal() {
-                super::qwen4_metal::qsa_split_q_gate(
-                    &q_flat,
-                    seq_len,
-                    self.num_heads,
-                    self.head_dim,
-                )?
-            } else {
-                let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
-                let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
-                let gate = q_full
-                    .narrow(2, 1, 1)?
-                    .squeeze(2)?
-                    .contiguous()?
-                    .reshape((seq_len, self.num_heads * self.head_dim))?;
-                (q_raw, gate)
+            QsaQkvProj::Separate { q, k, v } => {
+                #[cfg(feature = "cuda")]
+                if device.is_cuda()
+                    && cur.dtype() == DType::F32
+                    && seq_len <= super::qwen4_cuda::MATVEC_MAX_ROWS
+                    && let (Some(qw), Some(kw), Some(vw)) =
+                        (q.cuda_quant(), k.cuda_quant(), v.cuda_quant())
+                {
+                    let ikw = self
+                        .indexer
+                        .as_ref()
+                        .and_then(|idx| idx.k_proj.cuda_quant())
+                        .map(Arc::as_ref);
+                    let iqw = if all_sparse {
+                        self.indexer
+                            .as_ref()
+                            .and_then(|idx| idx.q_proj.cuda_quant())
+                            .map(Arc::as_ref)
+                    } else {
+                        None
+                    };
+                    let (qf, kf, vf, ik_opt, iq_opt) =
+                        super::qwen4_cuda::qmatvec5_dp4a(cur, qw, kw, Some(vw), ikw, iqw)?;
+                    pre_idx_q_f32 = iq_opt;
+                    (qf, kf, vf.expect("vw was Some"), ik_opt)
+                } else {
+                    (q.forward(cur)?, k.forward(cur)?, v.forward(cur)?, None)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    (q.forward(cur)?, k.forward(cur)?, v.forward(cur)?, None)
+                }
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
-                let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
-                let gate = q_full
-                    .narrow(2, 1, 1)?
-                    .squeeze(2)?
-                    .contiguous()?
-                    .reshape((seq_len, self.num_heads * self.head_dim))?;
-                (q_raw, gate)
-            }
         };
-
-        let k_raw = k_flat.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
-        let v_raw = v_flat.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
 
         let owned_rope;
         let (cos, sin) = match cached_rope {
@@ -2308,151 +3524,451 @@ impl QsaAttentionBlock {
             }
         };
 
-        let (q, k) = {
-            #[cfg(target_os = "macos")]
-            if device.is_metal() && self.head_dim <= 256 {
-                let q = super::qwen4_metal::rmsnorm_partial_rope_transpose(
-                    &q_raw,
-                    &self.q_norm,
-                    cos,
-                    sin,
-                    self.eps as f32,
-                )?;
-                let k = super::qwen4_metal::rmsnorm_partial_rope_transpose(
-                    &k_raw,
-                    &self.k_norm,
-                    cos,
-                    sin,
-                    self.eps as f32,
-                )?;
-                (q, k)
-            } else {
-                let q = rms_norm_f32(&q_raw, &self.q_norm, self.eps)?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?;
-                let k = rms_norm_f32(&k_raw, &self.k_norm, self.eps)?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?;
-                (
-                    self.rope.apply_cached(&q, cos, sin)?,
-                    self.rope.apply_cached(&k, cos, sin)?,
-                )
-            }
-            #[cfg(not(target_os = "macos"))]
+        let mut pre_q_idx: Option<Tensor> = None;
+        #[cfg(feature = "cuda")]
+        let can_fuse_prep_1 = device.is_cuda()
+            && seq_len == 1
+            && !keep_speculative_snapshots
+            && q_flat.dtype() == DType::F32
+            && k_flat.dtype() == DType::F32
+            && v_flat.dtype() == DType::F32
+            && self.indexer.as_ref().is_none_or(|idx| idx.head_dim <= 256);
+        #[cfg(not(feature = "cuda"))]
+        let can_fuse_prep_1 = false;
+
+        let (q, gate, layer_cache) = if can_fuse_prep_1 {
+            #[cfg(feature = "cuda")]
             {
-                let q = rms_norm_f32(&q_raw, &self.q_norm, self.eps)?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?;
-                let k = rms_norm_f32(&k_raw, &self.k_norm, self.eps)?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?;
-                (
-                    self.rope.apply_cached(&q, cos, sin)?,
-                    self.rope.apply_cached(&k, cos, sin)?,
-                )
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                if cache.is_none() {
+                    let kv = PreallocatedKvCache::empty_f16(
+                        self.num_kv_heads,
+                        self.head_dim,
+                        1,
+                        device,
+                    )?;
+                    *cache = Some(QsaLayerCache {
+                        kv,
+                        kpool: self.indexer.as_ref().map_or(0, |idx| idx.compress_ratio),
+                        idx_tail_k: None,
+                        idx_pooled_k: None,
+                        idx_tail_buf: None,
+                        idx_tail_pin: Arc::new(AtomicUsize::new(usize::MAX)),
+                        idx_pos: SharedIdxPos::from_slice(&[]),
+                        idx_rollback: None,
+                    });
+                }
+                let layer_cache = cache.as_mut().unwrap();
+                let (kv_k_buf, kv_v_buf, kv_write_pos) = layer_cache.kv.reserve(1)?;
+                layer_cache.idx_pos.extend_from_slice(axis_positions);
+
+                let q_out = if let Some(idx) = &self.indexer {
+                    let new_raw_f32 = match pre_idx_k_f32 {
+                        Some(t) => t,
+                        None => idx.k_proj.forward(cur)?,
+                    };
+                    let iq_raw_opt = if all_sparse {
+                        Some(match pre_idx_q_f32.take() {
+                            Some(t) => t,
+                            None => idx.q_proj.forward(cur)?,
+                        })
+                    } else {
+                        None
+                    };
+
+                    let kpool = idx.compress_ratio;
+                    let old_pools = prev_len / kpool;
+                    layer_cache.idx_rollback = None;
+                    if Arc::strong_count(&layer_cache.idx_tail_pin) <= 1 {
+                        layer_cache.idx_tail_pin.store(usize::MAX, Ordering::Release);
+                    } else {
+                        let pin = layer_cache.idx_tail_pin.load(Ordering::Acquire);
+                        if pin != usize::MAX
+                            && (prev_len < pin || prev_len / kpool != pin / kpool)
+                        {
+                            layer_cache.idx_tail_buf = None;
+                            layer_cache.idx_tail_pin = Arc::new(AtomicUsize::new(usize::MAX));
+                        }
+                    }
+                    let rem_in = prev_len % kpool;
+                    let rem_after = (rem_in + 1) % kpool;
+                    let n_add = usize::from(rem_in + 1 == kpool);
+                    let new_pools = old_pools + n_add;
+
+                    if layer_cache.idx_tail_buf.is_none() {
+                        let buf = match layer_cache.idx_tail_k.as_ref() {
+                            Some(prev_tail) if rem_in > 0 && rem_in < kpool => {
+                                let pad = Tensor::zeros(
+                                    (kpool - rem_in, idx.head_dim),
+                                    DType::F16,
+                                    device,
+                                )?;
+                                Tensor::cat(&[prev_tail, &pad], 0)?
+                            }
+                            _ => Tensor::zeros((kpool, idx.head_dim), DType::F16, device)?,
+                        };
+                        layer_cache.idx_tail_buf = Some(buf);
+                    }
+                    if n_add > 0 {
+                        match layer_cache.idx_pooled_k.as_mut() {
+                            Some(pooled) => {
+                                pooled.reserve(1)?;
+                            }
+                            None => {
+                                let init_cap =
+                                    (layer_cache.kv.capacity / kpool + 4).max(new_pools);
+                                layer_cache.idx_pooled_k = Some(PreallocatedPooledK::empty_f16(
+                                    init_cap,
+                                    idx.head_dim,
+                                    device,
+                                )?);
+                            }
+                        }
+                    }
+                    let owned_pool_rope;
+                    let (p_cos, p_sin) = if n_add > 0 {
+                        match pool_rope {
+                            Some(pair) => pair,
+                            None => {
+                                let first_pos = layer_cache.idx_pos.at(old_pools * kpool);
+                                owned_pool_rope =
+                                    self.rope.cos_sin_for_axes(&[first_pos], device)?;
+                                (&owned_pool_rope.0, &owned_pool_rope.1)
+                            }
+                        }
+                    } else {
+                        (cos, sin)
+                    };
+                    let tail_buf = layer_cache.idx_tail_buf.as_ref().unwrap();
+                    let pooled_buf = layer_cache
+                        .idx_pooled_k
+                        .as_ref()
+                        .map_or(tail_buf, |p| &p.data);
+                    let (q_out, q_idx_normed) = super::qwen4_cuda::qsa_prep_1(
+                        &q_flat,
+                        self.num_heads,
+                        2 * self.head_dim,
+                        &self.q_norm,
+                        &k_flat,
+                        &v_flat,
+                        &self.k_norm,
+                        &kv_k_buf,
+                        &kv_v_buf,
+                        kv_write_pos,
+                        cos,
+                        sin,
+                        self.eps as f32,
+                        Some(super::qwen4_cuda::QsaIdxPrep {
+                            k_raw: &new_raw_f32,
+                            tail_buf,
+                            pooled_buf,
+                            k_norm: &idx.k_norm,
+                            pool_cos: p_cos,
+                            pool_sin: p_sin,
+                            rem_in,
+                            kpool,
+                            old_pools,
+                            q_raw_and_norm: iq_raw_opt
+                                .as_ref()
+                                .map(|qr| (qr, &idx.q_norm, idx.n_heads)),
+                        }),
+                    )?;
+                    pre_q_idx = q_idx_normed;
+                    if n_add > 0 {
+                        layer_cache.idx_pooled_k.as_mut().unwrap().commit_one();
+                    }
+                    layer_cache.idx_tail_k = (rem_after > 0)
+                        .then(|| tail_buf.narrow(0, 0, rem_after))
+                        .transpose()?;
+                    q_out
+                } else {
+                    let (q_out, _) = super::qwen4_cuda::qsa_prep_1(
+                        &q_flat,
+                        self.num_heads,
+                        2 * self.head_dim,
+                        &self.q_norm,
+                        &k_flat,
+                        &v_flat,
+                        &self.k_norm,
+                        &kv_k_buf,
+                        &kv_v_buf,
+                        kv_write_pos,
+                        cos,
+                        sin,
+                        self.eps as f32,
+                        None,
+                    )?;
+                    q_out
+                };
+                layer_cache.kv.commit(1)?;
+                (q_out, None, layer_cache)
             }
-        };
-        let v = v_raw.transpose(0, 1)?.unsqueeze(0)?; // [1, KV_H, T, D]
-
-        // Update KV cache and incremental indexer tail/pooled keys.
-        let prev_len = cache.as_ref().map_or(0, |c| c.kv.len);
-        let total_len = prev_len + seq_len;
-
-        let idx_k_new = if let Some(idx) = &self.indexer {
-            Some(idx.k_proj.forward(cur)?.to_dtype(DType::F16)?)
+            #[cfg(not(feature = "cuda"))]
+            {
+                unreachable!()
+            }
         } else {
-            None
-        };
+            let k_raw = k_flat.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
+            let v_raw = v_flat.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
 
-        let layer_cache = match cache {
-            Some(c) => {
-                c.kv.append(&k, &v)?;
-                c.idx_pos.extend_from_slice(axis_positions);
-                c
-            }
-            None => {
-                let kv = PreallocatedKvCache::from_initial_kv(&k, &v)?;
-                *cache = Some(QsaLayerCache {
-                    kv,
-                    idx_tail_k: None,
-                    idx_pooled_k: None,
-                    idx_pos: axis_positions.to_vec(),
-                    idx_rollback: None,
-                });
-                cache.as_mut().unwrap()
-            }
-        };
-
-        // Incrementally pool any newly completed blocks of `kpool` tokens using O(1) tail storage.
-        if let Some(idx) = &self.indexer
-            && let Some(new_raw) = idx_k_new
-        {
-            let kpool = idx.compress_ratio;
-            let old_pools = prev_len / kpool;
-            let prev_tail = layer_cache.idx_tail_k.take();
-            if keep_speculative_snapshots {
-                layer_cache.idx_rollback = Some(QsaIdxRollback {
-                    prev_tail: prev_tail.clone(),
-                    pass_raw_k: new_raw.clone(),
-                });
-            } else {
-                layer_cache.idx_rollback = None;
-            }
-            let combined = match prev_tail {
-                Some(tail) => Tensor::cat(&[&tail, &new_raw], 0)?,
-                None => new_raw,
-            };
-            let combined_len = combined.dim(0)?;
-            let n_add = combined_len / kpool;
-            let rem = combined_len % kpool;
-            if n_add > 0 {
-                let new_pools = old_pools + n_add;
-                let block_rows = combined
-                    .narrow(0, 0, n_add * kpool)?
-                    .to_dtype(DType::F32)?
-                    .reshape((n_add, kpool, idx.head_dim))?;
-                let mean_k = block_rows.mean(1)?; // [n_add, idx_dim]
-                let normed_k = rms_norm_f32(&mean_k, &idx.k_norm, self.eps)?; // [n_add, idx_dim]
-                let pool_first_pos: Vec<[u32; 3]> = (old_pools..new_pools)
-                    .map(|p| layer_cache.idx_pos[p * kpool])
-                    .collect();
-                let rotated = self
-                    .rope
-                    .apply(
-                        &normed_k.reshape((1, 1, n_add, idx.head_dim))?,
-                        &pool_first_pos,
-                    )?
-                    .reshape((n_add, idx.head_dim))?
-                    .to_dtype(DType::F16)?;
-                layer_cache.idx_pooled_k = Some(match layer_cache.idx_pooled_k.take() {
-                    Some(old) => Tensor::cat(&[&old, &rotated], 0)?,
-                    None => rotated,
-                });
-            }
-            layer_cache.idx_tail_k = if rem > 0 {
-                Some(copy_persistent_tensor(&combined.narrow(
-                    0,
-                    n_add * kpool,
-                    rem,
-                )?)?)
+            // On CUDA one kernel per projection norms, rotates and lays out the
+            // heads, and the gate is read from the query projection at the end.
+            #[cfg(feature = "cuda")]
+            let fused_qk = if device.is_cuda()
+                && q_flat.dtype() == DType::F32
+                && k_flat.dtype() == DType::F32
+            {
+                Some((
+                    super::qwen4_cuda::norm_rope(
+                        &q_flat,
+                        self.num_heads,
+                        2 * self.head_dim,
+                        self.head_dim,
+                        &self.q_norm,
+                        cos,
+                        sin,
+                        self.eps as f32,
+                    )?,
+                    super::qwen4_cuda::norm_rope(
+                        &k_flat,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        self.head_dim,
+                        &self.k_norm,
+                        cos,
+                        sin,
+                        self.eps as f32,
+                    )?,
+                ))
             } else {
                 None
             };
-        }
+            #[cfg(not(feature = "cuda"))]
+            let fused_qk: Option<(Tensor, Tensor)> = None;
+            let (q, k, gate) = match fused_qk {
+                Some((q, k)) => (q, k, None),
+                None => {
+                    // Q projection outputs interleaved [q | gate] per head.
+                    let (q_raw, gate) = {
+                        #[cfg(target_os = "macos")]
+                        if device.is_metal() {
+                            super::qwen4_metal::qsa_split_q_gate(
+                                &q_flat,
+                                seq_len,
+                                self.num_heads,
+                                self.head_dim,
+                            )?
+                        } else {
+                            let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
+                            let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+                            let gate = q_full
+                                .narrow(2, 1, 1)?
+                                .squeeze(2)?
+                                .contiguous()?
+                                .reshape((seq_len, self.num_heads * self.head_dim))?;
+                            (q_raw, gate)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
+                            let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+                            let gate = q_full
+                                .narrow(2, 1, 1)?
+                                .squeeze(2)?
+                                .contiguous()?
+                                .reshape((seq_len, self.num_heads * self.head_dim))?;
+                            (q_raw, gate)
+                        }
+                    };
+
+                    let (q, k) = {
+                        #[cfg(target_os = "macos")]
+                        if device.is_metal() && self.head_dim <= 256 {
+                            let q = super::qwen4_metal::rmsnorm_partial_rope_transpose(
+                                &q_raw,
+                                &self.q_norm,
+                                cos,
+                                sin,
+                                self.eps as f32,
+                            )?;
+                            let k = super::qwen4_metal::rmsnorm_partial_rope_transpose(
+                                &k_raw,
+                                &self.k_norm,
+                                cos,
+                                sin,
+                                self.eps as f32,
+                            )?;
+                            (q, k)
+                        } else {
+                            let q = rms_norm_f32(&q_raw, &self.q_norm, self.eps)?
+                                .transpose(0, 1)?
+                                .unsqueeze(0)?;
+                            let k = rms_norm_f32(&k_raw, &self.k_norm, self.eps)?
+                                .transpose(0, 1)?
+                                .unsqueeze(0)?;
+                            (
+                                self.rope.apply_cached(&q, cos, sin)?,
+                                self.rope.apply_cached(&k, cos, sin)?,
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let q = rms_norm_f32(&q_raw, &self.q_norm, self.eps)?
+                                .transpose(0, 1)?
+                                .unsqueeze(0)?;
+                            let k = rms_norm_f32(&k_raw, &self.k_norm, self.eps)?
+                                .transpose(0, 1)?
+                                .unsqueeze(0)?;
+                            (
+                                self.rope.apply_cached(&q, cos, sin)?,
+                                self.rope.apply_cached(&k, cos, sin)?,
+                            )
+                        }
+                    };
+                    (q, k, Some(gate))
+                }
+            };
+            let v = v_raw.transpose(0, 1)?.unsqueeze(0)?; // [1, KV_H, T, D]
+
+            let idx_k_raw_f32 = if let Some(idx) = &self.indexer {
+                Some(match pre_idx_k_f32 {
+                    Some(t) => t,
+                    None => idx.k_proj.forward(cur)?,
+                })
+            } else {
+                None
+            };
+
+            let layer_cache = match cache {
+                Some(c) => {
+                    c.kv.append(&k, &v)?;
+                    c.idx_pos.extend_from_slice(axis_positions);
+                    c
+                }
+                None => {
+                    let kv = PreallocatedKvCache::from_initial_kv(&k, &v)?;
+                    *cache = Some(QsaLayerCache {
+                        kv,
+                        kpool: self.indexer.as_ref().map_or(0, |idx| idx.compress_ratio),
+                        idx_tail_k: None,
+                        idx_pooled_k: None,
+                        idx_tail_buf: None,
+                        idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+                        idx_pos: SharedIdxPos::from_slice(axis_positions),
+                        idx_rollback: None,
+                    });
+                    cache.as_mut().unwrap()
+                }
+            };
+
+            if let Some(idx) = &self.indexer
+                && let Some(new_raw_f32) = idx_k_raw_f32
+            {
+                let kpool = idx.compress_ratio;
+                let old_pools = prev_len / kpool;
+                layer_cache.idx_tail_buf = None;
+                layer_cache.idx_tail_pin =
+                    Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+                let new_raw = new_raw_f32.to_dtype(DType::F16)?;
+                let prev_tail = layer_cache.idx_tail_k.take();
+                if keep_speculative_snapshots {
+                    layer_cache.idx_rollback = Some(QsaIdxRollback {
+                        prev_tail: prev_tail.clone(),
+                        pass_raw_k: new_raw.clone(),
+                    });
+                } else {
+                    layer_cache.idx_rollback = None;
+                }
+                let combined = match prev_tail {
+                    Some(tail) => Tensor::cat(&[&tail, &new_raw], 0)?,
+                    None => new_raw,
+                };
+                let combined_len = combined.dim(0)?;
+                let n_add = combined_len / kpool;
+                let rem = combined_len % kpool;
+                if n_add > 0 {
+                    let new_pools = old_pools + n_add;
+                    let block_rows = combined
+                        .narrow(0, 0, n_add * kpool)?
+                        .to_dtype(DType::F32)?
+                        .reshape((n_add, kpool, idx.head_dim))?;
+                    let mean_k = block_rows.mean(1)?; // [n_add, idx_dim]
+                    let normed_k = rms_norm_f32(&mean_k, &idx.k_norm, self.eps)?; // [n_add, idx_dim]
+                    let pool_first_pos: Vec<[u32; 3]> = (old_pools..new_pools)
+                        .map(|p| layer_cache.idx_pos.at(p * kpool))
+                        .collect();
+                    let rotated = self
+                        .rope
+                        .apply(
+                            &normed_k.reshape((1, 1, n_add, idx.head_dim))?,
+                            &pool_first_pos,
+                        )?
+                        .reshape((n_add, idx.head_dim))?
+                        .to_dtype(DType::F16)?;
+                    match layer_cache.idx_pooled_k.as_mut() {
+                        Some(pooled) => pooled.append(&rotated)?,
+                        None => {
+                            layer_cache.idx_pooled_k =
+                                Some(PreallocatedPooledK::from_initial_f16(&rotated)?);
+                        }
+                    }
+                }
+                layer_cache.idx_tail_k = if rem > 0 {
+                    Some(copy_persistent_tensor(
+                        &combined.narrow(0, n_add * kpool, rem)?,
+                    )?)
+                } else {
+                    None
+                };
+            }
+            (q, gate, layer_cache)
+        };
 
         let (k_all, v_all) = layer_cache.kv.active_f16()?;
         let scale = 1.0 / (self.head_dim as f32).sqrt();
 
-        // Check whether every query in this chunk fits inside the QSA top-k pool budget.
-        let needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
-            let n_top_pools = idx.top_k / idx.compress_ratio;
-            let max_visible_pools = total_len / idx.compress_ratio;
-            max_visible_pools > n_top_pools
-        });
-
         let attn_out = if !needs_sparse {
-            if let Some(out) = try_fused_f16_sdpa_native(&q, &k_all, &v_all, seq_len > 1, scale)? {
-                out.to_dtype(DType::F32)?
+            #[cfg(feature = "cuda")]
+            let cuda_dense = if device.is_cuda()
+                && seq_len <= super::qwen4_cuda::MATVEC_MAX_ROWS
+                && q.dtype() == DType::F32
+                && layer_cache.kv.k.is_contiguous()
+                && layer_cache.kv.v.is_contiguous()
+                && layer_cache.kv.k.dtype() == DType::F16
+                && layer_cache.kv.v.dtype() == DType::F16
+                && self.num_kv_heads > 0
+                && self.num_heads.is_multiple_of(self.num_kv_heads)
+                && (self.num_heads / self.num_kv_heads).is_multiple_of(4)
+                && self.head_dim <= 256
+            {
+                Some(super::qwen4_cuda::qsa_dense_few(
+                    &q,
+                    &layer_cache.kv.k,
+                    &layer_cache.kv.v,
+                    layer_cache.kv.start,
+                    prev_len,
+                    scale,
+                )?)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let cuda_dense: Option<Tensor> = None;
+            if let Some(out) = cuda_dense {
+                out
+            } else if seq_len == 1
+                && let Some(out) = super::try_cuda_decode_sdpa(&q, &k_all, &v_all, scale)?
+            {
+                out
+            } else if let Some(out) =
+                try_fused_f16_sdpa_native(&q, &k_all, &v_all, seq_len > 1, scale)?
+            {
+                // The Metal output gate reads F16 as it is.
+                if device.is_metal() {
+                    out
+                } else {
+                    out.to_dtype(DType::F32)?
+                }
             } else {
                 portable_gqa_sdpa(&q, &k_all, &v_all, seq_len > 1, scale)?
             }
@@ -2464,7 +3980,7 @@ impl QsaAttentionBlock {
                 .idx_pooled_k
                 .as_ref()
                 .context("QSA sparse path missing pooled indexer keys")?;
-            let n_pools = pooled_k.dim(0)?;
+            let n_pools = pooled_k.len();
 
             // Partition into leading dense queries (`(rank + 1) / kpool <= n_top_pools`)
             // and trailing sparse queries. For a 4096-token prompt this runs all 2051
@@ -2511,99 +4027,98 @@ impl QsaAttentionBlock {
                 };
 
                 // Compute rotated indexer queries ONLY for sparse rows: [n_idx_heads, n_sparse, idx_dim]
-                let q_idx_raw = idx.q_proj.forward(&cur_sparse)?.reshape((
-                    n_sparse,
-                    idx.n_heads,
-                    idx.head_dim,
-                ))?;
-                let q_idx = rms_norm_f32(&q_idx_raw, &idx.q_norm, self.eps)?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?; // [1, n_idx_heads, n_sparse, idx_dim]
-                let q_idx = self
-                    .rope
-                    .apply_cached(&q_idx, &cos_sparse, &sin_sparse)?
-                    .squeeze(0)?;
-
-                // Pool scores: sum_h relu(q_idx[h] @ pooled_k^T) / sqrt(idx_dim) -> [n_sparse, n_pools].
-                // Flatten heads into rows (`[n_idx_heads * n_sparse, idx_dim] @ [idx_dim, n_pools]`)
-                // so a single 2D F16 Tensor GEMM runs without broadcasting `pooled_k` across heads.
-                let inv_sqrt_d = 1.0f32 / (idx.head_dim as f32).sqrt();
-                let q_flat = q_idx.reshape((idx.n_heads * n_sparse, idx.head_dim))?;
-                let head_dots = if device.is_metal() && pooled_k.dtype() == DType::F16 {
-                    let pooled_t = pooled_k.transpose(0, 1)?.contiguous()?;
-                    q_flat
-                        .to_dtype(DType::F16)?
-                        .matmul(&pooled_t)?
-                        .reshape((idx.n_heads, n_sparse, n_pools))?
-                        .to_dtype(DType::F32)?
+                let q_idx = if let Some(qi) = pre_q_idx.take() {
+                    qi
                 } else {
-                    let pooled_t = pooled_k
-                        .to_dtype(DType::F32)?
-                        .transpose(0, 1)?
-                        .contiguous()?;
-                    q_flat
-                        .matmul(&pooled_t)?
-                        .reshape((idx.n_heads, n_sparse, n_pools))?
-                };
-                let pool_scores = (head_dots.relu()?.sum(0)? * (inv_sqrt_d as f64))?;
-                let scores_host = pool_scores.flatten_all()?.to_vec1::<f32>()?;
-
-                // Select top-`n_top_pools` pool IDs per sparse query (parallel across CPU cores).
-                let first_rank = prev_len + dense_end;
-                let mut top_pool_ids = vec![0u32; n_sparse * n_top_pools];
-                let select_slice = |out_slice: &mut [u32], q_offset: usize| {
-                    let mut pool_order: Vec<(usize, f32)> = Vec::with_capacity(n_pools);
-                    let rows = out_slice.len() / n_top_pools;
-                    for local_q in 0..rows {
-                        let qi = q_offset + local_q;
-                        let rank = first_rank + qi;
-                        let nv = (rank + 1) / kpool;
-                        let row = &scores_host[qi * n_pools..qi * n_pools + nv];
-                        pool_order.clear();
-                        pool_order.extend(row.iter().copied().enumerate());
-                        let nth = n_top_pools - 1;
-                        pool_order.select_nth_unstable_by(nth, |a, b| {
-                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                        });
-                        let dst =
-                            &mut out_slice[local_q * n_top_pools..(local_q + 1) * n_top_pools];
-                        for (dst_slot, &(pool_idx, _)) in
-                            dst.iter_mut().zip(&pool_order[..n_top_pools])
-                        {
-                            *dst_slot = pool_idx as u32;
+                    let q_idx_flat = if dense_end == 0
+                        && let Some(iqf) = pre_idx_q_f32.take()
+                    {
+                        iqf
+                    } else {
+                        idx.q_proj.forward(&cur_sparse)?
+                    };
+                    #[cfg(feature = "cuda")]
+                    let fused_q_idx = if device.is_cuda() && q_idx_flat.dtype() == DType::F32 {
+                        Some(
+                            super::qwen4_cuda::norm_rope(
+                                &q_idx_flat,
+                                idx.n_heads,
+                                idx.head_dim,
+                                idx.head_dim,
+                                &idx.q_norm,
+                                &cos_sparse,
+                                &sin_sparse,
+                                self.eps as f32,
+                            )?
+                            .squeeze(0)?,
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let fused_q_idx: Option<Tensor> = None;
+                    match fused_q_idx {
+                        Some(q_idx) => q_idx,
+                        None => {
+                            let q_idx_raw =
+                                q_idx_flat.reshape((n_sparse, idx.n_heads, idx.head_dim))?;
+                            #[cfg(target_os = "macos")]
+                            if device.is_metal()
+                                && idx.head_dim <= 256
+                                && self.rope.rope_dims <= idx.head_dim
+                            {
+                                super::qwen4_metal::rmsnorm_partial_rope_transpose(
+                                    &q_idx_raw,
+                                    &idx.q_norm,
+                                    &cos_sparse,
+                                    &sin_sparse,
+                                    self.eps as f32,
+                                )?
+                                .squeeze(0)?
+                            } else {
+                                let q_idx = rms_norm_f32(&q_idx_raw, &idx.q_norm, self.eps)?
+                                    .transpose(0, 1)?
+                                    .unsqueeze(0)?;
+                                self.rope
+                                    .apply_cached(&q_idx, &cos_sparse, &sin_sparse)?
+                                    .squeeze(0)?
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                let q_idx = rms_norm_f32(&q_idx_raw, &idx.q_norm, self.eps)?
+                                    .transpose(0, 1)?
+                                    .unsqueeze(0)?;
+                                self.rope
+                                    .apply_cached(&q_idx, &cos_sparse, &sin_sparse)?
+                                    .squeeze(0)?
+                            }
                         }
                     }
                 };
-                if n_sparse >= 32 {
-                    let threads = std::thread::available_parallelism()
-                        .map_or(4, usize::from)
-                        .clamp(1, 16)
-                        .min(n_sparse / 8);
-                    let chunk_q = n_sparse.div_ceil(threads);
-                    std::thread::scope(|scope| {
-                        for (ci, out_chunk) in
-                            top_pool_ids.chunks_mut(chunk_q * n_top_pools).enumerate()
-                        {
-                            let q_off = ci * chunk_q;
-                            scope.spawn(move || select_slice(out_chunk, q_off));
-                        }
-                    });
-                } else {
-                    select_slice(&mut top_pool_ids, 0);
-                }
 
+                let inv_sqrt_d = 1.0f32 / (idx.head_dim as f32).sqrt();
+                let first_rank = prev_len + dense_end;
                 let q_sparse = if dense_end == 0 {
                     q.clone()
                 } else {
                     q.narrow(2, dense_end, n_sparse)?
                 };
+
+                // Fast zero-sync GPU path on Metal: score directly over preallocated
+                // row-major F16 pooled keys -> 4-pass GPU radix Top-K -> sparse F16 SDPA.
                 #[cfg(target_os = "macos")]
                 let metal_sparse = if device.is_metal()
                     && layer_cache.kv.k.is_contiguous()
                     && layer_cache.kv.v.is_contiguous()
-                {
-                    let pool_ids_dev =
-                        Tensor::from_vec(top_pool_ids.clone(), (n_sparse, n_top_pools), device)?;
+                    && let Some(pool_ids_dev) = super::qwen4_metal::try_qsa_indexer_topk_f16(
+                        &q_idx,
+                        pooled_k.backing_f16(),
+                        n_pools,
+                        n_top_pools,
+                        first_rank,
+                        kpool,
+                        inv_sqrt_d,
+                    )? {
                     super::qwen4_metal::try_sparse_qsa_sdpa_f16(
                         &q_sparse,
                         &layer_cache.kv.k,
@@ -2623,63 +4138,180 @@ impl QsaAttentionBlock {
                 if let Some(out) = metal_sparse {
                     Some(out)
                 } else {
-                    let mut per_query_outs = Vec::with_capacity(n_sparse);
-                    let mut selected_ranks: Vec<u32> = Vec::with_capacity(idx.top_k + kpool);
-                    let kv_start = layer_cache.kv.start as u32;
-                    let kv_backing_contiguous =
-                        layer_cache.kv.k.is_contiguous() && layer_cache.kv.v.is_contiguous();
-                    let mut kv_contig: Option<(Tensor, Tensor)> = None;
-
-                    for sq in 0..n_sparse {
-                        let rank = first_rank + sq;
-                        let nv = (rank + 1) / kpool;
-                        let q_i = q_sparse.narrow(2, sq, 1)?;
-                        selected_ranks.clear();
-                        for &pool_idx in &top_pool_ids[sq * n_top_pools..(sq + 1) * n_top_pools] {
-                            let base = pool_idx * kpool as u32;
-                            for offset in 0..kpool as u32 {
-                                selected_ranks.push(base + offset);
-                            }
-                        }
-                        for tail_rank in (nv * kpool)..=rank {
-                            selected_ranks.push(tail_rank as u32);
-                        }
-                        selected_ranks.sort_unstable();
-
-                        let (k_src, v_src) = if kv_backing_contiguous {
-                            if kv_start > 0 {
-                                for slot in &mut selected_ranks {
-                                    *slot += kv_start;
-                                }
-                            }
-                            (&layer_cache.kv.k, &layer_cache.kv.v)
-                        } else {
-                            let pair = match &kv_contig {
-                                Some(pair) => pair,
-                                None => {
-                                    kv_contig.insert((k_all.contiguous()?, v_all.contiguous()?))
-                                }
-                            };
-                            (&pair.0, &pair.1)
-                        };
-                        let idx_tensor = Tensor::new(selected_ranks.as_slice(), device)?;
-                        let k_sel = k_src.index_select(&idx_tensor, 2)?.contiguous()?;
-                        let v_sel = v_src.index_select(&idx_tensor, 2)?.contiguous()?;
-                        let out_i = if let Some(out) =
-                            try_fused_f16_sdpa_native(&q_i, &k_sel, &v_sel, false, scale)?
-                        {
-                            out.to_dtype(DType::F32)?
-                        } else {
-                            portable_gqa_sdpa(&q_i, &k_sel, &v_sel, false, scale)?
-                        };
-                        per_query_outs.push(out_i);
-                    }
-                    Some(if per_query_outs.len() == 1 {
-                        per_query_outs.pop().unwrap()
+                    let pooled_active = pooled_k.active_f16()?;
+                    // A few queries (decode, verification) score their pools in one launch on CUDA.
+                    #[cfg(feature = "cuda")]
+                    let fused_scores = if device.is_cuda()
+                        && n_sparse <= super::qwen4_cuda::MATVEC_MAX_ROWS
+                        && pooled_active.dtype() == DType::F16
+                        && q_idx.dtype() == DType::F32
+                    {
+                        Some(super::qwen4_cuda::qsa_scores(
+                            &q_idx,
+                            &pooled_active,
+                            inv_sqrt_d,
+                        )?)
                     } else {
-                        let refs = per_query_outs.iter().collect::<Vec<_>>();
-                        Tensor::cat(&refs, 2)?
-                    })
+                        None
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let fused_scores: Option<Tensor> = None;
+                    let pool_scores = match fused_scores {
+                        Some(scores) => scores,
+                        None => {
+                            let q_flat = q_idx.reshape((idx.n_heads * n_sparse, idx.head_dim))?;
+                            let pooled_t = pooled_active
+                                .to_dtype(DType::F32)?
+                                .transpose(0, 1)?
+                                .contiguous()?;
+                            let head_dots = q_flat
+                                .matmul(&pooled_t)?
+                                .reshape((idx.n_heads, n_sparse, n_pools))?;
+                            (head_dots.relu()?.sum(0)? * (inv_sqrt_d as f64))?
+                        }
+                    };
+
+                    // CUDA selects the pools and attends on the device: no host
+                    // copy, so a decode step past the dense budget still records
+                    // as a graph, and a prompt's sparse queries run in two launches.
+                    #[cfg(feature = "cuda")]
+                    let cuda_sparse = if device.is_cuda()
+                        && layer_cache.kv.k.is_contiguous()
+                        && layer_cache.kv.v.is_contiguous()
+                        && layer_cache.kv.k.dtype() == DType::F16
+                        && layer_cache.kv.v.dtype() == DType::F16
+                        && pool_scores.dtype() == DType::F32
+                        && q.dtype() == DType::F32
+                        && super::qwen4_cuda::supports_qsa_sparse(
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            idx.top_k,
+                            kpool,
+                        ) {
+                        Some(super::qwen4_cuda::qsa_sparse(
+                            &q_sparse,
+                            &pool_scores,
+                            &layer_cache.kv.k,
+                            &layer_cache.kv.v,
+                            layer_cache.kv.start,
+                            first_rank,
+                            kpool,
+                            n_top_pools,
+                            scale,
+                        )?)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let cuda_sparse: Option<Tensor> = None;
+
+                    if let Some(out) = cuda_sparse {
+                        Some(out)
+                    } else {
+                        let scores_host = pool_scores.flatten_all()?.to_vec1::<f32>()?;
+
+                        let mut top_pool_ids = vec![0u32; n_sparse * n_top_pools];
+                        let select_slice = |out_slice: &mut [u32], q_offset: usize| {
+                            let mut pool_order: Vec<(usize, f32)> = Vec::with_capacity(n_pools);
+                            let rows = out_slice.len() / n_top_pools;
+                            for local_q in 0..rows {
+                                let qi = q_offset + local_q;
+                                let rank = first_rank + qi;
+                                let nv = (rank + 1) / kpool;
+                                let row = &scores_host[qi * n_pools..qi * n_pools + nv];
+                                pool_order.clear();
+                                pool_order.extend(row.iter().copied().enumerate());
+                                let nth = n_top_pools - 1;
+                                pool_order.select_nth_unstable_by(nth, |a, b| {
+                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                });
+                                let dst = &mut out_slice
+                                    [local_q * n_top_pools..(local_q + 1) * n_top_pools];
+                                for (dst_slot, &(pool_idx, _)) in
+                                    dst.iter_mut().zip(&pool_order[..n_top_pools])
+                                {
+                                    *dst_slot = pool_idx as u32;
+                                }
+                            }
+                        };
+                        if n_sparse >= 32 {
+                            let threads = std::thread::available_parallelism()
+                                .map_or(4, usize::from)
+                                .clamp(1, 16)
+                                .min(n_sparse / 8);
+                            let chunk_q = n_sparse.div_ceil(threads);
+                            std::thread::scope(|scope| {
+                                for (ci, out_chunk) in
+                                    top_pool_ids.chunks_mut(chunk_q * n_top_pools).enumerate()
+                                {
+                                    let q_off = ci * chunk_q;
+                                    scope.spawn(move || select_slice(out_chunk, q_off));
+                                }
+                            });
+                        } else {
+                            select_slice(&mut top_pool_ids, 0);
+                        }
+
+                        let mut per_query_outs = Vec::with_capacity(n_sparse);
+                        let mut selected_ranks: Vec<u32> = Vec::with_capacity(idx.top_k + kpool);
+                        let kv_start = layer_cache.kv.start as u32;
+                        let kv_backing_contiguous =
+                            layer_cache.kv.k.is_contiguous() && layer_cache.kv.v.is_contiguous();
+                        let mut kv_contig: Option<(Tensor, Tensor)> = None;
+
+                        for sq in 0..n_sparse {
+                            let rank = first_rank + sq;
+                            let nv = (rank + 1) / kpool;
+                            let q_i = q_sparse.narrow(2, sq, 1)?;
+                            selected_ranks.clear();
+                            for &pool_idx in
+                                &top_pool_ids[sq * n_top_pools..(sq + 1) * n_top_pools]
+                            {
+                                let base = pool_idx * kpool as u32;
+                                for offset in 0..kpool as u32 {
+                                    selected_ranks.push(base + offset);
+                                }
+                            }
+                            for tail_rank in (nv * kpool)..=rank {
+                                selected_ranks.push(tail_rank as u32);
+                            }
+                            selected_ranks.sort_unstable();
+
+                            let (k_src, v_src) = if kv_backing_contiguous {
+                                if kv_start > 0 {
+                                    for slot in &mut selected_ranks {
+                                        *slot += kv_start;
+                                    }
+                                }
+                                (&layer_cache.kv.k, &layer_cache.kv.v)
+                            } else {
+                                let pair = match &kv_contig {
+                                    Some(pair) => pair,
+                                    None => kv_contig
+                                        .insert((k_all.contiguous()?, v_all.contiguous()?)),
+                                };
+                                (&pair.0, &pair.1)
+                            };
+                            let idx_tensor = Tensor::new(selected_ranks.as_slice(), device)?;
+                            let k_sel = k_src.index_select(&idx_tensor, 2)?.contiguous()?;
+                            let v_sel = v_src.index_select(&idx_tensor, 2)?.contiguous()?;
+                            let out_i = if let Some(out) =
+                                try_fused_f16_sdpa_native(&q_i, &k_sel, &v_sel, false, scale)?
+                            {
+                                out.to_dtype(DType::F32)?
+                            } else {
+                                portable_gqa_sdpa(&q_i, &k_sel, &v_sel, false, scale)?
+                            };
+                            per_query_outs.push(out_i);
+                        }
+                        Some(if per_query_outs.len() == 1 {
+                            per_query_outs.pop().unwrap()
+                        } else {
+                            let refs = per_query_outs.iter().collect::<Vec<_>>();
+                            Tensor::cat(&refs, 2)?
+                        })
+                    }
                 }
             } else {
                 None
@@ -2694,6 +4326,27 @@ impl QsaAttentionBlock {
         };
 
         // Reshape [1, H, T, D] -> [T, H*D], apply sigmoid(gate), project out.
+        let Some(gate) = gate else {
+            #[cfg(feature = "cuda")]
+            {
+                let gated = super::qwen4_cuda::attn_gate(
+                    &attn_out,
+                    &q_flat,
+                    2 * self.head_dim,
+                    self.head_dim,
+                )?;
+                return self.o_proj.forward(&gated);
+            }
+            #[cfg(not(feature = "cuda"))]
+            anyhow::bail!("Qwen4 attention gate is missing");
+        };
+        // Metal gates straight from the head-major layout in one pass.
+        #[cfg(target_os = "macos")]
+        if device.is_metal()
+            && let Some(gated) = super::qwen4_metal::qsa_gate_out(&attn_out, &gate)?
+        {
+            return self.o_proj.forward(&gated);
+        }
         let flat = attn_out
             .squeeze(0)?
             .transpose(0, 1)?
@@ -2733,7 +4386,13 @@ impl IndexedExperts {
     fn forward(&self, x: &Tensor, expert_ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = x.dims2()?;
         let (_, top_k) = expert_ids.dims2()?;
-        let chunk_tokens = (Self::MAX_ROUTE_ROWS / top_k).max(1);
+        // The CUDA grouped kernels sort at most 8192 routes per launch on the device.
+        let max_route_rows = if x.device().is_cuda() {
+            Self::MAX_ROUTE_ROWS.min(8192)
+        } else {
+            Self::MAX_ROUTE_ROWS
+        };
+        let chunk_tokens = (max_route_rows / top_k).max(1);
         let mut outputs = Vec::with_capacity(num_tokens.div_ceil(chunk_tokens));
 
         for start in (0..num_tokens).step_by(chunk_tokens) {
@@ -2881,15 +4540,20 @@ impl SharedExpert {
         self.down_proj.forward(&activated)
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward_with_logit(&self, x: &Tensor, gate_logit: &Tensor) -> Result<Tensor> {
         let out = self.forward_ungated(x)?;
-        let gate_logit = x.matmul(&self.gate_inp_w.t()?)?; // [T, 1]
         #[cfg(target_os = "macos")]
         if out.device().is_metal() {
-            return super::qwen4_metal::scalar_sigmoid_gate(&out, &gate_logit).map_err(Into::into);
+            return super::qwen4_metal::scalar_sigmoid_gate(&out, &gate_logit.contiguous()?)
+                .map_err(Into::into);
         }
-        let scalar_gate = candle_nn::ops::sigmoid(&gate_logit)?;
+        let scalar_gate = candle_nn::ops::sigmoid(gate_logit)?;
         out.broadcast_mul(&scalar_gate).map_err(Into::into)
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let gate_logit = x.matmul(&self.gate_inp_w.t()?)?; // [T, 1]
+        self.forward_with_logit(x, &gate_logit)
     }
 }
 
@@ -2909,7 +4573,101 @@ enum Qwen4MoeFfnKind {
         shared: Option<SharedExpert>,
         num_experts: usize,
         top_k: usize,
+        #[cfg(feature = "cuda")]
+        cuda: Option<Qwen4MoeCuda>,
     },
+}
+
+/// Packed expert banks the fused CUDA decode kernels read in place.
+#[cfg(feature = "cuda")]
+struct Qwen4MoeCudaBank {
+    gate: Arc<QTensor>,
+    up: Arc<QTensor>,
+    down: Arc<QTensor>,
+    ffn: usize,
+}
+
+/// CUDA routing and expert state: routing never leaves the device, and a
+/// few rows run the experts, the shared expert and their sum fused.
+#[cfg(feature = "cuda")]
+struct Qwen4MoeCuda {
+    /// `[num_experts (+ 1), hidden]`: the router rows, then the shared
+    /// expert's gate row when there is one, contiguous for coalesced matvec.
+    router_rows: Tensor,
+    experts: Option<Qwen4MoeCudaBank>,
+    /// The shared expert's packed gate, up and down projections.
+    shared: Option<(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>)>,
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen4MoeCuda {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        router_w: &Tensor,
+        experts: &ExpertBank,
+        shared: Option<&SharedExpert>,
+        num_experts: usize,
+        top_k: usize,
+        hidden: usize,
+        ffn: usize,
+        device: &Device,
+    ) -> Result<Option<Self>> {
+        use super::qwen4_cuda;
+        if !device.is_cuda()
+            || num_experts > qwen4_cuda::ROUTE_MAX_EXPERTS
+            || top_k > qwen4_cuda::ROUTE_MAX_TOP_K
+        {
+            return Ok(None);
+        }
+        let router_rows = match shared {
+            Some(shared) => Tensor::cat(&[router_w, &shared.gate_inp_w], 0)?.contiguous()?,
+            None => router_w.contiguous()?,
+        };
+        let bank = match experts {
+            ExpertBank::Indexed(indexed) => match (
+                indexed.gate_proj.cuda_weights(),
+                indexed.up_proj.cuda_weights(),
+                indexed.down_proj.cuda_weights(),
+            ) {
+                (Some(gate), Some(up), Some(down))
+                    if gate.dtype() == up.dtype()
+                        && qwen4_cuda::supports_quant(gate.dtype(), hidden)
+                        && qwen4_cuda::supports_quant(down.dtype(), ffn)
+                        && ffn <= 512 =>
+                {
+                    Some(Qwen4MoeCudaBank {
+                        gate: Arc::clone(gate),
+                        up: Arc::clone(up),
+                        down: Arc::clone(down),
+                        ffn,
+                    })
+                }
+                _ => None,
+            },
+            ExpertBank::Split(_) => None,
+        };
+        let shared = shared.and_then(|shared| match &shared.gate_up {
+            SharedGateUp::Separate { gate, up } => {
+                match (gate.cuda_quant(), up.cuda_quant(), shared.down_proj.cuda_quant()) {
+                    (Some(gate), Some(up), Some(down))
+                        if gate.dtype() == up.dtype()
+                            && gate.shape().dims() == [ffn, hidden]
+                            && up.shape().dims() == [ffn, hidden]
+                            && down.shape().dims() == [hidden, ffn] =>
+                    {
+                        Some((Arc::clone(gate), Arc::clone(up), Arc::clone(down)))
+                    }
+                    _ => None,
+                }
+            }
+            SharedGateUp::Grouped { .. } => None,
+        });
+        Ok(Some(Self {
+            router_rows,
+            experts: bank,
+            shared,
+        }))
+    }
 }
 
 #[cfg(any(target_os = "macos", feature = "cuda"))]
@@ -3037,29 +4795,43 @@ impl Qwen4MoeFfn {
                     && indexed_moe_available(device, u_ref.dtype())
                     && indexed_moe_available(device, d_ref.dtype())
                 {
-                    Some(IndexedExperts {
-                        gate_proj: IndexedMoeMatMul::from_qtensor(
-                            g_ref,
+                    #[allow(unused_mut)]
+                    // A converted bank is a new host tensor; the others are
+                    // shared so a bank on the device is used in place.
+                    let bank = |converted: &Option<QTensor>,
+                                original: &Arc<QTensor>,
+                                out_dim: usize,
+                                in_dim: usize| match converted {
+                        Some(converted) => IndexedMoeMatMul::from_qtensor(
+                            converted,
                             num_experts,
-                            ffn_exp_dim,
-                            hidden,
+                            out_dim,
+                            in_dim,
                             device,
-                        )?,
-                        up_proj: IndexedMoeMatMul::from_qtensor(
-                            u_ref,
+                        ),
+                        None => IndexedMoeMatMul::from_arc(
+                            Arc::clone(original),
                             num_experts,
-                            ffn_exp_dim,
-                            hidden,
+                            out_dim,
+                            in_dim,
                             device,
-                        )?,
-                        down_proj: IndexedMoeMatMul::from_qtensor(
-                            d_ref,
-                            num_experts,
-                            hidden,
-                            ffn_exp_dim,
-                            device,
-                        )?,
-                    })
+                        ),
+                    };
+                    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+                    let mut indexed = IndexedExperts {
+                        gate_proj: bank(&gate_f16, &gate_exps, ffn_exp_dim, hidden)?,
+                        up_proj: bank(&up_f16, &up_exps, ffn_exp_dim, hidden)?,
+                        down_proj: bank(&down_f16, &down_exps, hidden, ffn_exp_dim)?,
+                    };
+                    // Prompts take the tensor-core grouped kernel where it
+                    // covers the format; single tokens are unchanged.
+                    #[cfg(feature = "cuda")]
+                    if device.is_cuda() {
+                        indexed.gate_proj.prefer_cuda_grouped_wmma()?;
+                        indexed.up_proj.prefer_cuda_grouped_wmma()?;
+                        indexed.down_proj.prefer_cuda_grouped_wmma()?;
+                    }
+                    Some(indexed)
                 } else {
                     None
                 }
@@ -3148,6 +4920,22 @@ impl Qwen4MoeFfn {
             None
         };
 
+        #[cfg(feature = "cuda")]
+        let cuda = Qwen4MoeCuda::build(
+            &router_w,
+            &experts,
+            shared.as_ref(),
+            num_experts,
+            top_k,
+            hidden,
+            ffn_exp_dim,
+            device,
+        )?;
+        #[cfg(feature = "cuda")]
+        let router_w = match &cuda {
+            Some(c) => c.router_rows.narrow(0, 0, num_experts)?,
+            None => router_w,
+        };
         Ok(Self {
             inner: Qwen4MoeFfnKind::Moe {
                 router_w,
@@ -3155,11 +4943,26 @@ impl Qwen4MoeFfn {
                 shared,
                 num_experts,
                 top_k,
+                #[cfg(feature = "cuda")]
+                cuda,
             },
         })
     }
 
+    #[allow(dead_code)]
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_impl(x, false)
+    }
+
+    /// Like [`Self::forward`], except on CUDA few-row MoE it may return
+    /// `[tokens, slots, hidden]` partials that [`hc_combine_and_norm`] and
+    /// [`hc_combine`] sum in place inside `q4_hc_norm` without an extra launch.
+    pub(super) fn forward_for_hc(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_impl(x, true)
+    }
+
+    fn forward_impl(&self, x: &Tensor, allow_hc_slots: bool) -> Result<Tensor> {
+        let _ = allow_hc_slots;
         match &self.inner {
             Qwen4MoeFfnKind::Dense { gate, up, down } => {
                 let g = gate.forward(x)?;
@@ -3172,9 +4975,92 @@ impl Qwen4MoeFfn {
                 shared,
                 num_experts,
                 top_k,
+                #[cfg(feature = "cuda")]
+                cuda,
             } => {
                 let (num_tokens, hidden) = x.dims2()?;
                 let device = x.device();
+
+                // CUDA: route on the device (no host copy, so a decode step
+                // can be recorded as a graph). A few rows then run the
+                // experts, the shared expert and their weighted sum fused.
+                #[cfg(feature = "cuda")]
+                if let Some(cuda) = cuda
+                    && device.is_cuda()
+                    && x.dtype() == DType::F32
+                {
+                    use super::qwen4_cuda;
+                    let x = if x.is_contiguous() {
+                        x.clone()
+                    } else {
+                        x.contiguous()?
+                    };
+                    let logits = if num_tokens <= qwen4_cuda::MATVEC_MAX_ROWS {
+                        qwen4_cuda::f32_matvec(&x, &cuda.router_rows)?
+                    } else {
+                        x.matmul(&cuda.router_rows.t()?)?
+                    };
+                    let (ids, route_weights) =
+                        qwen4_cuda::route_topk(&logits, *num_experts, *top_k, ROUTE_WEIGHT_FLOOR)?;
+                    if num_tokens <= qwen4_cuda::MATVEC_MAX_ROWS
+                        && let Some(bank) = &cuda.experts
+                        && (shared.is_none() || cuda.shared.is_some())
+                    {
+                        let sh_gu = cuda
+                            .shared
+                            .as_ref()
+                            .map(|(g, u, _)| (g.as_ref(), u.as_ref()));
+                        let (act, shared_act) = qwen4_cuda::moe_gate_up_with_shared_dp4a(
+                            &x,
+                            Some(&ids),
+                            &bank.gate,
+                            &bank.up,
+                            sh_gu,
+                            bank.ffn,
+                        )?;
+                        let shared_down = match (&cuda.shared, &shared_act) {
+                            (Some((_, _, down)), Some(sh_act)) => Some(qwen4_cuda::SharedDown {
+                                act: sh_act,
+                                down,
+                                logits: &logits,
+                                logit_column: *num_experts,
+                            }),
+                            _ => None,
+                        };
+                        return if allow_hc_slots {
+                            qwen4_cuda::moe_down_slots_dp4a(
+                                &act,
+                                &ids,
+                                &route_weights,
+                                &bank.down,
+                                hidden,
+                                shared_down,
+                            )
+                            .map_err(Into::into)
+                        } else {
+                            qwen4_cuda::moe_down_mix_dp4a(
+                                &act,
+                                &ids,
+                                &route_weights,
+                                &bank.down,
+                                hidden,
+                                shared_down,
+                            )
+                            .map_err(Into::into)
+                        };
+                    }
+                    if let ExpertBank::Indexed(indexed) = experts {
+                        let moe_out = indexed.forward(&x, &ids, &route_weights)?;
+                        return match shared {
+                            Some(shared) => {
+                                let sh_logit = logits.narrow(1, *num_experts, 1)?;
+                                (moe_out + shared.forward_with_logit(&x, &sh_logit)?)
+                                    .map_err(Into::into)
+                            }
+                            None => Ok(moe_out),
+                        };
+                    }
+                }
 
                 // Fast fused decode/verify path on Metal (`T <= 8`, Q8_0 indexed experts):
                 // coalesced router+sh_gate MV -> U32 topk -> fused Q8_0 gate+up+SiLU ->
@@ -3355,14 +5241,22 @@ struct Qwen4Layer {
 
 struct Qwen4DeltaNetLayerCache {
     cache: Option<DeltaNetCache>,
+    /// Recycled previous-step `(conv_state, recurrent_state, state_owner)` on CUDA
+    /// so `forward_with_session_graph` checkpoints reuse buffers with zero allocations.
+    #[cfg(feature = "cuda")]
+    retired: Option<(Tensor, Tensor, Arc<()>)>,
     /// Ping-pong reusable private scratch buffers for speculative verification passes,
     /// avoiding 30 x 2 MiB OS `new_private_buffer` allocations per MTP verify step.
     #[cfg(target_os = "macos")]
     scratch_conv: Option<Tensor>,
     #[cfg(target_os = "macos")]
     scratch_rec: Option<Tensor>,
-    /// Ownership token of the active verify pass's `replay.initial_*_state`; only
-    /// recycled into `scratch_*` on commit when no checkpoint shares it.
+    /// Ownership token for `scratch_conv`/`scratch_rec`. Checked for uniqueness on the
+    /// next speculative verification pass (after the prior pass's rollback checkpoint drops).
+    #[cfg(target_os = "macos")]
+    scratch_owner: Option<Arc<()>>,
+    /// Ownership token of the active verify pass's `replay.initial_*_state`; moved into
+    /// `scratch_owner` on commit so the next verify pass can recycle the buffers safely.
     #[cfg(target_os = "macos")]
     initial_owner: Option<Arc<()>>,
 }
@@ -3371,10 +5265,14 @@ impl Qwen4DeltaNetLayerCache {
     fn empty() -> Self {
         Self {
             cache: None,
+            #[cfg(feature = "cuda")]
+            retired: None,
             #[cfg(target_os = "macos")]
             scratch_conv: None,
             #[cfg(target_os = "macos")]
             scratch_rec: None,
+            #[cfg(target_os = "macos")]
+            scratch_owner: None,
             #[cfg(target_os = "macos")]
             initial_owner: None,
         }
@@ -3383,13 +5281,72 @@ impl Qwen4DeltaNetLayerCache {
     fn from_cache(cache: Option<DeltaNetCache>) -> Self {
         Self {
             cache,
+            #[cfg(feature = "cuda")]
+            retired: None,
             #[cfg(target_os = "macos")]
             scratch_conv: None,
             #[cfg(target_os = "macos")]
             scratch_rec: None,
             #[cfg(target_os = "macos")]
+            scratch_owner: None,
+            #[cfg(target_os = "macos")]
             initial_owner: None,
         }
+    }
+}
+
+struct PleLayerState {
+    prev_tokens: Vec<u32>,
+    keep_prev: usize,
+    conv_state: Option<Tensor>,
+    conv_owner: Arc<()>,
+    retired: Option<(Tensor, Arc<()>)>,
+    rollback: Option<PleRollback>,
+}
+
+impl PleLayerState {
+    fn empty(keep_prev: usize) -> Self {
+        Self {
+            prev_tokens: Vec::new(),
+            keep_prev,
+            conv_state: None,
+            conv_owner: Arc::new(()),
+            retired: None,
+            rollback: None,
+        }
+    }
+
+    fn checkpoint(&self) -> Self {
+        Self {
+            prev_tokens: self.prev_tokens.clone(),
+            keep_prev: self.keep_prev,
+            conv_state: self.conv_state.clone(),
+            conv_owner: Arc::clone(&self.conv_owner),
+            retired: None,
+            rollback: None,
+        }
+    }
+
+    fn fork(&self) -> Result<Self> {
+        let conv_state = self
+            .conv_state
+            .as_ref()
+            .map(copy_persistent_tensor)
+            .transpose()?;
+        Ok(Self {
+            prev_tokens: self.prev_tokens.clone(),
+            keep_prev: self.keep_prev,
+            conv_state,
+            conv_owner: Arc::new(()),
+            retired: None,
+            rollback: None,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.conv_state
+            .as_ref()
+            .map_or(0, |t| t.elem_count() * t.dtype().size_in_bytes())
     }
 }
 
@@ -3401,15 +5358,12 @@ enum Qwen4LayerCache {
 /// Model-wide request state for Qwen4 (`qwen4exp`), stored in cache slot 0.
 pub struct Qwen4Cache {
     layers: Vec<Qwen4LayerCache>,
-    kpool: usize,
-    ple_prev_tokens: Vec<u32>,
-    ple_conv_state: Option<Tensor>,
-    ple_rollback: Option<PleRollback>,
+    ple_states: Vec<Option<PleLayerState>>,
     position: usize,
 }
 
 impl Qwen4Cache {
-    fn new(layers: &[Qwen4Layer], kpool: usize) -> Self {
+    fn new(layers: &[Qwen4Layer]) -> Self {
         let layer_caches = layers
             .iter()
             .map(|l| match &l.mixer {
@@ -3419,12 +5373,17 @@ impl Qwen4Cache {
                 TokenMixer::Qsa(_) => Qwen4LayerCache::Qsa(None),
             })
             .collect();
+        let ple_states = layers
+            .iter()
+            .map(|l| {
+                l.ple
+                    .as_ref()
+                    .map(|ple| PleLayerState::empty(ple.meta.ngram_size.saturating_sub(1)))
+            })
+            .collect();
         Self {
             layers: layer_caches,
-            kpool,
-            ple_prev_tokens: Vec::new(),
-            ple_conv_state: None,
-            ple_rollback: None,
+            ple_states,
             position: 0,
         }
     }
@@ -3448,12 +5407,14 @@ impl Qwen4Cache {
                 Qwen4LayerCache::Qsa(None) => Ok(Qwen4LayerCache::Qsa(None)),
             })
             .collect::<Result<Vec<_>>>()?;
+        let ple_states = self
+            .ple_states
+            .iter()
+            .map(|slot| slot.as_ref().map(PleLayerState::checkpoint))
+            .collect();
         Ok(Self {
             layers,
-            kpool: self.kpool,
-            ple_prev_tokens: self.ple_prev_tokens.clone(),
-            ple_conv_state: self.ple_conv_state.clone(),
-            ple_rollback: None,
+            ple_states,
             position: self.position,
         })
     }
@@ -3481,17 +5442,14 @@ impl Qwen4Cache {
                 Qwen4LayerCache::Qsa(None) => Ok(Qwen4LayerCache::Qsa(None)),
             })
             .collect::<Result<Vec<_>>>()?;
-        let ple_conv_state = self
-            .ple_conv_state
-            .as_ref()
-            .map(copy_persistent_tensor)
-            .transpose()?;
+        let ple_states = self
+            .ple_states
+            .iter()
+            .map(|slot| slot.as_ref().map(PleLayerState::fork).transpose())
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             layers,
-            kpool: self.kpool,
-            ple_prev_tokens: self.ple_prev_tokens.clone(),
-            ple_conv_state,
-            ple_rollback: None,
+            ple_states,
             position: self.position,
         })
     }
@@ -3510,10 +5468,12 @@ impl Qwen4Cache {
                 _ => 0,
             })
             .sum();
-        let ple_bytes = self
-            .ple_conv_state
-            .as_ref()
-            .map_or(0, |t| t.elem_count() * t.dtype().size_in_bytes());
+        let ple_bytes: usize = self
+            .ple_states
+            .iter()
+            .flatten()
+            .map(PleLayerState::bytes)
+            .sum();
         layer_bytes + ple_bytes
     }
 
@@ -3528,23 +5488,72 @@ impl Qwen4Cache {
             .unwrap_or(0)
     }
 
+    pub(crate) fn pregrow_metal_attention(&mut self, rows: usize) -> Result<bool> {
+        let mut grew = false;
+        for layer in &mut self.layers {
+            if let Qwen4LayerCache::Qsa(Some(qsa)) = layer {
+                if qsa.kv.start.saturating_add(qsa.kv.len).saturating_add(rows) > qsa.kv.capacity {
+                    qsa.kv.reserve(rows)?;
+                    grew = true;
+                }
+                if qsa.kpool > 0
+                    && let Some(pooled) = qsa.idx_pooled_k.as_mut()
+                {
+                    let target_pools = qsa.kv.len.saturating_add(rows) / qsa.kpool;
+                    let new_pools = target_pools.saturating_sub(pooled.len);
+                    if new_pools > 0 && pooled.len.saturating_add(new_pools) > pooled.capacity {
+                        pooled.reserve(new_pools)?;
+                    }
+                }
+            }
+        }
+        Ok(grew)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attention_append_moves_metal(&self, rows: usize) -> bool {
+        self.layers.iter().any(|layer| {
+            let Qwen4LayerCache::Qsa(Some(qsa)) = layer else {
+                return false;
+            };
+            let append_start = qsa.kv.start.saturating_add(qsa.kv.len);
+            let kv_moves = qsa.kv.k.device().is_metal()
+                && (append_start.saturating_add(rows) > qsa.kv.capacity
+                    || qsa.kv.would_detach_for_write(append_start));
+            let pooled_moves = qsa.kpool > 0
+                && qsa.idx_pooled_k.as_ref().is_some_and(|pooled| {
+                    let target_pools = qsa.kv.len.saturating_add(rows) / qsa.kpool;
+                    let new_pools = target_pools.saturating_sub(pooled.len);
+                    new_pools > 0
+                        && pooled.data.device().is_metal()
+                        && (pooled.len.saturating_add(new_pools) > pooled.capacity
+                            || pooled.would_detach_for_write(pooled.len))
+                });
+            kv_moves || pooled_moves
+        })
+    }
+
     pub(crate) fn compact_fixed(&mut self) -> Result<()> {
         for layer in &mut self.layers {
             if let Qwen4LayerCache::DeltaNet(slot) = layer {
-                #[cfg(target_os = "macos")]
+                #[cfg(feature = "cuda")]
                 {
-                    slot.scratch_conv = None;
-                    slot.scratch_rec = None;
-                    slot.initial_owner = None;
+                    slot.retired = None;
                 }
+                // The Metal scratch buffers stay: this runs after every pass,
+                // and the next verification pass or decode step writes into
+                // them instead of allocating a pair for each DeltaNet layer.
                 if let Some(dn) = slot.cache.as_mut() {
                     dn.conv_state = ensure_exact_persistent_f32(dn.conv_state.clone())?;
                     dn.recurrent_state = ensure_exact_persistent_f32(dn.recurrent_state.clone())?;
                 }
             }
         }
-        if let Some(conv) = self.ple_conv_state.take() {
-            self.ple_conv_state = Some(ensure_exact_persistent_f32(conv)?);
+        for ple in self.ple_states.iter_mut().flatten() {
+            ple.retired = None;
+            if let Some(conv) = ple.conv_state.take() {
+                ple.conv_state = Some(ensure_exact_persistent_f32(conv)?);
+            }
         }
         Ok(())
     }
@@ -3561,17 +5570,14 @@ impl Qwen4Cache {
                     if let Some(dn) = slot.cache.as_mut() {
                         #[cfg(target_os = "macos")]
                         let recycled = {
-                            let init_unique = slot
-                                .initial_owner
-                                .take()
-                                .is_some_and(|owner| Arc::strong_count(&owner) == 1);
-                            if init_unique
-                                && let Some(DeltaNetSpeculativeState::Replay(replay)) =
-                                    dn.speculative_state.as_ref()
+                            let init_owner = slot.initial_owner.take();
+                            if let (Some(owner), Some(DeltaNetSpeculativeState::Replay(replay))) =
+                                (init_owner, dn.speculative_state.as_ref())
                             {
                                 Some((
                                     replay.initial_conv_state.clone(),
                                     replay.initial_recurrent_state.clone(),
+                                    owner,
                                 ))
                             } else {
                                 None
@@ -3593,37 +5599,42 @@ impl Qwen4Cache {
                             *dn = updated;
                         }
                         #[cfg(target_os = "macos")]
-                        if let Some((old_conv, old_rec)) = recycled {
+                        if let Some((old_conv, old_rec, owner)) = recycled {
                             slot.scratch_conv = Some(old_conv);
                             slot.scratch_rec = Some(old_rec);
+                            slot.scratch_owner = Some(owner);
                         }
                     }
                 }
                 Qwen4LayerCache::Qsa(Some(qsa)) => {
-                    qsa.discard_newest(discarded_rows, self.kpool)?;
+                    qsa.discard_newest(discarded_rows)?;
                 }
                 _ => {}
             }
         }
-        if let Some(rb) = self.ple_rollback.take() {
-            anyhow::ensure!(
-                keep <= rb.pass_tokens.len(),
-                "PLE speculative commit row {keep} exceeds pass length {}",
-                rb.pass_tokens.len()
-            );
-            if discarded_rows > 0 {
-                let mut combined = rb.initial_prev_tokens;
-                combined.extend_from_slice(&rb.pass_tokens[..keep]);
-                if combined.len() > rb.keep_prev {
-                    let drop = combined.len() - rb.keep_prev;
-                    combined.drain(0..drop);
-                }
-                self.ple_prev_tokens = combined;
+        for ple in self.ple_states.iter_mut().flatten() {
+            if let Some(rb) = ple.rollback.take() {
+                anyhow::ensure!(
+                    keep <= rb.pass_tokens.len(),
+                    "PLE speculative commit row {keep} exceeds pass length {}",
+                    rb.pass_tokens.len()
+                );
+                if discarded_rows > 0 {
+                    let mut combined = rb.initial_prev_tokens;
+                    combined.extend_from_slice(&rb.pass_tokens[..keep]);
+                    if combined.len() > rb.keep_prev {
+                        let drop = combined.len() - rb.keep_prev;
+                        combined.drain(0..drop);
+                    }
+                    ple.prev_tokens = combined;
 
-                let kept_inputs = rb.pass_conv_inputs.narrow(1, 0, keep)?;
-                let padded = Tensor::cat(&[&rb.initial_conv_state, &kept_inputs], 1)?;
-                self.ple_conv_state =
-                    Some(copy_persistent_tensor(&padded.narrow(1, keep, rb.hist)?)?);
+                    let kept_inputs = rb.pass_conv_inputs.narrow(1, 0, keep)?;
+                    let padded = Tensor::cat(&[&rb.initial_conv_state, &kept_inputs], 1)?;
+                    ple.conv_state =
+                        Some(copy_persistent_tensor(&padded.narrow(1, keep, rb.hist)?)?);
+                    ple.conv_owner = Arc::new(());
+                    ple.retired = None;
+                }
             }
         }
         self.position = self
@@ -3632,11 +5643,127 @@ impl Qwen4Cache {
             .context("Qwen4 speculative rollback underflowed position")?;
         Ok(())
     }
+
+    pub(crate) fn export_tensors(
+        &self,
+    ) -> Result<(
+        usize,
+        Vec<Qwen4ExportedLayer>,
+        Vec<Option<(Option<Tensor>, usize)>>,
+    )> {
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| match layer {
+                Qwen4LayerCache::DeltaNet(slot) => {
+                    Ok(Qwen4ExportedLayer::DeltaNet(slot.cache.as_ref().map(
+                        |dn| (dn.conv_state.clone(), dn.recurrent_state.clone()),
+                    )))
+                }
+                Qwen4LayerCache::Qsa(slot) => Ok(Qwen4ExportedLayer::Qsa(
+                    slot.as_ref()
+                        .map(QsaLayerCache::export_disk_tensors)
+                        .transpose()?,
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ple_states = self
+            .ple_states
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map(|ple| (ple.conv_state.clone(), ple.keep_prev))
+            })
+            .collect();
+        Ok((self.position, layers, ple_states))
+    }
+
+    pub(crate) fn import_tensors(
+        position: usize,
+        tokens: &[u32],
+        exported_layers: Vec<Qwen4ExportedLayer>,
+        exported_ple: Vec<Option<(Option<Tensor>, usize)>>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            tokens.len() >= position,
+            "Qwen4 disk restore token prefix length {} < position {position}",
+            tokens.len()
+        );
+        anyhow::ensure!(
+            exported_layers.len() == exported_ple.len(),
+            "Qwen4 disk restore layer/PLE slot count mismatch ({} vs {})",
+            exported_layers.len(),
+            exported_ple.len()
+        );
+        let mut layers = Vec::with_capacity(exported_layers.len());
+        for layer in exported_layers {
+            match layer {
+                Qwen4ExportedLayer::DeltaNet(state) => {
+                    let restored = match state {
+                        Some((conv, rec)) => Some(DeltaNetCache {
+                            conv_state: copy_persistent_tensor(&conv)?,
+                            recurrent_state: copy_persistent_tensor(&rec)?,
+                            speculative_state: None,
+                            state_owner: Arc::new(()),
+                        }),
+                        None => None,
+                    };
+                    layers.push(Qwen4LayerCache::DeltaNet(
+                        Qwen4DeltaNetLayerCache::from_cache(restored),
+                    ));
+                }
+                Qwen4ExportedLayer::Qsa(state) => {
+                    let restored = match state {
+                        Some(exported) => {
+                            let qsa = QsaLayerCache::import_disk_tensors(
+                                exported.kpool,
+                                exported.kv.0,
+                                exported.kv.1,
+                                exported.idx_pooled_k,
+                                exported.idx_tail_k,
+                            )?;
+                            anyhow::ensure!(
+                                qsa.len() == position,
+                                "Qwen4 QSA disk restore KV len {} != position {position}",
+                                qsa.len()
+                            );
+                            Some(qsa)
+                        }
+                        None => None,
+                    };
+                    layers.push(Qwen4LayerCache::Qsa(restored));
+                }
+            }
+        }
+        let mut ple_states = Vec::with_capacity(exported_ple.len());
+        for ple in exported_ple {
+            ple_states.push(match ple {
+                Some((conv, keep_prev)) => {
+                    let start = position.saturating_sub(keep_prev);
+                    let conv_state = conv.as_ref().map(copy_persistent_tensor).transpose()?;
+                    Some(PleLayerState {
+                        prev_tokens: tokens[start..position].to_vec(),
+                        keep_prev,
+                        conv_state,
+                        conv_owner: Arc::new(()),
+                        retired: None,
+                        rollback: None,
+                    })
+                }
+                None => None,
+            });
+        }
+        Ok(Self {
+            layers,
+            ple_states,
+            position,
+        })
+    }
 }
 
 // ── Top-Level Qwen4 Stage ───────────────────────────────────────────────────
 
-/// Qwen 4 (`qwen4exp`) hybrid DeltaNet + QSA Sparse Attention + HyperConnections + PLE decoder stage.
+/// Model-wide Qwen4 (`qwen4exp`) hybrid DeltaNet + QSA Sparse Attention + HyperConnections + PLE decoder stage.
 pub struct Qwen4ExpStage {
     embedding: Arc<QTensor>,
     layers: Vec<Qwen4Layer>,
@@ -3648,6 +5775,8 @@ pub struct Qwen4ExpStage {
     num_layers: usize,
     vocab_size: usize,
     kpool: usize,
+    /// Keys a QSA layer attends before it turns sparse (zero without an indexer).
+    indexer_top_k: usize,
     ple_fallback_token: u32,
     device: Device,
 }
@@ -3661,15 +5790,24 @@ impl Qwen4ExpStage {
             let metal = device.as_metal_device()?;
             super::inkling2_tensor_metal::precompile(metal)?;
         }
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            super::qwen4_cuda::precompile(device)?;
+            super::qwen35_deltanet_cuda::precompile(device)?;
+            super::indexed_moe_epilogue_cuda::precompile(device)?;
+            super::precompile_cuda_decode_sdpa(device)?;
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = device;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_layer(
         il: usize,
         tensors: &mut HashMap<String, Arc<QTensor>>,
         raw_source: Option<&Arc<RawGgufSource>>,
+        shared_ple_table: &mut Option<Arc<PleTable>>,
         md: &GgufMetadata,
         q4: &Qwen4ExpMetadata,
         rope: &ImRopeConfig,
@@ -3686,6 +5824,7 @@ impl Qwen4ExpStage {
             Some(PleModule::load(
                 tensors,
                 raw_source,
+                shared_ple_table,
                 q4.ple.clone().unwrap(),
                 il,
                 q4.hc_count,
@@ -3763,9 +5902,20 @@ impl Qwen4ExpStage {
         let embd_qt = tensors
             .remove("token_embd.weight")
             .context("missing token_embd.weight")?;
-        let embedding = prepare_packed_embedding(Arc::clone(&embd_qt), device)?;
-
-        let lm_head_qt = tensors.remove("output.weight").unwrap_or(embd_qt);
+        let lm_head_qt = tensors.remove("output.weight");
+        // With its own output matrix, the token table is only read a few
+        // rows at a time: keep it packed on the host and off the CUDA device.
+        let embedding = if device.is_cuda() && embd_qt.device().is_cuda() && lm_head_qt.is_some() {
+            let storage = candle_core::quantized::QStorage::from_data(
+                embd_qt.data()?,
+                &Device::Cpu,
+                embd_qt.dtype(),
+            )?;
+            Arc::new(QTensor::new(storage, embd_qt.shape().clone())?)
+        } else {
+            prepare_packed_embedding(Arc::clone(&embd_qt), device)?
+        };
+        let lm_head_qt = lm_head_qt.unwrap_or(embd_qt);
         let lm_head = Qwen35QMatMul::from_qtensor(lm_head_qt, device)?;
 
         let hc_head = HcMixModule::load(
@@ -3840,6 +5990,7 @@ impl Qwen4ExpStage {
         drop(global_tensors);
 
         let mut layers = Vec::with_capacity(md.num_layers);
+        let mut shared_ple_table: Option<Arc<PleTable>> = None;
         for il in 0..md.num_layers {
             let mut layer_tensors = loader
                 .load_layer(il, device)
@@ -3848,6 +5999,7 @@ impl Qwen4ExpStage {
                 il,
                 &mut layer_tensors,
                 raw_source.as_ref(),
+                &mut shared_ple_table,
                 &md,
                 q4,
                 &rope,
@@ -3883,6 +6035,7 @@ impl Qwen4ExpStage {
             num_layers: md.num_layers,
             vocab_size: md.vocab_size,
             kpool: q4.indexer_kpool,
+            indexer_top_k: md.indexer_top_k,
             ple_fallback_token,
             device: device.clone(),
         })
@@ -3915,11 +6068,13 @@ impl Qwen4ExpStage {
             Self::build_global(tensors, md, q4, &device)?;
 
         let mut layers = Vec::with_capacity(md.num_layers);
+        let mut shared_ple_table: Option<Arc<PleTable>> = None;
         for il in 0..md.num_layers {
             layers.push(Self::build_layer(
                 il,
                 tensors,
                 stage.raw_source.as_ref(),
+                &mut shared_ple_table,
                 md,
                 q4,
                 &rope,
@@ -3938,6 +6093,7 @@ impl Qwen4ExpStage {
             num_layers: md.num_layers,
             vocab_size: md.vocab_size,
             kpool: q4.indexer_kpool,
+            indexer_top_k: md.indexer_top_k,
             ple_fallback_token,
             device,
         })
@@ -4025,7 +6181,7 @@ impl Qwen4ExpStage {
         // Extract or initialize model-wide cache in slot 0.
         let mut q4_cache = match cache[0].take() {
             Some(LayerCache::Qwen4(c)) => c,
-            None => Box::new(Qwen4Cache::new(&self.layers, self.kpool)),
+            None => Box::new(Qwen4Cache::new(&self.layers)),
             Some(_) => anyhow::bail!("Qwen4 cache slot 0 holds another architecture's cache"),
         };
         anyhow::ensure!(
@@ -4033,14 +6189,53 @@ impl Qwen4ExpStage {
             "Qwen4 cache position {} != requested start_pos {start_pos}",
             q4_cache.position
         );
+        anyhow::ensure!(
+            q4_cache.layers.len() == self.layers.len()
+                && q4_cache.ple_states.len() == self.layers.len(),
+            "Qwen4 cache layer count ({}, {}) != stage layer count {}",
+            q4_cache.layers.len(),
+            q4_cache.ple_states.len(),
+            self.layers.len()
+        );
 
         let keep_speculative_snapshots = all_logits && seq_len > 1;
+
+        let pool_rope = if seq_len == 1
+            && !keep_speculative_snapshots
+            && self.device.is_cuda()
+            && self.kpool > 0
+            && (start_pos + 1).is_multiple_of(self.kpool)
+        {
+            let pool_idx = start_pos / self.kpool;
+            let first_pos = q4_cache
+                .layers
+                .iter()
+                .find_map(|l| match l {
+                    Qwen4LayerCache::Qsa(Some(c)) => c.idx_pos.get(pool_idx * self.kpool),
+                    _ => None,
+                })
+                .unwrap_or(axis_positions[0]);
+            Some(self.rope.cos_sin_for_axes(&[first_pos], &self.device)?)
+        } else {
+            None
+        };
+
+        if seq_len == 1 {
+            // Segment 0 uploads `pool_rope` only on pool-completion steps, and
+            // QSA layers switch from dense to sparse past the dense budget.
+            let kpool = self.kpool.max(1);
+            let sparse = self.indexer_top_k > 0
+                && (start_pos + 1) / kpool > self.indexer_top_k / kpool;
+            let pool_step = usize::from((start_pos + 1).is_multiple_of(kpool));
+            crate::decode_step_variant(pool_step + if sparse { 2 } else { 0 });
+        }
 
         // Initialize HC residual streams: repeat inp_embd across `hc_count` streams -> [T, hc, hidden].
         let mut res_hc = inp_embd
             .unsqueeze(1)?
             .broadcast_as((seq_len, self.hc_count, self.hidden_dim))?
             .contiguous()?;
+        super::profiling::mark_region(&self.device, "q4.embed");
         if let Some(t0) = t_embed_start {
             let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
             profile_record(|p| {
@@ -4063,9 +6258,14 @@ impl Qwen4ExpStage {
             record_capture(self.num_layers + 1, &inp_embd, &mut captures);
         }
 
-        let mut pre_normed_attn: Option<Tensor> = None;
+        // The next module's normalized streams, with their F16 copy when the
+        // kernel that normalized a prompt chunk wrote one.
+        let mut pre_normed_attn: Option<(Tensor, Option<Tensor>)> = None;
         let last_layer = self.layers.len().saturating_sub(1);
         for (il, layer) in self.layers.iter().enumerate() {
+            if seq_len == 1 {
+                crate::decode_layer_boundary(il);
+            }
             if layer_ids.contains(&il) {
                 // DFlash2 reads `[T, hidden]` layer inputs as mean across HC streams.
                 let mean = res_hc.mean(1)?;
@@ -4075,15 +6275,21 @@ impl Qwen4ExpStage {
             if let Some(ple) = &layer.ple {
                 pre_normed_attn = None;
                 let t0 = prof.then(|| sync_now(&self.device));
+                let ple_state = q4_cache.ple_states[il]
+                    .as_mut()
+                    .with_context(|| format!("missing Qwen4 PLE cache slot for layer {il}"))?;
                 let (updated, rb) = ple.forward(
                     &res_hc,
                     &ple_tokens,
-                    &mut q4_cache.ple_prev_tokens,
-                    &mut q4_cache.ple_conv_state,
+                    &mut ple_state.prev_tokens,
+                    &mut ple_state.conv_state,
+                    &mut ple_state.conv_owner,
+                    &mut ple_state.retired,
                     keep_speculative_snapshots,
                 )?;
                 res_hc = updated;
-                q4_cache.ple_rollback = rb;
+                ple_state.rollback = rb;
+                super::profiling::mark_region(&self.device, "q4.ple");
                 if let Some(t0) = t0 {
                     let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
                     profile_record(|p| p.ple_ns += dt);
@@ -4092,53 +6298,67 @@ impl Qwen4ExpStage {
 
             let t0 = prof.then(|| sync_now(&self.device));
             let (attn_in, attn_inject) = match pre_normed_attn.take() {
-                Some(xn) => layer.hc_attn.forward_normed(&xn)?,
+                Some((xn, half)) => layer.hc_attn.forward_normed_half(&xn, half.as_ref())?,
                 None => layer.hc_attn.forward(&res_hc)?,
             };
             let attn_inject = attn_inject.context("missing HC attention inject weights")?;
+            super::profiling::mark_region(&self.device, "q4.hc_attn");
             let t1 = prof.then(|| sync_now(&self.device));
             let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
             let attn_out = match (&layer.mixer, &mut q4_cache.layers[il]) {
                 (TokenMixer::DeltaNet(dn), Qwen4LayerCache::DeltaNet(dn_cache)) => {
-                    dn.forward(&attn_in, dn_cache, keep_speculative_snapshots)?
+                    let out = dn.forward(&attn_in, dn_cache, keep_speculative_snapshots)?;
+                    super::profiling::mark_region(&self.device, "q4.deltanet");
+                    out
                 }
-                (TokenMixer::Qsa(qsa), Qwen4LayerCache::Qsa(qsa_cache)) => qsa.forward(
-                    &attn_in,
-                    qsa_cache,
-                    &axis_positions,
-                    Some((&rope_cos, &rope_sin)),
-                    keep_speculative_snapshots,
-                )?,
+                (TokenMixer::Qsa(qsa), Qwen4LayerCache::Qsa(qsa_cache)) => {
+                    let out = qsa.forward(
+                        &attn_in,
+                        qsa_cache,
+                        &axis_positions,
+                        Some((&rope_cos, &rope_sin)),
+                        pool_rope.as_ref().map(|(c, s)| (c, s)),
+                        keep_speculative_snapshots,
+                    )?;
+                    super::profiling::mark_region(&self.device, "q4.qsa");
+                    out
+                }
                 _ => anyhow::bail!("Qwen4 layer {il} cache kind mismatch"),
             };
             let t2 = prof.then(|| sync_now(&self.device));
-            let (new_res, ffn_xn) =
-                hc_combine_and_norm(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
+            let (new_res, ffn_xn, ffn_half) =
+                hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
             res_hc = new_res;
+            super::profiling::mark_region(&self.device, "q4.hc_acomb");
             let t3 = prof.then(|| sync_now(&self.device));
 
-            let (ffn_in, ffn_inject) = layer.hc_ffn.forward_normed(&ffn_xn)?;
+            let (ffn_in, ffn_inject) = layer
+                .hc_ffn
+                .forward_normed_half(&ffn_xn, ffn_half.as_ref())?;
             let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
+            super::profiling::mark_region(&self.device, "q4.hc_ffn");
             let t4 = prof.then(|| sync_now(&self.device));
-            let ffn_out = layer.ffn.forward(&ffn_in)?;
+            let ffn_out = layer.ffn.forward_for_hc(&ffn_in)?;
+            super::profiling::mark_region(&self.device, "q4.moe");
             let t5 = prof.then(|| sync_now(&self.device));
             if il < last_layer && self.layers[il + 1].ple.is_none() {
-                let (next_res, next_xn) = hc_combine_and_norm(
+                let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
                     &res_hc,
                     &ffn_out,
                     &ffn_inject,
                     &self.layers[il + 1].hc_attn,
                 )?;
                 res_hc = next_res;
-                pre_normed_attn = Some(next_xn);
+                pre_normed_attn = Some((next_xn, next_half));
             } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
                 let (next_res, head_xn) =
                     hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
                 res_hc = next_res;
-                pre_normed_attn = Some(head_xn);
+                pre_normed_attn = Some((head_xn, None));
             } else {
                 res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
             }
+            super::profiling::mark_region(&self.device, "q4.hc_fcomb");
             if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
                 (t0, t1, t2, t3, t4, t5)
             {
@@ -4152,7 +6372,10 @@ impl Qwen4ExpStage {
                     }
                     p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
                     p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
-                    let _ = t5;
+                    if !self.device.is_metal() {
+                        // Metal times routing, experts and the shared expert inside the FFN.
+                        p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
+                    }
                     p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
                 });
             }
@@ -4182,7 +6405,7 @@ impl Qwen4ExpStage {
 
         let t_head = prof.then(|| sync_now(&self.device));
         let (head_mixed, _) = match pre_normed_attn.take() {
-            Some(head_xn) => self.hc_head.forward_normed(&head_xn)?,
+            Some((head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
             None => {
                 let head_res = if all_logits || seq_len == 1 {
                     res_hc
@@ -4215,6 +6438,7 @@ impl Qwen4ExpStage {
                 self.lm_head.forward(&head_mixed)?
             }
         };
+        super::profiling::mark_region(&self.device, "q4.head_lm");
         if let Some(t0) = t_head {
             let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
             profile_record(|p| p.head_lm_ns += dt);
@@ -4228,18 +6452,183 @@ impl Qwen4ExpStage {
     }
 }
 
+fn exact_elem_bytes(dimensions: &[usize], elem_bytes: usize) -> Result<usize> {
+    dimensions.iter().try_fold(elem_bytes, |bytes, &dim| {
+        bytes
+            .checked_mul(dim)
+            .context("Qwen4 fixed request state size overflow")
+    })
+}
+
+fn qwen4_metal_prefill_scratch_bytes_per_row(
+    hidden_dim: usize,
+    hc_count: usize,
+    num_layers: usize,
+) -> usize {
+    if hidden_dim == 0 || num_layers == 0 {
+        return 0;
+    }
+    const REFERENCE_HIDDEN_DIM: usize = 5120;
+    const REFERENCE_TOTAL_BYTES_PER_ROW: usize = 1 << 20;
+    const REFERENCE_CAPTURE_BYTES_PER_ROW: usize = 5 * REFERENCE_HIDDEN_DIM * 4;
+    const REFERENCE_WORKING_BYTES_PER_ROW: usize =
+        REFERENCE_TOTAL_BYTES_PER_ROW - REFERENCE_CAPTURE_BYTES_PER_ROW;
+
+    let effective_hidden = hidden_dim.saturating_mul(hc_count.max(1).div_ceil(2));
+    let working_bytes = ((REFERENCE_WORKING_BYTES_PER_ROW as u128) * (effective_hidden as u128))
+        .div_ceil(REFERENCE_HIDDEN_DIM as u128);
+    let capture_streams = hc_count.saturating_add(1).max(num_layers.min(5));
+    let capture_bytes =
+        (capture_streams as u128) * (hidden_dim as u128) * (std::mem::size_of::<f32>() as u128);
+    usize::try_from(working_bytes.saturating_add(capture_bytes)).unwrap_or(usize::MAX)
+}
+
+/// Activation scratch one uncontended prefill pass may hold: 512 MiB, or
+/// 1/64 of the memory Metal recommends for this device where that is more.
+fn qwen4_metal_prefill_scratch_target_bytes(device: &Device) -> usize {
+    const FLOOR_BYTES: usize = 512 << 20;
+    #[cfg(target_os = "macos")]
+    if let Ok(metal) = device.as_metal_device() {
+        return FLOOR_BYTES.max(metal.device().recommended_max_working_set_size() / 64);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = device;
+    FLOOR_BYTES
+}
+
 impl ModelArchitecture for Qwen4ExpStage {
-    fn fixed_cache_bytes(&self, _verification_rows: usize) -> Result<usize> {
+    /// A pass reads every routed expert's weights once whatever its length,
+    /// so longer passes spread that cost over more rows: 2048 rows measured
+    /// +31% over 512 and 1024 rows +22% on ordinary text.
+    fn uncontended_prefill_chunk_tokens(&self) -> usize {
+        if !self.device.is_metal() {
+            return 512;
+        }
+        let per_row = qwen4_metal_prefill_scratch_bytes_per_row(
+            self.hidden_dim,
+            self.hc_count,
+            self.num_layers,
+        );
+        if per_row == 0 {
+            return 512;
+        }
+        let budget_rows = qwen4_metal_prefill_scratch_target_bytes(&self.device) / per_row;
+        [2048, 1024, 512, 256]
+            .into_iter()
+            .find(|&rows| budget_rows >= rows)
+            .unwrap_or(128)
+    }
+
+    fn prefill_scratch_bytes_per_row(&self) -> usize {
+        if self.device.is_metal() {
+            qwen4_metal_prefill_scratch_bytes_per_row(
+                self.hidden_dim,
+                self.hc_count,
+                self.num_layers,
+            )
+        } else {
+            0
+        }
+    }
+
+    fn decode_batch_uses_packed_cache(&self) -> bool {
+        false
+    }
+
+    fn fixed_cache_bytes(&self, verification_rows: usize) -> Result<usize> {
         let mut total = 0usize;
         for layer in &self.layers {
-            if let TokenMixer::DeltaNet(dn) = &layer.mixer {
-                total = total
-                    .saturating_add(dn.conv_dim * dn.conv_kernel * 4)
-                    .saturating_add(dn.num_v_heads * dn.key_head_dim * dn.value_head_dim * 4);
+            match &layer.mixer {
+                TokenMixer::DeltaNet(dn) => {
+                    let recurrent = exact_elem_bytes(
+                        &[dn.num_v_heads, dn.key_head_dim, dn.value_head_dim],
+                        std::mem::size_of::<f32>(),
+                    )?;
+                    let convolution = exact_elem_bytes(
+                        &[dn.conv_dim, dn.conv_kernel],
+                        std::mem::size_of::<f32>(),
+                    )?;
+                    let copies = if verification_rows == 0 {
+                        1
+                    } else if self.device.is_metal()
+                        && dn.conv_kernel <= 8
+                        && dn.key_head_dim <= 256
+                    {
+                        2
+                    } else {
+                        verification_rows
+                            .checked_add(2)
+                            .context("Qwen4 verification state count overflow")?
+                    };
+                    let replay_bytes = if verification_rows > 0 && copies == 2 {
+                        [
+                            vec![verification_rows, dn.conv_dim],
+                            vec![verification_rows, dn.num_v_heads, dn.key_head_dim],
+                            vec![verification_rows, dn.num_v_heads, dn.value_head_dim],
+                            vec![verification_rows, dn.num_v_heads],
+                        ]
+                        .iter()
+                        .try_fold(0usize, |acc, dims| {
+                            exact_elem_bytes(dims, std::mem::size_of::<f32>())?
+                                .checked_add(acc)
+                                .context("Qwen4 DeltaNet replay state size overflow")
+                        })?
+                    } else {
+                        0
+                    };
+                    let layer_bytes = recurrent
+                        .checked_add(convolution)
+                        .and_then(|bytes| bytes.checked_mul(copies))
+                        .and_then(|bytes| bytes.checked_add(replay_bytes))
+                        .context("Qwen4 DeltaNet fixed request state size overflow")?;
+                    total = total
+                        .checked_add(layer_bytes)
+                        .context("Qwen4 fixed request state size overflow")?;
+                }
+                TokenMixer::Qsa(qsa) => {
+                    if let Some(idx) = &qsa.indexer {
+                        let tail_rows = idx.compress_ratio.saturating_sub(1);
+                        let tail_bytes = exact_elem_bytes(
+                            &[tail_rows, idx.head_dim],
+                            std::mem::size_of::<f16>(),
+                        )?;
+                        let rollback_bytes = if verification_rows > 0 {
+                            exact_elem_bytes(
+                                &[tail_rows.saturating_add(verification_rows), idx.head_dim],
+                                std::mem::size_of::<f16>(),
+                            )?
+                        } else {
+                            0
+                        };
+                        total = total
+                            .checked_add(tail_bytes)
+                            .and_then(|b| b.checked_add(rollback_bytes))
+                            .context("Qwen4 QSA fixed request state size overflow")?;
+                    }
+                }
             }
             if let Some(ple) = &layer.ple {
+                let hist = ple.conv_hist_cols();
+                let base_ple = exact_elem_bytes(
+                    &[self.hc_count, self.hidden_dim, hist],
+                    std::mem::size_of::<f32>(),
+                )?;
+                let rollback_ple = if verification_rows > 0 {
+                    exact_elem_bytes(
+                        &[
+                            self.hc_count,
+                            self.hidden_dim,
+                            hist.saturating_add(verification_rows),
+                        ],
+                        std::mem::size_of::<f32>(),
+                    )?
+                } else {
+                    0
+                };
                 total = total
-                    .saturating_add(self.hc_count * self.hidden_dim * ple.conv_hist_cols() * 4);
+                    .checked_add(base_ple)
+                    .and_then(|b| b.checked_add(rollback_ple))
+                    .context("Qwen4 PLE fixed request state size overflow")?;
             }
         }
         Ok(total)
@@ -5183,18 +7572,23 @@ mod tests {
 
             let diff_ab = max_abs_diff(&logits_a, &logits_b)?;
             let diff_ac = max_abs_diff(&logits_a, &logits_c)?;
+            // CUDA prompts of more than eight rows round activations (Q8_1
+            // dense products, F16 grouped experts and attention), so they
+            // only track the exact few-row kernels.
+            let tolerance = if device.is_cuda() { 2e-2 } else { 5e-4 };
             assert!(
-                diff_ab < 5e-4,
+                diff_ab < tolerance,
                 "single-shot vs chunked mismatch on {device:?}: {diff_ab}"
             );
             assert!(
-                diff_ac < 5e-4,
+                diff_ac < tolerance,
                 "single-shot vs scalar mismatch on {device:?}: {diff_ac}"
             );
             Ok((logits_a, logits_c))
         };
 
-        let (cpu_logits, _) = run_on_device(&Device::Cpu)?;
+        let (cpu_logits, cpu_scalar_logits) = run_on_device(&Device::Cpu)?;
+        let _ = &cpu_scalar_logits;
 
         #[cfg(target_os = "macos")]
         if let Some(metal) = crate::test_metal_device() {
@@ -5203,6 +7597,22 @@ mod tests {
             assert!(
                 cross < 5e-3,
                 "CPU vs Metal parity mismatch: max_abs_diff={cross}"
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = crate::test_cuda_device() {
+            let (cuda_logits, cuda_scalar_logits) = run_on_device(&cuda)?;
+            // Token by token runs the exact few-row kernels up to the output
+            // head, which rounds its input to Q8_1 like every CUDA model's.
+            let scalar = max_abs_diff(&cpu_scalar_logits, &cuda_scalar_logits)?;
+            let cross = max_abs_diff(&cpu_logits, &cuda_logits)?;
+            assert!(
+                scalar < 1e-2,
+                "CPU vs CUDA scalar parity mismatch: max_abs_diff={scalar}"
+            );
+            assert!(
+                cross < 2e-2,
+                "CPU vs CUDA prompt parity mismatch: max_abs_diff={cross}"
             );
         }
         Ok(())
@@ -5297,6 +7707,7 @@ mod tests {
             ..Default::default()
         };
 
+        #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(target_os = "macos")]
         if let Some(metal) = crate::test_metal_device() {
@@ -5349,6 +7760,7 @@ mod tests {
         let path = dir.path().join("qwen4-rollback.gguf");
         write_synthetic_qwen4_gguf(&path, GgmlDType::Q5_0)?;
 
+        #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(target_os = "macos")]
         if let Some(metal) = crate::test_metal_device() {
@@ -5456,6 +7868,607 @@ mod tests {
                     "partial speculative rollback (keep_1={keep_1}) diverged on {device:?}: max_abs_diff={diff}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_speculative_zero_copy_kv_cow_and_deltanet_ping_pong_recycling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-cow-target.gguf");
+        let mtp_path = dir.path().join("qwen4-cow-mtp.gguf");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+
+        for device in devices {
+            let mut stage = PipelineStage::from_gguf(
+                &target_path,
+                LayerRange::try_solo(SYNTH_LAYERS)?,
+                &device,
+                None,
+            )?;
+            stage.attach_speculative_draft(&mtp_path)?;
+            let mut state = stage.new_session_state();
+            let prompt = vec![1u32, 5, 9, 13, 17, 21, 25, 29];
+            let _ = stage.speculative_prefill_with_session(
+                &mut state,
+                StageInput::Tokens(prompt.clone()),
+                prompt.len(),
+                0,
+            )?;
+
+            let mut target_qsa_k_ids = Vec::new();
+            let mut target_qsa_pool_ids = Vec::new();
+            let mut mtp_qsa_k_ids = Vec::new();
+            #[cfg(target_os = "macos")]
+            let mut deltanet_conv_buf_ptrs = std::collections::HashSet::new();
+            #[cfg(target_os = "macos")]
+            let mut deltanet_rec_buf_ptrs = std::collections::HashSet::new();
+            #[cfg(target_os = "macos")]
+            let metal_buf_ptr = |t: &Tensor| -> Option<usize> {
+                let (storage, _) = t.storage_and_layout();
+                match &*storage {
+                    candle_core::Storage::Metal(ms) => {
+                        Some(std::ptr::from_ref(ms.buffer().as_ref()) as usize)
+                    }
+                    _ => None,
+                }
+            };
+
+            // Force 6 consecutive speculative verification passes with rejections
+            // (`accepted_drafts = 0` and `1`), checking backing tensor IDs after every commit.
+            let mut anchor = 31u32;
+            for pass in 0..6usize {
+                let verification = stage
+                    .begin_speculative_verification(&mut state, anchor, 4)?
+                    .expect("speculative verification must run");
+                let accepted = if pass % 2 == 0 {
+                    0
+                } else {
+                    verification.proposed.len().min(1)
+                };
+                stage.commit_speculative_verification(&mut state, verification, accepted)?;
+                anchor = (anchor + 3) % (SYNTH_VOCAB as u32 - 4) + 1;
+
+                if let Some(LayerCache::Qwen4(q4)) = &state.cache[0] {
+                    for layer in &q4.layers {
+                        match layer {
+                            Qwen4LayerCache::Qsa(Some(qsa)) => {
+                                target_qsa_k_ids.push(qsa.kv.k.id());
+                                if let Some(pooled) = &qsa.idx_pooled_k {
+                                    target_qsa_pool_ids.push(pooled.data.id());
+                                }
+                            }
+                            Qwen4LayerCache::DeltaNet(slot) => {
+                                #[cfg(target_os = "macos")]
+                                if device.is_metal()
+                                    && pass >= 1
+                                    && let Some(dn) = &slot.cache
+                                {
+                                    if let Some(ptr) = metal_buf_ptr(&dn.conv_state) {
+                                        deltanet_conv_buf_ptrs.insert(ptr);
+                                    }
+                                    if let Some(ptr) = metal_buf_ptr(&dn.recurrent_state) {
+                                        deltanet_rec_buf_ptrs.insert(ptr);
+                                    }
+                                }
+                                let _ = slot;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(crate::architectures::speculative_draft::SpeculativeCache::Qwen4Mtp(
+                    mtp,
+                )) = &state.speculative_cache
+                {
+                    mtp_qsa_k_ids.push(mtp.qsa_k_tensor_id().expect("MTP QSA backing exists"));
+                }
+            }
+
+            // Target QSA KV and preallocated pooled keys must NEVER COW-detach across passes.
+            assert!(
+                target_qsa_k_ids.windows(2).all(|w| w[0] == w[1]),
+                "target QSA KV backing spuriously COW-detached across speculative passes on {device:?}: {target_qsa_k_ids:?}"
+            );
+            assert!(
+                target_qsa_pool_ids.windows(2).all(|w| w[0] == w[1]),
+                "target QSA pooled indexer keys spuriously reallocated on {device:?}: {target_qsa_pool_ids:?}"
+            );
+            // MTP QSA KV must NEVER COW-detach across step-0 reuse passes.
+            assert!(
+                mtp_qsa_k_ids.windows(2).all(|w| w[0] == w[1]),
+                "MTP QSA KV backing spuriously COW-detached across speculative passes on {device:?}: {mtp_qsa_k_ids:?}"
+            );
+            // On Metal, DeltaNet conv & recurrent MTLBuffers across 3 DeltaNet layers must
+            // ping-pong between at most 2 MTLBuffers per layer (= 6 distinct pointers across
+            // passes 1..6), instead of allocating 3 * 5 = 15 fresh MTLBuffers.
+            #[cfg(target_os = "macos")]
+            if device.is_metal() {
+                let dn_layers = 3usize;
+                assert!(
+                    deltanet_conv_buf_ptrs.len() <= dn_layers * 2,
+                    "DeltaNet Metal conv ping-pong recycling failed: saw {} unique MTLBuffers for {dn_layers} layers across 5 passes",
+                    deltanet_conv_buf_ptrs.len()
+                );
+                assert!(
+                    deltanet_rec_buf_ptrs.len() <= dn_layers * 2,
+                    "DeltaNet Metal recurrent ping-pong recycling failed: saw {} unique MTLBuffers for {dn_layers} layers across 5 passes",
+                    deltanet_rec_buf_ptrs.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_mrope_multimodal_prompt_cache_and_mtp_post_image_parity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-mm-cache-target.gguf");
+        let mtp_path = dir.path().join("qwen4-mm-cache-mtp.gguf");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut stage = PipelineStage::from_gguf(
+            &target_path,
+            LayerRange::try_solo(SYNTH_LAYERS)?,
+            &Device::Cpu,
+            None,
+        )?;
+        let mut options = crate::EngineOptions::default();
+        options.speculative.allow_approximate = true;
+        stage.set_options(options)?;
+        stage.attach_speculative_draft(&mtp_path)?;
+        stage.set_prompt_cache_limits(64 * 1024 * 1024, 16, std::time::Duration::from_secs(300));
+
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 6,
+            ..Default::default()
+        };
+
+        // Turn 1: 2 text tokens + 4-token 2x2 image + 4 post-image text tokens = 10 tokens.
+        let turn1_tokens = vec![
+            1u32, 2, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, 10, 11, 12, 13,
+        ];
+        let img_emb = stage.embed_tokens(&[20, 21, 22, 23])?;
+        let digest = [0xABu8; 32];
+        let make_span = || crate::architectures::ImageEmbeddingSpan {
+            start: 2,
+            embeddings: img_emb.clone(),
+            bidirectional: false,
+            digest: Some(digest),
+        };
+        let turn1_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 4, 5, 6, 7],
+            vec![0, 1, 2, 2, 3, 3, 4, 5, 6, 7],
+            vec![0, 1, 2, 3, 2, 3, 4, 5, 6, 7],
+        )?;
+
+        // 1. Plain vs MTP-drafted greedy parity on M-RoPE multimodal prompt (verifies post-image MTP M-RoPE delta!).
+        let mut plain_t1 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn1_tokens.clone(),
+            vec![make_span()],
+            turn1_pos.clone(),
+            greedy.clone(),
+            vec![],
+        )?;
+        plain_t1.set_speculative_decoding_enabled(&stage, false);
+        while !plain_t1.is_finished() {
+            plain_t1.step(&mut stage)?;
+        }
+
+        let mut drafted_t1 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn1_tokens.clone(),
+            vec![make_span()],
+            turn1_pos.clone(),
+            greedy.clone(),
+            vec![],
+        )?;
+        drafted_t1.enable_prompt_cache("vision-scope".to_string());
+        while !drafted_t1.is_finished() {
+            drafted_t1.step(&mut stage)?;
+        }
+        drafted_t1.publish_prompt_cache(&mut stage);
+        assert!(
+            drafted_t1.speculative_stats().passes > 0,
+            "expected MTP speculative passes after M-RoPE image prompt"
+        );
+        assert_eq!(
+            drafted_t1.generated(),
+            plain_t1.generated(),
+            "post-image MTP speculative output diverged from plain scalar decode"
+        );
+
+        // 2. Exact repeat of Turn 1 must hit the M-RoPE RAM prompt cache (100% reuse!).
+        let mut exact_hit = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn1_tokens.clone(),
+            vec![make_span()],
+            turn1_pos.clone(),
+            greedy.clone(),
+            vec![],
+        )?;
+        exact_hit.enable_prompt_cache("vision-scope".to_string());
+        while !exact_hit.is_finished() {
+            exact_hit.step(&mut stage)?;
+        }
+        assert_eq!(
+            exact_hit.reused_prompt_tokens(),
+            turn1_tokens.len(),
+            "exact M-RoPE multimodal prompt must reuse 100% of tokens from RAM cache"
+        );
+        assert_eq!(exact_hit.generated(), plain_t1.generated());
+
+        // 3. Turn 2 extends Turn 1 with 3 follow-up tokens: must reuse all 10 Turn 1 tokens!
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend_from_slice(&[14, 15, 16]);
+        let turn2_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 4, 5, 6, 7, 8, 9, 10],
+            vec![0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10],
+            vec![0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        )?;
+        let mut cold_t2 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn2_tokens.clone(),
+            vec![make_span()],
+            turn2_pos.clone(),
+            greedy.clone(),
+            vec![],
+        )?;
+        cold_t2.set_speculative_decoding_enabled(&stage, false);
+        while !cold_t2.is_finished() {
+            cold_t2.step(&mut stage)?;
+        }
+
+        let mut cached_t2 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn2_tokens.clone(),
+            vec![make_span()],
+            turn2_pos.clone(),
+            greedy.clone(),
+            vec![],
+        )?;
+        cached_t2.enable_prompt_cache("vision-scope".to_string());
+        while !cached_t2.is_finished() {
+            cached_t2.step(&mut stage)?;
+        }
+        assert_eq!(
+            cached_t2.reused_prompt_tokens(),
+            turn1_tokens.len(),
+            "Turn 2 follow-up after M-RoPE image must reuse entire Turn 1 prefix"
+        );
+        assert_eq!(cached_t2.generated(), cold_t2.generated());
+
+        // 4. Mismatched M-RoPE schedule (different 2D grid coordinates) must NOT falsely hit!
+        let alt_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 6, 7, 8, 9],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            vec![0, 1, 2, 2, 2, 2, 6, 7, 8, 9],
+        )?;
+        let mut mismatched = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn1_tokens.clone(),
+            vec![make_span()],
+            alt_pos,
+            greedy.clone(),
+            vec![],
+        )?;
+        mismatched.enable_prompt_cache("vision-scope".to_string());
+        mismatched.step(&mut stage)?;
+        assert_eq!(
+            mismatched.reused_prompt_tokens(),
+            0,
+            "mismatched M-RoPE coordinates must never reuse a different M-RoPE snapshot"
+        );
+
+        // 5. Plain 1D text session with identical tokens must NOT falsely hit the M-RoPE snapshot!
+        let mut plain_text = GenerationSession::new(&stage, turn1_tokens, greedy, vec![]);
+        plain_text.enable_prompt_cache("vision-scope".to_string());
+        plain_text.step(&mut stage)?;
+        assert_eq!(
+            plain_text.reused_prompt_tokens(),
+            0,
+            "plain 1D text request must never reuse an M-RoPE multimodal snapshot"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_and_mtp_disk_kv_persistence_roundtrip_and_block_reuse() -> Result<()> {
+        use crate::disk_kv_cache::{
+            CheckpointKind, SnapshotSource, flush_disk_kv_cache, load_best_snapshot, save_snapshot,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-disk-target.gguf");
+        let mtp_path = dir.path().join("qwen4-disk-mtp.gguf");
+        let kv_dir = dir.path().join("kv-store");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut stage = PipelineStage::from_gguf(
+            &target_path,
+            LayerRange::try_solo(SYNTH_LAYERS)?,
+            &Device::Cpu,
+            None,
+        )?;
+        assert!(
+            stage.supports_disk_kv_cache(),
+            "Qwen4 must report supports_disk_kv_cache() == true"
+        );
+        stage.attach_speculative_draft(&mtp_path)?;
+        assert!(stage.supports_disk_kv_cache());
+
+        // 1. Prefill a 67-token prompt (`67 % kpool(2) == 1`, so `idx_tail_k` is `Some`),
+        //    save with MTP draft to disk, then extend to 68 tokens (`68 % 2 == 0`, `idx_tail_k == None`)
+        //    and save again to verify invariant `layout.id()` and block reuse.
+        let prompt_68: Vec<u32> = (0..68)
+            .map(|i| ((i * 7 + 3) % (SYNTH_VOCAB - 4)) as u32 + 1)
+            .collect();
+        let prompt_67 = &prompt_68[..67];
+        let follow_tokens = [41u32, 42, 43];
+
+        let mut live = stage.new_session_state();
+        let out_67 = stage.speculative_prefill_with_session(
+            &mut live,
+            StageInput::Tokens(prompt_67.to_vec()),
+            prompt_67.len(),
+            0,
+        )?;
+        let StageOutput::Logits(logits_67) = out_67 else {
+            anyhow::bail!("expected logits");
+        };
+        save_snapshot(
+            &kv_dir,
+            256 * 1024 * 1024,
+            SnapshotSource {
+                scope: "q4-disk",
+                draft: true,
+                tokens: prompt_67,
+                image_keys: &[],
+                cache: &live.cache,
+                speculative: live.speculative_cache.as_ref(),
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&logits_67),
+                has_embedded_prompt: false,
+                fixed_cache_allocation_tokens: live.fixed_cache_allocation_tokens,
+                kind: CheckpointKind::Shared,
+            },
+        )?;
+        flush_disk_kv_cache();
+
+        // Advance 1 token to position 68 (`rem == 0`, `idx_tail_k == None`) and save a Turn checkpoint.
+        let out_68 = stage.speculative_prefill_with_session(
+            &mut live,
+            StageInput::Tokens(vec![prompt_68[67]]),
+            1,
+            67,
+        )?;
+        let StageOutput::Logits(logits_68) = out_68 else {
+            anyhow::bail!("expected logits");
+        };
+        save_snapshot(
+            &kv_dir,
+            256 * 1024 * 1024,
+            SnapshotSource {
+                scope: "q4-disk",
+                draft: true,
+                tokens: &prompt_68,
+                image_keys: &[],
+                cache: &live.cache,
+                speculative: live.speculative_cache.as_ref(),
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&logits_68),
+                has_embedded_prompt: false,
+                fixed_cache_allocation_tokens: live.fixed_cache_allocation_tokens,
+                kind: CheckpointKind::Turn,
+            },
+        )?;
+        flush_disk_kv_cache();
+
+        // Both checkpoints (rem=1 and rem=0) must share ONE invariant layout in `store.json`.
+        let manifest_raw = std::fs::read_to_string(kv_dir.join("store.json"))?;
+        let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw)?;
+        assert_eq!(
+            manifest_json["layouts"].as_array().map(Vec::len),
+            Some(1),
+            "Qwen4 disk layout.id() must remain invariant across tail/non-tail positions"
+        );
+
+        // Continue live reference for 3 tokens from position 68.
+        let mut ref_logits = logits_68.clone();
+        for (offset, &tok) in follow_tokens.iter().enumerate() {
+            let StageOutput::Logits(l) = stage.speculative_prefill_with_session(
+                &mut live,
+                StageInput::Tokens(vec![tok]),
+                1,
+                68 + offset,
+            )?
+            else {
+                anyhow::bail!("expected logits");
+            };
+            ref_logits = l;
+        }
+        // Also run a speculative verify pass on live reference to check MTP draft agreement!
+        let ref_ver = stage
+            .begin_speculative_verification(&mut live, 44, 4)?
+            .expect("live MTP verify must run");
+        let ref_proposed = ref_ver.proposed.clone();
+        stage.abort_speculative_verification(&mut live, ref_ver);
+
+        // 2. Restore from disk at 67 tokens (non-empty `idx_tail_k`) with MTP draft, advance
+        //    prompt_68[67] + follow_tokens, and assert bit-identical target & MTP parity!
+        let restored_67 =
+            load_best_snapshot(&kv_dir, "q4-disk", prompt_67, &[], true, &Device::Cpu)?
+                .expect("expected disk snapshot at 67 tokens");
+        assert_eq!(restored_67.reused, 67);
+        assert!(restored_67.speculative_cache.is_some());
+
+        let mut state_67 = stage.new_session_state();
+        state_67.cache = restored_67.cache;
+        state_67.speculative_cache = restored_67.speculative_cache;
+        state_67.next_position = 67;
+        state_67.kv_cache_tokens = 67;
+        let (cap, alloc) = crate::architectures::kv_cache_allocation_tokens(&state_67.cache)?;
+        state_67.kv_cache_lane_capacity_tokens = cap;
+        state_67.kv_cache_allocation_tokens = alloc;
+        state_67.kv_token_budget.replace(0, 67);
+        state_67.kv_token_budget.replace_allocated(0, alloc);
+
+        let mut got_logits_67 = logits_67;
+        for (pos, &tok) in (67..).zip(std::iter::once(&prompt_68[67]).chain(follow_tokens.iter())) {
+            let StageOutput::Logits(l) = stage.speculative_prefill_with_session(
+                &mut state_67,
+                StageInput::Tokens(vec![tok]),
+                1,
+                pos,
+            )?
+            else {
+                anyhow::bail!("expected logits");
+            };
+            got_logits_67 = l;
+        }
+        let diff_67 = max_abs_diff(&ref_logits, &got_logits_67)?;
+        assert!(
+            diff_67 < 1e-4,
+            "Qwen4 disk restore (67 tok, non-empty idx_tail_k) diverged: max_abs_diff={diff_67}"
+        );
+        let got_ver = stage
+            .begin_speculative_verification(&mut state_67, 44, 4)?
+            .expect("restored MTP verify must run");
+        assert_eq!(
+            got_ver.proposed, ref_proposed,
+            "restored Qwen4 MTP draft proposals diverged from live state"
+        );
+        stage.abort_speculative_verification(&mut state_67, got_ver);
+
+        // 3. Also restore plain (draft=false) at 68 tokens (`idx_tail_k == None`) and verify parity!
+        let restored_68 =
+            load_best_snapshot(&kv_dir, "q4-disk", &prompt_68, &[], false, &Device::Cpu)?
+                .expect("expected plain disk snapshot at 68 tokens");
+        assert_eq!(restored_68.reused, 68);
+        assert!(restored_68.speculative_cache.is_none());
+        let mut state_68 = stage.new_session_state();
+        state_68.cache = restored_68.cache;
+        state_68.next_position = 68;
+        state_68.kv_cache_tokens = 68;
+        let (cap, alloc) = crate::architectures::kv_cache_allocation_tokens(&state_68.cache)?;
+        state_68.kv_cache_lane_capacity_tokens = cap;
+        state_68.kv_cache_allocation_tokens = alloc;
+        state_68.kv_token_budget.replace(0, 68);
+        state_68.kv_token_budget.replace_allocated(0, alloc);
+
+        let mut got_logits_68 = logits_68;
+        for (offset, &tok) in follow_tokens.iter().enumerate() {
+            let StageOutput::Logits(l) = stage.forward_with_session(
+                &mut state_68,
+                StageInput::Tokens(vec![tok]),
+                1,
+                68 + offset,
+            )?
+            else {
+                anyhow::bail!("expected logits");
+            };
+            got_logits_68 = l;
+        }
+        let diff_68 = max_abs_diff(&ref_logits, &got_logits_68)?;
+        assert!(
+            diff_68 < 1e-4,
+            "Qwen4 plain disk restore (68 tok, empty idx_tail_k) diverged: max_abs_diff={diff_68}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_budgets_pregrow_eviction_and_rollback_guards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-guards.gguf");
+        let mtp_path = dir.path().join("qwen4-guards-mtp.gguf");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+
+        for device in devices {
+            let mut stage = PipelineStage::from_gguf(
+                &target_path,
+                LayerRange::try_solo(SYNTH_LAYERS)?,
+                &device,
+                None,
+            )?;
+            assert!(!stage.decode_batch_uses_packed_cache());
+
+            let st = load_stage_tensors(&target_path, LayerRange::solo(SYNTH_LAYERS), &device)?;
+            let arch = Qwen4ExpStage::from_stage_tensors(st, None)?;
+            let base_fixed = arch.fixed_cache_bytes(0)?;
+            let verify_fixed = arch.fixed_cache_bytes(4)?;
+            assert!(
+                verify_fixed > base_fixed,
+                "fixed_cache_bytes(4) ({verify_fixed}) must exceed fixed_cache_bytes(0) ({base_fixed}) on {device:?}"
+            );
+            if device.is_metal() {
+                assert!(arch.prefill_scratch_bytes_per_row() > 0);
+            } else {
+                assert_eq!(arch.prefill_scratch_bytes_per_row(), 0);
+            }
+
+            stage.attach_speculative_draft(&mtp_path)?;
+            assert!(
+                stage.speculative_rollback_reserve_tokens() > 0,
+                "attaching MTP draft must reserve non-zero speculative rollback tokens"
+            );
+
+            // Outer eviction must preserve live Qwen4 state instead of wiping the cache.
+            let _ = stage.forward(StageInput::Tokens(vec![1, 2, 3, 4]), 4, 0)?;
+            assert_eq!(stage.kv_cache_tokens(), 4);
+            stage.evict_oldest(1);
+            assert_eq!(
+                stage.kv_cache_tokens(),
+                4,
+                "evict_oldest must preserve Qwen4 live state"
+            );
+
+            // QsaLayerCache::discard_newest without rollback snapshot must error when tail < rem.
+            let k = Tensor::zeros((1, 2, 5, 16), DType::F16, &device)?;
+            let v = Tensor::zeros((1, 2, 5, 16), DType::F16, &device)?;
+            let kv = PreallocatedKvCache::from_f16(k, v)?;
+            let mut qsa = QsaLayerCache {
+                kv,
+                kpool: 4,
+                idx_tail_k: Some(Tensor::zeros((1, 16), DType::F16, &device)?),
+                idx_pooled_k: Some(PreallocatedPooledK::from_initial_f16(&Tensor::zeros(
+                    (1, 16),
+                    DType::F16,
+                    &device,
+                )?)?),
+                idx_tail_buf: None,
+                idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+                idx_pos: (0..5).map(|i| [i as u32; 3]).collect(),
+                idx_rollback: None,
+            };
+            // Discarding 2 tokens brings retained to 3 (rem = 3 % 4 = 3), while tail only holds 1 row -> must Err!
+            assert!(
+                qsa.discard_newest(2).is_err(),
+                "discard_newest without rollback snapshot must error when tail_len < rem"
+            );
         }
         Ok(())
     }

@@ -231,6 +231,7 @@ impl SamplingHistory {
         self.sample_host_validated(logits.to_vec1::<f32>()?, params, rng)
     }
 
+    #[cfg(test)]
     pub(crate) fn sample_host(
         &self,
         logits: Vec<f32>,
@@ -255,10 +256,7 @@ impl SamplingHistory {
         anyhow::ensure!(!logits.is_empty(), "logits must contain at least one value");
         apply_sampling_penalties_with_counts(&mut logits, self.counts.as_ref(), params)?;
         if let Some(matcher) = &self.tool_matcher {
-            anyhow::ensure!(
-                logits.iter().all(|logit| logit.is_finite()),
-                "logits must be finite"
-            );
+            anyhow::ensure!(all_finite(&logits), "logits must be finite");
             let mut matcher = matcher.borrow_mut();
             let mask = crate::tool_constraints::mask(&mut matcher)?;
             anyhow::ensure!(
@@ -278,9 +276,153 @@ impl SamplingHistory {
         if params.temperature <= 0.0 {
             checked_first_argmax(&logits)
         } else {
-            sample_positive_from_logits_vec(logits, params, rng)
+            sample_positive_from_logits(&logits, params, rng)
         }
     }
+
+    /// [`Self::sample_host`] for logits the caller keeps: a request without
+    /// penalties or a tool grammar samples from them in place.
+    pub(crate) fn sample_host_slice(
+        &self,
+        logits: &[f32],
+        params: &SamplingParams,
+        rng: &mut SamplingRng,
+    ) -> Result<u32> {
+        params.validate()?;
+        if params.has_penalty_controls() || self.tool_matcher.is_some() {
+            return self.sample_host_validated(logits.to_vec(), params, rng);
+        }
+        self.validate_tool_constraint(params, logits.len())?;
+        anyhow::ensure!(!logits.is_empty(), "logits must contain at least one value");
+        if params.temperature <= 0.0 {
+            checked_first_argmax(logits)
+        } else {
+            sample_positive_from_logits(logits, params, rng)
+        }
+    }
+}
+
+/// Logits brought to host memory once, to be sampled a row at a time.
+pub(crate) enum HostLogits {
+    Owned(Vec<f32>),
+    #[cfg(target_os = "macos")]
+    Metal(crate::sampling_metal::HostF32),
+}
+
+impl HostLogits {
+    /// Read every value of `logits` in row-major order. A contiguous F32
+    /// Metal tensor is read from the buffer its values were copied into,
+    /// without a second copy into a `Vec`.
+    pub(crate) fn read(logits: &Tensor) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(host) = crate::sampling_metal::read_f32(logits)? {
+            return Ok(Self::Metal(host));
+        }
+        Ok(Self::Owned(
+            logits
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+        ))
+    }
+
+    pub(crate) fn values(&self) -> &[f32] {
+        match self {
+            Self::Owned(values) => values,
+            #[cfg(target_os = "macos")]
+            Self::Metal(host) => host.values(),
+        }
+    }
+}
+
+/// Logits one step of the streaming candidate scan covers.
+const SCAN_CHUNK: usize = 64;
+
+/// The largest value of `chunk` and whether all of its values are finite.
+/// The eight running lanes keep the loop free of a cross-iteration
+/// dependency so it compiles to vector instructions.
+#[inline]
+fn chunk_max_and_finite(chunk: &[f32]) -> (f32, bool) {
+    let mut highest = [f32::NEG_INFINITY; 8];
+    // `x * 0.0` is zero for a finite value and NaN for NaN or an infinity.
+    let mut residue = [0.0f32; 8];
+    let mut lanes = chunk.chunks_exact(8);
+    for lane in &mut lanes {
+        for i in 0..8 {
+            highest[i] = highest[i].max(lane[i]);
+            residue[i] += lane[i] * 0.0;
+        }
+    }
+    let mut max = f32::NEG_INFINITY;
+    let mut rest = 0.0f32;
+    for i in 0..8 {
+        max = max.max(highest[i]);
+        rest += residue[i];
+    }
+    for &value in lanes.remainder() {
+        max = max.max(value);
+        rest += value * 0.0;
+    }
+    (max, rest == 0.0)
+}
+
+fn all_finite(logits: &[f32]) -> bool {
+    logits
+        .chunks(SCAN_CHUNK)
+        .all(|chunk| chunk_max_and_finite(chunk).1)
+}
+
+/// The `k` highest logits as `(index, logit)`, highest first and equal
+/// logits in index order, from one pass over the vocabulary. With a mask
+/// only its allowed tokens are candidates. Without one the pass also rejects
+/// non-finite logits; a masked caller has checked them already.
+///
+/// Most chunks hold nothing above the lowest kept candidate and cost one
+/// vector maximum, so the pass never pairs every logit with its index.
+fn streaming_top_k(
+    logits: &[f32],
+    k: usize,
+    mask: Option<&toktrie::SimpleVob>,
+) -> Result<Vec<(usize, f32)>> {
+    debug_assert!(k > 0);
+    let rank = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    let capacity = k.saturating_mul(4).max(256);
+    let mut kept: Vec<(usize, f32)> = Vec::with_capacity(capacity);
+    // Once `kept` has been cut to `k`, only a strictly higher logit can
+    // displace one of them: an equal one has a later index and ranks below.
+    let mut cutoff = f32::NEG_INFINITY;
+    let mut finite = true;
+    for (chunk_index, chunk) in logits.chunks(SCAN_CHUNK).enumerate() {
+        let (max, chunk_finite) = chunk_max_and_finite(chunk);
+        finite &= chunk_finite;
+        if max <= cutoff {
+            continue;
+        }
+        let base = chunk_index * SCAN_CHUNK;
+        for (offset, &logit) in chunk.iter().enumerate() {
+            if logit <= cutoff || logit.is_nan() {
+                continue;
+            }
+            let id = base + offset;
+            if mask.is_some_and(|mask| !mask.is_allowed(id as u32)) {
+                continue;
+            }
+            kept.push((id, logit));
+            if kept.len() == capacity {
+                kept.select_nth_unstable_by(k - 1, rank);
+                kept.truncate(k);
+                cutoff = kept[k - 1].1;
+            }
+        }
+    }
+    anyhow::ensure!(mask.is_some() || finite, "logits must be finite");
+    kept.sort_unstable_by(rank);
+    kept.truncate(k);
+    Ok(kept)
 }
 
 /// Apply repetition penalty to logits for previously generated tokens.
@@ -482,8 +624,8 @@ pub fn sample_token_with_rng(
         return Ok(token);
     }
 
-    let logits_vec = logits.to_vec1::<f32>()?;
-    sample_positive_from_logits_vec(logits_vec, params, rng)
+    let host = HostLogits::read(&logits)?;
+    sample_positive_from_logits(host.values(), params, rng)
 }
 
 /// Apply request-scoped penalties and sample directly from one logits
@@ -544,37 +686,13 @@ fn sample_positive_masked(
     // Bounded top-k selection: avoid allocating a full-vocabulary candidate
     // Vec when k is much smaller than the vocabulary.
     if params.top_k > 0 && params.top_k <= logits.len() / 4 {
-        let k = params.top_k;
-        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k * 2);
-        let mut threshold = f32::NEG_INFINITY;
-        for (id, &logit) in logits.iter().enumerate() {
-            if !mask.is_allowed(id as u32) {
-                continue;
-            }
-            if top.len() < k {
-                top.push((id, logit));
-                if top.len() == k {
-                    threshold = top.iter().map(|&(_, l)| l).fold(f32::INFINITY, f32::min);
-                }
-            } else if logit > threshold {
-                top.push((id, logit));
-                if top.len() == k * 2 {
-                    top.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-                    top.truncate(k);
-                    threshold = top[k - 1].1;
-                }
-            }
-        }
+        let top = streaming_top_k(logits, params.top_k, Some(mask))?;
         anyhow::ensure!(!top.is_empty(), "tool grammar permits no token");
-        if top.len() > k {
-            top.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-            top.truncate(k);
-        }
-        return sample_positive_candidates(top, params, rng);
+        return sample_sorted_candidates(top, params, rng);
     }
 
     // Fast head-filtered path when top_k is disabled on large vocabularies:
-    // matches `sample_positive_from_logits_vec` while respecting `mask`.
+    // matches `sample_positive_from_logits` while respecting `mask`.
     if params.top_k == 0 && logits.len() > 2048 && params.temperature > 1e-6 {
         let mut max_logit = f32::NEG_INFINITY;
         let mut allowed_count = 0usize;
@@ -729,13 +847,18 @@ pub(crate) fn checked_first_argmax(logits: &[f32]) -> Result<u32> {
     u32::try_from(best_index).map_err(|_| anyhow::anyhow!("argmax token index exceeds u32"))
 }
 
-fn sample_positive_from_logits_vec(
-    mut logits_vec: Vec<f32>,
+fn sample_positive_from_logits(
+    logits_vec: &[f32],
     params: &SamplingParams,
     rng: &mut SamplingRng,
 ) -> Result<u32> {
+    // A top-k far below the vocabulary needs only its k candidates.
+    if params.top_k > 0 && params.top_k <= logits_vec.len() / 4 {
+        let top = streaming_top_k(logits_vec, params.top_k, None)?;
+        return sample_sorted_candidates(top, params, rng);
+    }
     let mut max_logit = f32::NEG_INFINITY;
-    for &logit in &logits_vec {
+    for &logit in logits_vec {
         anyhow::ensure!(logit.is_finite(), "logits must be finite");
         if logit > max_logit {
             max_logit = logit;
@@ -821,7 +944,8 @@ fn sample_positive_from_logits_vec(
                     }
                     // Rare tail draw: consume no extra RNG and finish over the sorted tail.
                     let mut tail: Vec<(usize, f32)> = logits_vec
-                        .drain(..)
+                        .iter()
+                        .copied()
                         .enumerate()
                         .filter(|(_, logit)| *logit < head_cutoff)
                         .collect();
@@ -839,7 +963,7 @@ fn sample_positive_from_logits_vec(
             }
         }
     }
-    let candidates: Vec<(usize, f32)> = logits_vec.drain(..).enumerate().collect();
+    let candidates: Vec<(usize, f32)> = logits_vec.iter().copied().enumerate().collect();
     sample_positive_candidates(candidates, params, rng)
 }
 
@@ -904,15 +1028,21 @@ fn positive_target_distribution(
         }
     }
 
-    let mut candidates: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    if params.top_k > 0 && params.top_k < candidates.len() {
-        let k = params.top_k;
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    if params.top_p < 1.0 {
-        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    }
+    let mut candidates: Vec<(usize, f32)> = if params.top_k > 0 && params.top_k <= logits.len() / 4
+    {
+        streaming_top_k(logits, params.top_k, None)?
+    } else {
+        let mut candidates: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        if params.top_k > 0 && params.top_k < candidates.len() {
+            let k = params.top_k;
+            candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            candidates.truncate(k);
+        }
+        if params.top_p < 1.0 {
+            candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        candidates
+    };
     let mut probs: Vec<f64> = candidates
         .iter()
         .map(|(_, logit)| ((f64::from(*logit) - f64::from(max_logit)) * inv_t).exp())
@@ -1034,7 +1164,16 @@ fn sample_positive_candidates(
         candidates.truncate(candidate_count);
     }
     candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    sample_sorted_candidates(candidates, params, rng)
+}
 
+/// Temperature, top-p and the random draw over candidates that are already
+/// cut to top-k and ordered highest logit first.
+fn sample_sorted_candidates(
+    mut candidates: Vec<(usize, f32)>,
+    params: &SamplingParams,
+    rng: &mut SamplingRng,
+) -> Result<u32> {
     // Softmax
     let max_logit = candidates
         .first()
@@ -1409,7 +1548,7 @@ mod tests {
         // This draw exceeds the F32 sum of 1000 probabilities of 0.001.
         // The last token has zero softmax weight, so rounding must not pick it.
         let token =
-            sample_positive_from_logits_vec(logits, &params, &mut SamplingRng::seeded(231_432))?;
+            sample_positive_from_logits(&logits, &params, &mut SamplingRng::seeded(231_432))?;
         assert!(token < 1000, "sampled a token with zero softmax weight");
         Ok(())
     }
@@ -1424,7 +1563,7 @@ mod tests {
         };
         // Half of the mass is below this cutoff, so both tokens must remain.
         assert_eq!(
-            sample_positive_from_logits_vec(vec![0.0, 0.0], &params, &mut SamplingRng::seeded(2),)?,
+            sample_positive_from_logits(&[0.0, 0.0], &params, &mut SamplingRng::seeded(2),)?,
             1
         );
         Ok(())
@@ -2049,6 +2188,65 @@ mod tests {
         let actual = checked_first_allowed_argmax(&large_logits, &large_mask)?;
         assert_eq!(actual, expected);
         assert!(large_mask.is_allowed(actual));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_top_k_matches_a_full_sort_with_ties_masks_and_bad_values() -> Result<()> {
+        let vocab = 20_011usize;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for order in ["random", "ascending", "descending"] {
+            // Few distinct values, so ties cross every cut.
+            let mut logits: Vec<f32> = (0..vocab)
+                .map(|_| (next() % 613) as f32 * 0.25 - 70.0)
+                .collect();
+            match order {
+                "ascending" => logits.sort_by(f32::total_cmp),
+                "descending" => logits.sort_by(|a, b| b.total_cmp(a)),
+                _ => {}
+            }
+            let mut mask = toktrie::SimpleVob::alloc(vocab);
+            for id in 0..vocab {
+                if next() % 3 != 0 {
+                    mask.allow_token(id as u32);
+                }
+            }
+            for k in [1usize, 2, 40, 63, 64, 65, 257, 1024] {
+                for mask in [None, Some(&mask)] {
+                    let mut expected: Vec<(usize, f32)> = logits
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|&(id, _)| mask.is_none_or(|mask| mask.is_allowed(id as u32)))
+                        .collect();
+                    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    expected.truncate(k);
+                    assert_eq!(
+                        streaming_top_k(&logits, k, mask)?,
+                        expected,
+                        "{order} k={k} masked={}",
+                        mask.is_some()
+                    );
+                }
+            }
+        }
+
+        let mut logits = vec![0.0f32; 4096];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in [0usize, 63, 64, 4095] {
+                logits[at] = bad;
+                assert!(streaming_top_k(&logits, 40, None).is_err(), "{bad} at {at}");
+                assert!(!all_finite(&logits));
+                logits[at] = 0.0;
+            }
+        }
+        assert!(all_finite(&logits));
         Ok(())
     }
 

@@ -42,6 +42,8 @@ use sha2::{Digest, Sha256};
 use crate::architectures::dflash2::DFlash2Cache;
 use crate::architectures::dspark::DSparkCache;
 use crate::architectures::inkling2_loop::Inkling2Cache;
+use crate::architectures::qwen4_mtp::Qwen4MtpCache;
+use crate::architectures::qwen4exp::{QsaExportedTensors, Qwen4Cache, Qwen4ExportedLayer};
 use crate::architectures::speculative_draft::SpeculativeCache;
 use crate::architectures::{
     DeltaNetCache, ImageSpanKey, KvCache, LayerCache, Mamba2Cache, PreallocatedKvCache,
@@ -284,11 +286,42 @@ struct VisitLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QsaDiskLayout {
+    kv: KvLayout,
+    kpool: usize,
+}
+
+impl QsaDiskLayout {
+    fn push_slots(&self, out: &mut Vec<Slot>) {
+        self.kv.push_slots(out);
+        if self.kpool > 0 {
+            out.extend([Slot::Fixed, Slot::Fixed]);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Qwen4DiskLayerLayout {
+    DeltaNet { held: bool },
+    Qsa { held: Option<QsaDiskLayout> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Qwen4DiskPleLayout {
+    has_conv: bool,
+    keep_prev: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum LayerLayout {
     Attention(KvLayout),
     DeltaNet,
     Mamba2,
     Inkling2(Vec<VisitLayout>),
+    Qwen4 {
+        layers: Vec<Qwen4DiskLayerLayout>,
+        ple_states: Vec<Option<Qwen4DiskPleLayout>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +332,10 @@ enum DraftLayout {
     },
     DFlash2 {
         layers: Vec<Option<KvLayout>>,
+    },
+    Qwen4Mtp {
+        qsa: Option<QsaDiskLayout>,
+        has_pending_h: bool,
     },
 }
 
@@ -382,20 +419,51 @@ impl Layout {
                         all.extend(visit.conv.iter().filter(|held| **held).map(|_| Slot::Fixed));
                     }
                 }
+                LayerLayout::Qwen4 { layers, ple_states } => {
+                    for layer in layers {
+                        match layer {
+                            Qwen4DiskLayerLayout::DeltaNet { held: true } => {
+                                all.extend([Slot::Fixed, Slot::Fixed]);
+                            }
+                            Qwen4DiskLayerLayout::DeltaNet { held: false } => {}
+                            Qwen4DiskLayerLayout::Qsa { held: Some(qsa) } => {
+                                qsa.push_slots(&mut all);
+                            }
+                            Qwen4DiskLayerLayout::Qsa { held: None } => {}
+                        }
+                    }
+                    for ple in ple_states.iter().flatten() {
+                        if ple.has_conv {
+                            all.push(Slot::Fixed);
+                        }
+                    }
+                }
             }
         }
         let target = all.len();
-        let draft_layers = match &self.draft {
-            Some(DraftLayout::DSpark { layers, .. } | DraftLayout::DFlash2 { layers }) => {
-                layers.as_slice()
+        match &self.draft {
+            Some(DraftLayout::DSpark { layers, f_rnn }) => {
+                for kv in layers.iter().flatten() {
+                    kv.push_slots(&mut all);
+                }
+                if *f_rnn {
+                    all.push(Slot::Fixed);
+                }
             }
-            None => &[],
-        };
-        for kv in draft_layers.iter().flatten() {
-            kv.push_slots(&mut all);
-        }
-        if matches!(&self.draft, Some(DraftLayout::DSpark { f_rnn: true, .. })) {
-            all.push(Slot::Fixed);
+            Some(DraftLayout::DFlash2 { layers }) => {
+                for kv in layers.iter().flatten() {
+                    kv.push_slots(&mut all);
+                }
+            }
+            Some(DraftLayout::Qwen4Mtp { qsa, has_pending_h }) => {
+                if let Some(qsa) = qsa {
+                    qsa.push_slots(&mut all);
+                }
+                if *has_pending_h {
+                    all.push(Slot::Fixed);
+                }
+            }
+            None => {}
         }
         Slots { all, target }
     }
@@ -412,8 +480,11 @@ fn live_kv_tensors(kv: &KvCache) -> Option<Result<(Tensor, Tensor)>> {
 fn supports_layer(layer: &LayerCache) -> bool {
     match layer {
         LayerCache::Attention(kv) => !matches!(kv, KvCache::Quantized(_)),
-        LayerCache::DeltaNet(_) | LayerCache::Mamba2(_) | LayerCache::Inkling2(_) => true,
-        LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) | LayerCache::Qwen4(_) => false,
+        LayerCache::DeltaNet(_)
+        | LayerCache::Mamba2(_)
+        | LayerCache::Inkling2(_)
+        | LayerCache::Qwen4(_) => true,
+        LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) => false,
     }
 }
 
@@ -680,6 +751,51 @@ fn push_kv(
     layout
 }
 
+fn empty_f16_placeholder() -> Result<Tensor> {
+    Tensor::zeros((0, 0), DType::F16, &Device::Cpu).map_err(Into::into)
+}
+
+fn push_qsa_exported(
+    tensors: &mut Vec<Tensor>,
+    exported: QsaExportedTensors,
+    position: usize,
+    sliding: bool,
+) -> Result<QsaDiskLayout> {
+    let kv = push_kv(tensors, exported.kv, position, sliding);
+    if exported.kpool > 0 {
+        tensors.push(match exported.idx_pooled_k {
+            Some(t) => t,
+            None => empty_f16_placeholder()?,
+        });
+        tensors.push(match exported.idx_tail_k {
+            Some(t) => t,
+            None => empty_f16_placeholder()?,
+        });
+    }
+    Ok(QsaDiskLayout {
+        kv,
+        kpool: exported.kpool,
+    })
+}
+
+fn take_qsa(
+    qsa: &QsaDiskLayout,
+    tensors: &mut impl Iterator<Item = Result<Tensor>>,
+) -> Result<QsaExportedTensors> {
+    let kv = take_kv(tensors)?;
+    let (idx_pooled_k, idx_tail_k) = if qsa.kpool > 0 {
+        (Some(take(tensors)?), Some(take(tensors)?))
+    } else {
+        (None, None)
+    };
+    Ok(QsaExportedTensors {
+        kpool: qsa.kpool,
+        kv,
+        idx_pooled_k,
+        idx_tail_k,
+    })
+}
+
 /// The layout of a live state and its tensors in stored order.
 fn collect(
     cache: &[Option<LayerCache>],
@@ -728,7 +844,55 @@ fn collect(
                 }
                 Some(LayerLayout::Inkling2(layouts))
             }
-            Some(LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) | LayerCache::Qwen4(_)) => {
+            Some(LayerCache::Qwen4(cache)) => {
+                let (cache_position, exported_layers, exported_ple) = cache.export_tensors()?;
+                anyhow::ensure!(
+                    cache_position == position,
+                    "Qwen4 cache position {cache_position} does not match the prompt {position}"
+                );
+                let mut layer_layouts = Vec::with_capacity(exported_layers.len());
+                for (q_idx, q_layer) in exported_layers.into_iter().enumerate() {
+                    match q_layer {
+                        Qwen4ExportedLayer::DeltaNet(Some((conv, rec))) => {
+                            tensors.extend([conv, rec]);
+                            layer_layouts.push(Qwen4DiskLayerLayout::DeltaNet { held: true });
+                        }
+                        Qwen4ExportedLayer::DeltaNet(None) => {
+                            layer_layouts.push(Qwen4DiskLayerLayout::DeltaNet { held: false });
+                        }
+                        Qwen4ExportedLayer::Qsa(Some(exported)) => {
+                            let sliding = sliding_layers.get(q_idx).copied().unwrap_or(false);
+                            let layout =
+                                push_qsa_exported(&mut tensors, exported, position, sliding)?;
+                            layer_layouts.push(Qwen4DiskLayerLayout::Qsa { held: Some(layout) });
+                        }
+                        Qwen4ExportedLayer::Qsa(None) => {
+                            layer_layouts.push(Qwen4DiskLayerLayout::Qsa { held: None });
+                        }
+                    }
+                }
+                let mut ple_layouts = Vec::with_capacity(exported_ple.len());
+                for ple in exported_ple {
+                    ple_layouts.push(match ple {
+                        Some((conv, keep_prev)) => {
+                            let has_conv = conv.is_some();
+                            if let Some(conv_t) = conv {
+                                tensors.push(conv_t);
+                            }
+                            Some(Qwen4DiskPleLayout {
+                                has_conv,
+                                keep_prev,
+                            })
+                        }
+                        None => None,
+                    });
+                }
+                Some(LayerLayout::Qwen4 {
+                    layers: layer_layouts,
+                    ple_states: ple_layouts,
+                })
+            }
+            Some(LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_)) => {
                 anyhow::bail!("unsupported layer cache for disk persistence")
             }
         };
@@ -773,8 +937,24 @@ fn collect(
                 .collect();
             Some(DraftLayout::DFlash2 { layers })
         }
-        Some(SpeculativeCache::Qwen4Mtp(_)) => {
-            anyhow::bail!("Qwen4 MTP draft cache is not supported for disk persistence")
+        Some(SpeculativeCache::Qwen4Mtp(cache)) => {
+            let (next_position, qsa_exported, pending_h) = cache.export_tensors()?;
+            anyhow::ensure!(
+                next_position == position,
+                "Qwen4 MTP draft cache position {next_position} does not match the prompt {position}"
+            );
+            let qsa = match qsa_exported {
+                Some(exported) => {
+                    let sliding = sliding_draft_layers.first().copied().unwrap_or(false);
+                    Some(push_qsa_exported(&mut tensors, exported, position, sliding)?)
+                }
+                None => None,
+            };
+            let has_pending_h = pending_h.is_some();
+            if let Some(h) = pending_h {
+                tensors.push(h);
+            }
+            Some(DraftLayout::Qwen4Mtp { qsa, has_pending_h })
         }
     };
     Ok((Layout { layers, draft }, tensors))
@@ -797,6 +977,7 @@ fn take_kv(tensors: &mut impl Iterator<Item = Result<Tensor>>) -> Result<(Tensor
 fn assemble(
     layout: &Layout,
     position: usize,
+    tokens: &[u32],
     with_draft: bool,
     mut tensors: impl Iterator<Item = Result<Tensor>>,
 ) -> Result<(Vec<Option<LayerCache>>, Option<SpeculativeCache>)> {
@@ -843,6 +1024,45 @@ fn assemble(
                     Inkling2Cache::import_tensors(position, restored)?,
                 )))
             }
+            Some(LayerLayout::Qwen4 { layers, ple_states }) => {
+                let mut restored_layers = Vec::with_capacity(layers.len());
+                for q_layer in layers {
+                    match q_layer {
+                        Qwen4DiskLayerLayout::DeltaNet { held: true } => {
+                            restored_layers.push(Qwen4ExportedLayer::DeltaNet(Some((
+                                take(tensors)?,
+                                take(tensors)?,
+                            ))));
+                        }
+                        Qwen4DiskLayerLayout::DeltaNet { held: false } => {
+                            restored_layers.push(Qwen4ExportedLayer::DeltaNet(None));
+                        }
+                        Qwen4DiskLayerLayout::Qsa { held: Some(qsa) } => {
+                            restored_layers
+                                .push(Qwen4ExportedLayer::Qsa(Some(take_qsa(qsa, tensors)?)));
+                        }
+                        Qwen4DiskLayerLayout::Qsa { held: None } => {
+                            restored_layers.push(Qwen4ExportedLayer::Qsa(None));
+                        }
+                    }
+                }
+                let mut restored_ple = Vec::with_capacity(ple_states.len());
+                for ple in ple_states {
+                    restored_ple.push(match ple {
+                        Some(info) => {
+                            let conv = info.has_conv.then(|| take(tensors)).transpose()?;
+                            Some((conv, info.keep_prev))
+                        }
+                        None => None,
+                    });
+                }
+                Some(LayerCache::Qwen4(Box::new(Qwen4Cache::import_tensors(
+                    position,
+                    tokens,
+                    restored_layers,
+                    restored_ple,
+                )?)))
+            }
         });
     }
     let draft = match (&layout.draft, with_draft) {
@@ -864,6 +1084,16 @@ fn assemble(
             Some(SpeculativeCache::DFlash2(DFlash2Cache::import_tensors(
                 position, layers,
             )?))
+        }
+        (Some(DraftLayout::Qwen4Mtp { qsa, has_pending_h }), true) => {
+            let qsa = qsa
+                .as_ref()
+                .map(|layout| take_qsa(layout, tensors))
+                .transpose()?;
+            let pending_h = has_pending_h.then(|| take(tensors)).transpose()?;
+            Some(SpeculativeCache::Qwen4Mtp(Box::new(
+                Qwen4MtpCache::import_tensors(position, qsa, pending_h)?,
+            )))
         }
         _ => None,
     };
@@ -1197,6 +1427,9 @@ struct TensorDesc {
 
 /// A private CPU copy holding only the tensor's own elements.
 fn cpu_copy(tensor: &Tensor) -> Result<Tensor> {
+    if tensor.elem_count() == 0 {
+        return Tensor::zeros(tensor.dims(), tensor.dtype(), &Device::Cpu).map_err(Into::into);
+    }
     // A view of a large device buffer would otherwise be read back whole, and
     // a CPU tensor would share storage that the live cache may later rewrite
     // while the writer thread is still reading it.
@@ -1242,26 +1475,32 @@ fn write_f16(
 
 fn encode_tensor(tensor: &Tensor, writer: &mut impl Write, offset: &mut u64) -> Result<TensorDesc> {
     let shape = tensor.dims().to_vec();
-    let flat = tensor.flatten_all()?;
+    let elems = tensor.elem_count();
     let (dtype, bytes) = match tensor.dtype() {
         DType::F16 => {
-            let mut bytes = Vec::with_capacity(flat.elem_count() * 2);
-            for value in flat.to_vec1::<f16>()? {
-                bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+            let mut bytes = Vec::with_capacity(elems * 2);
+            if elems > 0 {
+                for value in tensor.flatten_all()?.to_vec1::<f16>()? {
+                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
             }
             ("f16", bytes)
         }
         DType::BF16 => {
-            let mut bytes = Vec::with_capacity(flat.elem_count() * 2);
-            for value in flat.to_vec1::<half::bf16>()? {
-                bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+            let mut bytes = Vec::with_capacity(elems * 2);
+            if elems > 0 {
+                for value in tensor.flatten_all()?.to_vec1::<half::bf16>()? {
+                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
             }
             ("bf16", bytes)
         }
         DType::F32 => {
-            let mut bytes = Vec::with_capacity(flat.elem_count() * 4);
-            for value in flat.to_vec1::<f32>()? {
-                bytes.extend_from_slice(&value.to_le_bytes());
+            let mut bytes = Vec::with_capacity(elems * 4);
+            if elems > 0 {
+                for value in tensor.flatten_all()?.to_vec1::<f32>()? {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
             }
             ("f32", bytes)
         }
@@ -1295,6 +1534,16 @@ fn decode_tensor(blob: &[u8], desc: &TensorDesc, device: &Device) -> Result<Tens
         .try_fold(1usize, |count, dim| count.checked_mul(*dim))
         .context("tensor shape overflow")?;
     let shape = desc.shape.as_slice();
+    if elements == 0 {
+        anyhow::ensure!(bytes.is_empty(), "empty disk KV tensor has non-zero payload");
+        let dtype = match desc.dtype.as_str() {
+            "f16" => DType::F16,
+            "bf16" => DType::BF16,
+            "f32" => DType::F32,
+            other => anyhow::bail!("unsupported disk KV cache tensor dtype: {other}"),
+        };
+        return Tensor::zeros(shape, dtype, &Device::Cpu).map_err(Into::into);
+    }
     let pairs = || bytes.chunks_exact(2).map(|pair| [pair[0], pair[1]]);
     match desc.dtype.as_str() {
         "f16" => {
@@ -3119,7 +3368,8 @@ fn load_snapshot_inner(
             device,
         ),
     });
-    let (cache, speculative_cache) = assemble(&record.layout, position, draft, lazy_tensors)?;
+    let (cache, speculative_cache) =
+        assemble(&record.layout, position, tokens, draft, lazy_tensors)?;
     let logits = checkpoint
         .as_ref()
         .and_then(|(_, meta)| meta.logits.as_ref())

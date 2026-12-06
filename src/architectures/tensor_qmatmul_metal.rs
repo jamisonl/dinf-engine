@@ -2913,6 +2913,16 @@ impl MetalTensorQMatMul {
         let Some(groups) = self.output_groups.as_deref() else {
             return Ok(None);
         };
+        self.forward_prefill_planes(input, groups)
+    }
+
+    /// [`Self::forward_prefill_groups`] with the output rows cut into `groups`
+    /// consecutive widths, for weights that were loaded as one matrix too.
+    pub(super) fn forward_prefill_planes(
+        &self,
+        input: &Tensor,
+        groups: &[usize],
+    ) -> Result<Option<Vec<Tensor>>> {
         if self.profile != MetalTensorProfile::Default
             || self.dtype != GgmlDType::Q8_0
             || !self.in_dim.is_multiple_of(64)
@@ -2940,7 +2950,7 @@ impl MetalTensorQMatMul {
                 in_dim: self.in_dim,
                 preferred_tile_tokens: None,
                 relu_squared_epilogue: false,
-                output_groups: self.output_groups.clone(),
+                output_groups: Some(groups.into()),
                 profile: self.profile,
                 prefill_weight_reuse: self.prefill_weight_reuse,
                 decode_rows: false,

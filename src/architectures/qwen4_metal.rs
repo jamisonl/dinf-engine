@@ -571,6 +571,198 @@ kernel void dinf_qwen4_sparse_qsa_sdpa_f16(
     }
 }
 
+// 10b. Split-KV sparse QSA for a few queries (decode and verification rows).
+// The single-pass kernel above gives one query two threadgroups that walk all
+// selected pools in turn; here each threadgroup scans one slice of the query's
+// pools (the last slice also takes the incomplete tail) and writes a partial
+// (max, sum, weighted V) per Q head for `dinf_qwen4_sparse_qsa_merge_f32`.
+// Geometry: head_dim == 256, kpool == 4.
+// Grid: (n_kv_heads * n_parts, n_q, 1), threads: gqa * 32.
+kernel void dinf_qwen4_sparse_qsa_split_f16(
+    device const float *q         [[buffer(0)]],
+    device const half *k_backing  [[buffer(1)]],
+    device const half *v_backing  [[buffer(2)]],
+    device const uint *pool_ids   [[buffer(3)]],
+    device float *part_acc        [[buffer(4)]],
+    device float *part_ml         [[buffer(5)]],
+    constant uint &n_heads        [[buffer(6)]],
+    constant uint &n_kv_heads     [[buffer(7)]],
+    constant uint &n_q            [[buffer(8)]],
+    constant uint &kv_cap         [[buffer(9)]],
+    constant uint &kv_start       [[buffer(10)]],
+    constant uint &n_top_pools    [[buffer(11)]],
+    constant uint &n_parts        [[buffer(12)]],
+    constant uint &first_rank     [[buffer(13)]],
+    constant float &scale         [[buffer(14)]],
+    uint3 group                   [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint3 threads                 [[threads_per_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half k_tile[4][256];
+    threadgroup half v_tile[4][256];
+
+    const uint kv_h = group.x / n_parts;
+    const uint part = group.x - kv_h * n_parts;
+    const uint qi = group.y;
+    const uint gqa = n_heads / n_kv_heads;
+    if (kv_h >= n_kv_heads || qi >= n_q) {
+        return;
+    }
+    const uint h = kv_h * gqa + simd_id;
+    const uint d0 = simd_lane * 8u;
+    const ulong kv_head_off = ulong(kv_h) * ulong(kv_cap) * 256ul;
+    const ulong q_base = (ulong(h) * ulong(n_q) + ulong(qi)) * 256ul + ulong(d0);
+
+    const uint rank = first_rank + qi;
+    const uint nv = (rank + 1u) / 4u;
+    const ulong p_base = ulong(qi) * ulong(n_top_pools);
+    const uint per_part = (n_top_pools + n_parts - 1u) / n_parts;
+    const uint p_begin = min(part * per_part, n_top_pools);
+    const uint p_end = min(p_begin + per_part, n_top_pools);
+
+    float4 q0 = float4(0.0f);
+    float4 q1 = float4(0.0f);
+    if (simd_id < gqa) {
+        q0 = *(device const float4 *)(q + q_base) * scale;
+        q1 = *(device const float4 *)(q + q_base + 4u) * scale;
+    }
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint p = p_begin; p < p_end; ++p) {
+        const uint base_pos = pool_ids[p_base + p] * 4u;
+        for (uint idx = tid; idx < 256u; idx += threads.x) {
+            const uint b = idx >> 6;
+            const uint v = idx & 63u;
+            const ulong kv_off = kv_head_off + ulong(kv_start + base_pos + b) * 256ul + ulong(v << 2);
+            *(threadgroup half4 *)(&k_tile[b][v << 2]) =
+                half4(*(device const packed_half4 *)(k_backing + kv_off));
+            *(threadgroup half4 *)(&v_tile[b][v << 2]) =
+                half4(*(device const packed_half4 *)(v_backing + kv_off));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id < gqa) {
+            const float s0 = simd_sum(
+                dot(q0, float4(*(threadgroup const half4 *)(&k_tile[0][d0])))
+              + dot(q1, float4(*(threadgroup const half4 *)(&k_tile[0][d0 + 4u]))));
+            const float s1 = simd_sum(
+                dot(q0, float4(*(threadgroup const half4 *)(&k_tile[1][d0])))
+              + dot(q1, float4(*(threadgroup const half4 *)(&k_tile[1][d0 + 4u]))));
+            const float s2 = simd_sum(
+                dot(q0, float4(*(threadgroup const half4 *)(&k_tile[2][d0])))
+              + dot(q1, float4(*(threadgroup const half4 *)(&k_tile[2][d0 + 4u]))));
+            const float s3 = simd_sum(
+                dot(q0, float4(*(threadgroup const half4 *)(&k_tile[3][d0])))
+              + dot(q1, float4(*(threadgroup const half4 *)(&k_tile[3][d0 + 4u]))));
+            const float m_tile = max(max(s0, s1), max(s2, s3));
+            const float m_new = max(m_i, m_tile);
+            const float alpha = exp(m_i - m_new);
+            acc0 *= alpha;
+            acc1 *= alpha;
+            const float p0 = exp(s0 - m_new);
+            const float p1 = exp(s1 - m_new);
+            const float p2 = exp(s2 - m_new);
+            const float p3 = exp(s3 - m_new);
+            l_i = l_i * alpha + p0 + p1 + p2 + p3;
+            acc0 += p0 * float4(*(threadgroup const half4 *)(&v_tile[0][d0]))
+                  + p1 * float4(*(threadgroup const half4 *)(&v_tile[1][d0]))
+                  + p2 * float4(*(threadgroup const half4 *)(&v_tile[2][d0]))
+                  + p3 * float4(*(threadgroup const half4 *)(&v_tile[3][d0]));
+            acc1 += p0 * float4(*(threadgroup const half4 *)(&v_tile[0][d0 + 4u]))
+                  + p1 * float4(*(threadgroup const half4 *)(&v_tile[1][d0 + 4u]))
+                  + p2 * float4(*(threadgroup const half4 *)(&v_tile[2][d0 + 4u]))
+                  + p3 * float4(*(threadgroup const half4 *)(&v_tile[3][d0 + 4u]));
+            m_i = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint tail_start = nv * 4u;
+    const uint tail_cnt =
+        (part + 1u == n_parts && rank >= tail_start) ? (rank - tail_start + 1u) : 0u;
+    if (tail_cnt > 0u) {
+        const uint tv = tail_cnt * 64u;
+        for (uint idx = tid; idx < tv; idx += threads.x) {
+            const uint b = idx >> 6;
+            const uint v = idx & 63u;
+            const ulong kv_off = kv_head_off + ulong(kv_start + tail_start + b) * 256ul + ulong(v << 2);
+            *(threadgroup half4 *)(&k_tile[b][v << 2]) =
+                half4(*(device const packed_half4 *)(k_backing + kv_off));
+            *(threadgroup half4 *)(&v_tile[b][v << 2]) =
+                half4(*(device const packed_half4 *)(v_backing + kv_off));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id < gqa) {
+            for (uint b = 0; b < tail_cnt; ++b) {
+                const float sc = simd_sum(
+                    dot(q0, float4(*(threadgroup const half4 *)(&k_tile[b][d0])))
+                  + dot(q1, float4(*(threadgroup const half4 *)(&k_tile[b][d0 + 4u]))));
+                const float m_new = max(m_i, sc);
+                const float alpha = exp(m_i - m_new);
+                const float p_w = exp(sc - m_new);
+                acc0 = acc0 * alpha + p_w * float4(*(threadgroup const half4 *)(&v_tile[b][d0]));
+                acc1 = acc1 * alpha + p_w * float4(*(threadgroup const half4 *)(&v_tile[b][d0 + 4u]));
+                l_i = l_i * alpha + p_w;
+                m_i = m_new;
+            }
+        }
+    }
+
+    if (simd_id < gqa) {
+        const ulong slot = (ulong(h) * ulong(n_q) + ulong(qi)) * ulong(n_parts) + ulong(part);
+        *(device float4 *)(part_acc + slot * 256ul + d0) = acc0;
+        *(device float4 *)(part_acc + slot * 256ul + d0 + 4u) = acc1;
+        if (simd_lane == 0u) {
+            part_ml[slot * 2ul] = m_i;
+            part_ml[slot * 2ul + 1ul] = l_i;
+        }
+    }
+}
+
+// 10b-merge. Combine the per-slice partials of `dinf_qwen4_sparse_qsa_split_f16`
+// into `[n_heads, n_q, 256]`. An empty slice has max -inf and weighs zero.
+// Grid: (n_heads, n_q, 1), threads: 32 (each lane owns 8 dims).
+kernel void dinf_qwen4_sparse_qsa_merge_f32(
+    device const float *part_acc [[buffer(0)]],
+    device const float *part_ml  [[buffer(1)]],
+    device float *out            [[buffer(2)]],
+    constant uint &n_heads       [[buffer(3)]],
+    constant uint &n_q           [[buffer(4)]],
+    constant uint &n_parts       [[buffer(5)]],
+    uint3 group                  [[threadgroup_position_in_grid]],
+    uint simd_lane               [[thread_index_in_simdgroup]]) {
+    const uint h = group.x;
+    const uint qi = group.y;
+    if (h >= n_heads || qi >= n_q) {
+        return;
+    }
+    const ulong row = ulong(h) * ulong(n_q) + ulong(qi);
+    const ulong base = row * ulong(n_parts);
+    const uint d0 = simd_lane * 8u;
+    float m = -INFINITY;
+    for (uint p = 0; p < n_parts; ++p) {
+        m = max(m, part_ml[(base + p) * 2ul]);
+    }
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    float l = 0.0f;
+    for (uint p = 0; p < n_parts; ++p) {
+        const float w = exp(part_ml[(base + p) * 2ul] - m);
+        l += w * part_ml[(base + p) * 2ul + 1ul];
+        device const float *pa = part_acc + (base + p) * 256ul + d0;
+        a0 += w * *(device const float4 *)(pa);
+        a1 += w * *(device const float4 *)(pa + 4u);
+    }
+    const float inv_l = 1.0f / l;
+    *(device float4 *)(out + row * 256ul + d0) = a0 * inv_l;
+    *(device float4 *)(out + row * 256ul + d0 + 4u) = a1 * inv_l;
+}
+
 // 10c. Two-stage argmax + exact top-1 softmax probability over [n] F32 logits.
 // Stage 1: Grid (256, 1, 1), threads 256 -> writes (part_max[256], part_idx[256], part_sum[256]).
 kernel void dinf_qwen4_argmax_prob_stage1_f32(
@@ -836,8 +1028,89 @@ kernel void dinf_qwen4_hc_post_combine_gnorm_f32(
     }
 }
 
+// 11b. dinf_qwen4_hc_post_combine_gnorm_f32 for a prompt chunk whose next
+// projection reads half: the same values, with the normalized streams
+// written in F16 as well so no separate cast pass re-reads them.
+// `hidden_dim` is a multiple of 4.
+kernel void dinf_qwen4_hc_post_combine_gnorm_half_f32(
+    device const float *residual  [[buffer(0)]],
+    device const float *block_out [[buffer(1)]],
+    device const float *inject    [[buffer(2)]],
+    device const float *norm_w    [[buffer(3)]],
+    device float *new_res         [[buffer(4)]],
+    device float *xn_out          [[buffer(5)]],
+    constant uint &hc             [[buffer(6)]],
+    constant uint &hidden_dim     [[buffer(7)]],
+    constant float &eps           [[buffer(8)]],
+    device half *xn_half_out      [[buffer(9)]],
+    uint row                      [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint threads                  [[threads_per_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_sums[32];
+    const uint tok = row / hc;
+    const uint s = row - tok * hc;
+    const ulong row_off = ulong(row) * ulong(hidden_dim);
+    const ulong blk_off = ulong(tok) * ulong(hidden_dim);
+    const ulong w_off = ulong(s) * ulong(hidden_dim);
+    const float w_inj = 2.0f / (1.0f + exp(-inject[row]));
+
+    const uint n4 = hidden_dim >> 2;
+    device const float4 *r4 = (device const float4 *)(residual + row_off);
+    device const float4 *b4 = (device const float4 *)(block_out + blk_off);
+    device const float4 *nw4 = (device const float4 *)(norm_w + w_off);
+    device float4 *nr4 = (device float4 *)(new_res + row_off);
+    device float4 *xn4 = (device float4 *)(xn_out + row_off);
+    device half4 *xh4 = (device half4 *)(xn_half_out + row_off);
+    const bool cache_in_regs = n4 <= threads * 4u;
+    float4 c0 = float4(0.0f), c1 = float4(0.0f), c2 = float4(0.0f), c3 = float4(0.0f);
+    float sum_sq = 0.0f;
+    if (cache_in_regs) {
+        const uint i0 = tid;
+        const uint i1 = tid + threads;
+        const uint i2 = tid + threads * 2u;
+        const uint i3 = tid + threads * 3u;
+        if (i0 < n4) { c0 = r4[i0] + b4[i0] * w_inj; nr4[i0] = c0; sum_sq += dot(c0, c0); }
+        if (i1 < n4) { c1 = r4[i1] + b4[i1] * w_inj; nr4[i1] = c1; sum_sq += dot(c1, c1); }
+        if (i2 < n4) { c2 = r4[i2] + b4[i2] * w_inj; nr4[i2] = c2; sum_sq += dot(c2, c2); }
+        if (i3 < n4) { c3 = r4[i3] + b4[i3] * w_inj; nr4[i3] = c3; sum_sq += dot(c3, c3); }
+    } else {
+        for (uint col = tid; col < n4; col += threads) {
+            const float4 v = r4[col] + b4[col] * w_inj;
+            nr4[col] = v;
+            sum_sq += dot(v, v);
+        }
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (simd_lane == 0) {
+        sg_sums[simd_id] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint num_sg = (threads + 31u) >> 5;
+    const float total_sq = simd_sum(simd_lane < num_sg ? sg_sums[simd_lane] : 0.0f);
+    const float inv_rms = rsqrt(total_sq / float(hidden_dim) + eps);
+    if (cache_in_regs) {
+        const uint i0 = tid;
+        const uint i1 = tid + threads;
+        const uint i2 = tid + threads * 2u;
+        const uint i3 = tid + threads * 3u;
+        if (i0 < n4) { const float4 y = c0 * inv_rms * nw4[i0]; xn4[i0] = y; xh4[i0] = half4(y); }
+        if (i1 < n4) { const float4 y = c1 * inv_rms * nw4[i1]; xn4[i1] = y; xh4[i1] = half4(y); }
+        if (i2 < n4) { const float4 y = c2 * inv_rms * nw4[i2]; xn4[i2] = y; xh4[i2] = half4(y); }
+        if (i3 < n4) { const float4 y = c3 * inv_rms * nw4[i3]; xn4[i3] = y; xh4[i3] = half4(y); }
+    } else {
+        for (uint col = tid; col < n4; col += threads) {
+            const float4 y = nr4[col] * inv_rms * nw4[col];
+            xn4[col] = y;
+            xh4[col] = half4(y);
+        }
+    }
+}
+
 // 12a. Compile-time T-specialized K-split BF16 hc_down (+ inject) + scale + SiLU + split (T = 1..=4).
-// 2 rows/TG x 128 threads (4 SGs, register-only accumulators).
+// 2 rows/TG x 256 threads (8 SGs, register-only accumulators). A group past
+// the last row repeats it, so the weight loads carry no branch.
 template <uint T>
 kernel void dinf_qwen4_hc_down_silu_split_bf16_t(
     device const bfloat *w  [[buffer(0)]],
@@ -853,15 +1126,15 @@ kernel void dinf_qwen4_hc_down_silu_split_bf16_t(
     uint tid                [[thread_index_in_threadgroup]],
     uint simd_lane          [[thread_index_in_simdgroup]],
     uint simd_id            [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sg_sums[2][4][T];
+    threadgroup float sg_sums[2][8][T];
     const uint out_dim = low_rank + (has_inj != 0u ? hc : 0u);
     const uint row0 = group * 2u;
     if (row0 >= out_dim) {
         return;
     }
-    const bool has_r1 = (row0 + 1u) < out_dim;
+    const uint row1 = min(row0 + 1u, out_dim - 1u);
     device const bfloat *wr0 = w + ulong(row0) * ulong(in_dim);
-    device const bfloat *wr1 = has_r1 ? (wr0 + in_dim) : wr0;
+    device const bfloat *wr1 = w + ulong(row1) * ulong(in_dim);
 
     float s0[T], s1[T];
     #pragma unroll
@@ -869,9 +1142,9 @@ kernel void dinf_qwen4_hc_down_silu_split_bf16_t(
         s0[t] = 0.0f; s1[t] = 0.0f;
     }
 
-    for (uint i = tid * 4u; i < in_dim; i += 512u) {
+    for (uint i = tid * 4u; i < in_dim; i += 1024u) {
         const float4 w0 = float4(*(device const bfloat4 *)(wr0 + i));
-        const float4 w1 = has_r1 ? float4(*(device const bfloat4 *)(wr1 + i)) : float4(0.0f);
+        const float4 w1 = float4(*(device const bfloat4 *)(wr1 + i));
         #pragma unroll
         for (uint t = 0; t < T; ++t) {
             const float4 xv = *(device const float4 *)(x + ulong(t) * ulong(in_dim) + i);
@@ -891,12 +1164,16 @@ kernel void dinf_qwen4_hc_down_silu_split_bf16_t(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint n_rows = has_r1 ? 2u : 1u;
+    const uint n_rows = (row0 + 1u < out_dim) ? 2u : 1u;
     if (tid < n_rows * T) {
         const uint r = tid / T;
         const uint t = tid - r * T;
         const uint row = row0 + r;
-        const float tot = sg_sums[r][0][t] + sg_sums[r][1][t] + sg_sums[r][2][t] + sg_sums[r][3][t];
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint sg = 0; sg < 8u; ++sg) {
+            tot += sg_sums[r][sg][t];
+        }
         const float v = tot * inv_hc;
         if (row < low_rank) {
             lo_act[ulong(t) * low_rank + row] = v / (1.0f + exp(-v));
@@ -2167,7 +2444,556 @@ kernel void dinf_qwen4_moe_q8_0_down_wsum_dedup_t(
 QWEN4_INST_T("dinf_qwen4_moe_q8_0_down_wsum_dedup_t2", dinf_qwen4_moe_q8_0_down_wsum_dedup_t, 2u)
 QWEN4_INST_T("dinf_qwen4_moe_q8_0_down_wsum_dedup_t3", dinf_qwen4_moe_q8_0_down_wsum_dedup_t, 3u)
 QWEN4_INST_T("dinf_qwen4_moe_q8_0_down_wsum_dedup_t4", dinf_qwen4_moe_q8_0_down_wsum_dedup_t, 4u)
+
+// 18. Fused QSA indexer pool scoring directly over row-major F16 preallocated pooled keys.
+// Computes scores[qi, p] = inv_sqrt_d * sum_h max(0, dot(q_idx[h, qi, :], pooled_k[p, :]))
+// for p < min(n_pools, (first_rank + qi + 1) / kpool).
+// Grid: (ceil(n_pools / 4), ceil(n_q / 4), 1), threads: 128 (4 simdgroups x 1 pool/sg).
+kernel void dinf_qwen4_qsa_indexer_scores_f16(
+    device const float *q_idx   [[buffer(0)]],
+    device const half *pooled_k [[buffer(1)]],
+    device float *scores_out    [[buffer(2)]],
+    constant uint &n_idx_heads  [[buffer(3)]],
+    constant uint &n_q          [[buffer(4)]],
+    constant uint &n_pools      [[buffer(5)]],
+    constant uint &idx_dim      [[buffer(6)]],
+    constant uint &first_rank   [[buffer(7)]],
+    constant uint &kpool        [[buffer(8)]],
+    constant float &inv_sqrt_d  [[buffer(9)]],
+    uint2 group                 [[threadgroup_position_in_grid]],
+    uint simd_lane              [[thread_index_in_simdgroup]],
+    uint simd_id                [[simdgroup_index_in_threadgroup]]) {
+    const uint p = group.x * 4u + simd_id;
+    if (p >= n_pools) {
+        return;
+    }
+    const uint q0 = group.y * 4u;
+    if (q0 >= n_q) {
+        return;
+    }
+    const uint q_cnt = min(4u, n_q - q0);
+    const uint max_rank = first_rank + q0 + q_cnt - 1u;
+    const uint max_nv = min(n_pools, (max_rank + 1u) / kpool);
+    if (p >= max_nv) {
+        return;
+    }
+
+    if ((idx_dim & 3u) == 0u && idx_dim <= 256u) {
+        const uint d4 = idx_dim >> 2;
+        device const packed_half4 *kp =
+            (device const packed_half4 *)(pooled_k + ulong(p) * ulong(idx_dim));
+        const float4 k0 = (simd_lane < d4) ? float4(half4(kp[simd_lane])) : float4(0.0f);
+        const float4 k1 =
+            (simd_lane + 32u < d4) ? float4(half4(kp[simd_lane + 32u])) : float4(0.0f);
+        for (uint qt = 0u; qt < q_cnt; ++qt) {
+            const uint qi = q0 + qt;
+            const uint nv = min(n_pools, (first_rank + qi + 1u) / kpool);
+            if (p >= nv) {
+                continue;
+            }
+            float total = 0.0f;
+            for (uint h = 0u; h < n_idx_heads; ++h) {
+                device const packed_float4 *qh = (device const packed_float4 *)(
+                    q_idx + (ulong(h) * ulong(n_q) + ulong(qi)) * ulong(idx_dim));
+                float acc = 0.0f;
+                if (simd_lane < d4) {
+                    acc += dot(float4(qh[simd_lane]), k0);
+                }
+                if (simd_lane + 32u < d4) {
+                    acc += dot(float4(qh[simd_lane + 32u]), k1);
+                }
+                const float hd = simd_sum(acc);
+                if (hd > 0.0f) {
+                    total += hd;
+                }
+            }
+            if (simd_lane == 0u) {
+                scores_out[ulong(qi) * ulong(n_pools) + ulong(p)] = total * inv_sqrt_d;
+            }
+        }
+        return;
+    }
+
+    device const half *kp = pooled_k + ulong(p) * ulong(idx_dim);
+    for (uint qt = 0u; qt < q_cnt; ++qt) {
+        const uint qi = q0 + qt;
+        const uint nv = min(n_pools, (first_rank + qi + 1u) / kpool);
+        if (p >= nv) {
+            continue;
+        }
+        float total = 0.0f;
+        for (uint h = 0u; h < n_idx_heads; ++h) {
+            device const float *qh =
+                q_idx + (ulong(h) * ulong(n_q) + ulong(qi)) * ulong(idx_dim);
+            float acc = 0.0f;
+            for (uint d = simd_lane; d < idx_dim; d += 32u) {
+                acc += qh[d] * float(kp[d]);
+            }
+            const float hd = simd_sum(acc);
+            if (hd > 0.0f) {
+                total += hd;
+            }
+        }
+        if (simd_lane == 0u) {
+            scores_out[ulong(qi) * ulong(n_pools) + ulong(p)] = total * inv_sqrt_d;
+        }
+    }
+}
+
+inline uint dinf_float_to_sortable_u32(float v) {
+    if (isnan(v)) {
+        return 0u;
+    }
+    const uint bits = as_type<uint>(v);
+    const uint mask = ((bits & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return bits ^ mask;
+}
+
+// 19. GPU 4-pass MSB-first 8-bit radix Top-K pool selector per sparse query.
+// Matches CPU `b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))` tie-breaking deterministically.
+// Grid: (n_q, 1, 1), threads: 256 (8 simdgroups).
+kernel void dinf_qwen4_qsa_topk_pools(
+    device const float *scores [[buffer(0)]],
+    device uint *out_pools     [[buffer(1)]],
+    constant uint &n_pools     [[buffer(2)]],
+    constant uint &n_top_pools [[buffer(3)]],
+    constant uint &first_rank  [[buffer(4)]],
+    constant uint &kpool       [[buffer(5)]],
+    uint qi                    [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint simd_lane             [[thread_index_in_simdgroup]],
+    uint simd_id               [[simdgroup_index_in_threadgroup]]) {
+    const uint rank = first_rank + qi;
+    const uint nv = min(n_pools, (rank + 1u) / kpool);
+    device const float *row = scores + ulong(qi) * ulong(n_pools);
+    device uint *out_row = out_pools + ulong(qi) * ulong(n_top_pools);
+
+    if (nv <= n_top_pools) {
+        for (uint p = tid; p < n_top_pools; p += 256u) {
+            out_row[p] = (p < nv) ? p : 0u;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sg_totals[8];
+    threadgroup uint sg_offsets[8];
+    threadgroup uint sg_totals_eq[8];
+    threadgroup uint sg_offsets_eq[8];
+    threadgroup uint shared_prefix;
+    threadgroup uint shared_k_rem;
+
+    uint prefix = 0u;
+    uint k_rem = n_top_pools;
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        const uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint p = tid; p < nv; p += 256u) {
+            const uint key = dinf_float_to_sortable_u32(row[p]);
+            if ((key & mask) == prefix) {
+                const uint bucket = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint rev_bucket = 255u - tid;
+        const uint c = atomic_load_explicit(&hist[rev_bucket], memory_order_relaxed);
+        const uint sg_incl = simd_prefix_inclusive_sum(c);
+        if (simd_lane == 31u) {
+            sg_totals[simd_id] = sg_incl;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u) {
+            const uint v = (simd_lane < 8u) ? sg_totals[simd_lane] : 0u;
+            const uint excl_sg = simd_prefix_exclusive_sum(v);
+            if (simd_lane < 8u) {
+                sg_offsets[simd_lane] = excl_sg;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint incl = sg_incl + sg_offsets[simd_id];
+        const uint excl = incl - c;
+        if (excl < k_rem && incl >= k_rem) {
+            shared_prefix = prefix | (rev_bucket << shift);
+            shared_k_rem = k_rem - excl;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        prefix = shared_prefix;
+        k_rem = shared_k_rem;
+    }
+
+    const uint threshold = prefix;
+    const uint eq_take = k_rem;
+    const uint gt_count = n_top_pools - eq_take;
+
+    // Each thread owns one contiguous run of pools, so index order is thread
+    // order: count the run, take the offsets of all earlier threads from two
+    // prefix sums, then write the run. Two barriers whatever the pool count.
+    const uint run = (nv + 255u) / 256u;
+    const uint run_begin = min(tid * run, nv);
+    const uint run_end = min(run_begin + run, nv);
+    uint my_gt = 0u;
+    uint my_eq = 0u;
+    for (uint p = run_begin; p < run_end; ++p) {
+        const uint key = dinf_float_to_sortable_u32(row[p]);
+        my_gt += (key > threshold) ? 1u : 0u;
+        my_eq += (key == threshold) ? 1u : 0u;
+    }
+    const uint sg_gt_incl = simd_prefix_inclusive_sum(my_gt);
+    const uint sg_eq_incl = simd_prefix_inclusive_sum(my_eq);
+    if (simd_lane == 31u) {
+        sg_totals[simd_id] = sg_gt_incl;
+        sg_totals_eq[simd_id] = sg_eq_incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const uint vg = (simd_lane < 8u) ? sg_totals[simd_lane] : 0u;
+        const uint ve = (simd_lane < 8u) ? sg_totals_eq[simd_lane] : 0u;
+        const uint og = simd_prefix_exclusive_sum(vg);
+        const uint oe = simd_prefix_exclusive_sum(ve);
+        if (simd_lane < 8u) {
+            sg_offsets[simd_lane] = og;
+            sg_offsets_eq[simd_lane] = oe;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint gt_at = sg_gt_incl - my_gt + sg_offsets[simd_id];
+    uint eq_at = sg_eq_incl - my_eq + sg_offsets_eq[simd_id];
+    for (uint p = run_begin; p < run_end; ++p) {
+        const uint key = dinf_float_to_sortable_u32(row[p]);
+        if (key > threshold) {
+            if (gt_at < gt_count) {
+                out_row[gt_at] = p;
+            }
+            ++gt_at;
+        } else if (key == threshold) {
+            if (eq_at < eq_take) {
+                out_row[gt_count + eq_at] = p;
+            }
+            ++eq_at;
+        }
+    }
+}
+
+// QSA output gate straight from the attention layout. `attn` is
+// [n_heads, T, D], head-major as the attention kernels write it; `gate` and
+// `out` are [T, n_heads * D]. One pass in place of a transposing copy and
+// dinf_qwen4_mul_sigmoid_f32, with the same arithmetic for every value.
+// Grid: (ceil(D / 256), n_heads, T) threadgroups of 256 threads.
+template <typename X>
+inline void dinf_qwen4_qsa_gate_out_impl(
+    device const X *attn,
+    device const float *gate,
+    device float *out,
+    uint n_heads,
+    uint n_tokens,
+    uint head_dim,
+    uint3 gid) {
+    if (gid.x >= head_dim) {
+        return;
+    }
+    const ulong src = (ulong(gid.y) * n_tokens + gid.z) * head_dim + gid.x;
+    const ulong dst = (ulong(gid.z) * n_heads + gid.y) * head_dim + gid.x;
+    const float x = float(attn[src]);
+    out[dst] = x / (1.0f + exp(-gate[dst]));
+}
+
+kernel void dinf_qwen4_qsa_gate_out_f32(
+    device const float *attn [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device float *out        [[buffer(2)]],
+    constant uint &n_heads   [[buffer(3)]],
+    constant uint &n_tokens  [[buffer(4)]],
+    constant uint &head_dim  [[buffer(5)]],
+    uint3 gid                [[thread_position_in_grid]]) {
+    dinf_qwen4_qsa_gate_out_impl(attn, gate, out, n_heads, n_tokens, head_dim, gid);
+}
+
+kernel void dinf_qwen4_qsa_gate_out_f16(
+    device const half *attn  [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device float *out        [[buffer(2)]],
+    constant uint &n_heads   [[buffer(3)]],
+    constant uint &n_tokens  [[buffer(4)]],
+    constant uint &head_dim  [[buffer(5)]],
+    uint3 gid                [[thread_position_in_grid]]) {
+    dinf_qwen4_qsa_gate_out_impl(attn, gate, out, n_heads, n_tokens, head_dim, gid);
+}
 "#;
+
+// PLE kernels that stand in for a chain of generic elementwise operations.
+// Compiled without fast math, so a product and the sum it feeds stay two
+// rounded operations and every value matches the chain bit for bit.
+const QWEN4_STRICT_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct PleConvParams {
+    uint n_tokens;
+    uint channels;
+    uint kern;
+    uint dil;
+    uint hist;
+};
+
+// gated[t, s, h] = value[t, h] * gate[t, s].
+// Grid: (ceil(hidden / 4 / 256), hc, T) threadgroups of 256 threads.
+kernel void dinf_qwen4_ple_gate_value_f32(
+    device const float *value [[buffer(0)]],
+    device const float *gate  [[buffer(1)]],
+    device float *out         [[buffer(2)]],
+    constant uint &n_tokens   [[buffer(3)]],
+    constant uint &hc         [[buffer(4)]],
+    constant uint &hidden     [[buffer(5)]],
+    uint3 gid                 [[thread_position_in_grid]]) {
+    const uint h = gid.x * 4;
+    if (h >= hidden) {
+        return;
+    }
+    const float4 v = float4(*(device const packed_float4 *)(value + ulong(gid.z) * hidden + h));
+    const float g = gate[gid.z * hc + gid.y];
+    *(device packed_float4 *)(out + (ulong(gid.z) * hc + gid.y) * hidden + h) =
+        packed_float4(v * g);
+}
+
+// One input of the causal dilated depthwise convolution: column `tau` of the
+// history followed by this pass's rows, for 4 neighbouring channels.
+inline float4 dinf_qwen4_ple_conv_input(
+    device const float *x,
+    device const float *state,
+    constant PleConvParams &p,
+    uint c,
+    int tau) {
+    if (tau >= 0) {
+        return float4(*(device const packed_float4 *)(x + ulong(tau) * p.channels + c));
+    }
+    const uint col = uint(tau + int(p.hist));
+    return float4(
+        state[(c + 0) * p.hist + col],
+        state[(c + 1) * p.hist + col],
+        state[(c + 2) * p.hist + col],
+        state[(c + 3) * p.hist + col]);
+}
+
+// out[t, c] = sum over k of input[t + k * dil - hist, c] * w[c, k], summed in
+// tap order, with x and out token-major [T, channels].
+// Grid: (ceil(channels / 4 / 256), T) threadgroups of 256 threads.
+kernel void dinf_qwen4_ple_conv_f32(
+    device const float *x      [[buffer(0)]],
+    device const float *state  [[buffer(1)]],
+    device const float *w      [[buffer(2)]],
+    device float *out          [[buffer(3)]],
+    constant PleConvParams &p  [[buffer(4)]],
+    uint3 gid                  [[thread_position_in_grid]]) {
+    const uint c = gid.x * 4;
+    const uint t = gid.y;
+    if (c >= p.channels) {
+        return;
+    }
+    float4 acc = float4(0.0f);
+    for (uint k = 0; k < p.kern; ++k) {
+        const int tau = int(t + k * p.dil) - int(p.hist);
+        const float4 s = dinf_qwen4_ple_conv_input(x, state, p, c, tau);
+        const float4 wk = float4(
+            w[(c + 0) * p.kern + k],
+            w[(c + 1) * p.kern + k],
+            w[(c + 2) * p.kern + k],
+            w[(c + 3) * p.kern + k]);
+        const float4 term = s * wk;
+        acc = (k == 0) ? term : (acc + term);
+    }
+    *(device packed_float4 *)(out + ulong(t) * p.channels + c) = packed_float4(acc);
+}
+
+// The history for the next pass: the last `hist` inputs of every channel,
+// channel-major [channels, hist].
+kernel void dinf_qwen4_ple_conv_state_f32(
+    device const float *x      [[buffer(0)]],
+    device const float *state  [[buffer(1)]],
+    device float *out          [[buffer(2)]],
+    constant PleConvParams &p  [[buffer(3)]],
+    uint gid                   [[thread_position_in_grid]]) {
+    if (gid >= p.channels * p.hist) {
+        return;
+    }
+    const uint c = gid / p.hist;
+    const uint col = gid % p.hist;
+    const int tau = int(p.n_tokens + col) - int(p.hist);
+    out[gid] = tau >= 0
+        ? x[ulong(tau) * p.channels + c]
+        : state[c * p.hist + uint(tau + int(p.hist))];
+}
+"#;
+
+// Metal 4 tensor kernels: both operands are tensors over device memory and
+// the matrix units do the products, with nothing staged and no barriers.
+const QWEN4_TENSOR_MSL: &str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+struct IndexerScoreParams {
+    uint n_idx_heads;
+    uint n_q;
+    uint n_pools;
+    uint idx_dim;
+    float inv_sqrt_d;
+};
+
+// QSA indexer pool scores for a prompt chunk, one 64-query by 64-pool tile
+// per threadgroup:
+// scores[q, p] = inv_sqrt_d * sum_h max(0, dot(q_idx[h, q, :], pooled_k[p, :])).
+// Every pool is scored; the selector reads only the ones a query may see.
+// Grid: (ceil(n_pools / 64), ceil(n_q / 64), 1), threads: 128.
+kernel void {NAME}(
+    device float *q_idx                  [[buffer(0)]],
+    device half *pooled_k                [[buffer(1)]],
+    device float *scores                 [[buffer(2)]],
+    constant IndexerScoreParams &p       [[buffer(3)]],
+    uint3 group                          [[threadgroup_position_in_grid]]) {
+    constexpr int tile_q = {TILE_Q};
+    constexpr int tile_p = 64;
+    const int p_start = int(group.x) * tile_p;
+    const int q_start = int(group.y) * tile_q;
+    auto k_t = tensor(
+        pooled_k,
+        dextents<int32_t, 2>(int(p.idx_dim), int(p.n_pools)),
+        array<int, 2>({1, int(p.idx_dim)}));
+    auto q_t = tensor(
+        q_idx,
+        dextents<int32_t, 2>(int(p.idx_dim), int(p.n_q)),
+        array<int, 2>({1, int(p.idx_dim)}));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            tile_q, tile_p, static_cast<int>(dynamic_extent), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<{SIMDGROUPS}>> matmul;
+    auto head = matmul.get_destination_cooperative_tensor<
+        decltype(q_t), decltype(k_t), float>();
+    auto total = matmul.get_destination_cooperative_tensor<
+        decltype(q_t), decltype(k_t), float>();
+    for (ushort i = 0; i < total.get_capacity(); ++i) {
+        total[i] = 0.0f;
+    }
+    auto k_slice = k_t.slice(0, p_start);
+    for (uint h = 0; h < p.n_idx_heads; ++h) {
+        for (ushort i = 0; i < head.get_capacity(); ++i) {
+            head[i] = 0.0f;
+        }
+        auto q_head = tensor(
+            q_idx + ulong(h) * ulong(p.n_q) * ulong(p.idx_dim),
+            dextents<int32_t, 2>(int(p.idx_dim), int(p.n_q)),
+            array<int, 2>({1, int(p.idx_dim)}));
+        auto q_slice = q_head.slice(0, q_start);
+        matmul.run(q_slice, k_slice, head);
+        for (ushort i = 0; i < total.get_capacity(); ++i) {
+            total[i] += max(head[i], 0.0f);
+        }
+    }
+    for (ushort i = 0; i < total.get_capacity(); ++i) {
+        total[i] *= p.inv_sqrt_d;
+    }
+    auto o_t = tensor(
+        scores,
+        dextents<int32_t, 2>(int(p.n_pools), int(p.n_q)),
+        array<int, 2>({1, int(p.n_pools)}));
+    total.store(o_t.slice(p_start, q_start));
+}
+"#;
+
+#[repr(C)]
+struct IndexerScoreParams {
+    n_idx_heads: u32,
+    n_q: u32,
+    n_pools: u32,
+    idx_dim: u32,
+    inv_sqrt_d: f32,
+}
+
+/// Pools one threadgroup of the tensor scoring kernel covers.
+const INDEXER_SCORE_TILE: usize = 64;
+/// Queries per threadgroup for a prompt chunk, and for fewer rows than that.
+const INDEXER_SCORE_TILE_Q: usize = 64;
+const INDEXER_SCORE_SMALL_TILE_Q: usize = 8;
+
+fn indexer_score_simdgroups(tile_q: usize) -> usize {
+    if tile_q >= INDEXER_SCORE_TILE_Q { 4 } else { 2 }
+}
+
+static TENSOR_PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, usize), ComputePipeline>>> =
+    OnceLock::new();
+
+/// The indexer scoring kernel of [`QWEN4_TENSOR_MSL`] for tiles of `tile_q`
+/// queries, or `None` where the device has no Metal 4 tensor operations.
+fn indexer_scores_pipeline(device: &MetalDevice, tile_q: usize) -> Result<Option<ComputePipeline>> {
+    if !super::indexed_moe_metal::supports_metal4_indexed_moe(device) {
+        return Ok(None);
+    }
+    let map = TENSOR_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (device.id(), tile_q);
+    if let Some(pipeline) = map.lock().unwrap().get(&key) {
+        return Ok(Some(pipeline.clone()));
+    }
+    let name = format!("dinf_qwen4_qsa_indexer_scores_mm_q{tile_q}");
+    let simdgroups = indexer_score_simdgroups(tile_q);
+    let source = QWEN4_TENSOR_MSL
+        .replace("{NAME}", &name)
+        .replace("{TILE_Q}", &tile_q.to_string())
+        .replace("{SIMDGROUPS}", &simdgroups.to_string());
+    let options = objc2_metal::MTLCompileOptions::new();
+    options.setLanguageVersion(objc2_metal::MTLLanguageVersion::Version4_0);
+    let library = device
+        .metal_device()
+        .new_library_with_source(&source, Some(&options))
+        .map_err(candle_core::Error::wrap)?;
+    let function = library
+        .get_function(&name, None)
+        .map_err(candle_core::Error::wrap)?;
+    let pipeline = device
+        .metal_device()
+        .new_compute_pipeline_state_with_function(&function)
+        .map_err(candle_core::Error::wrap)?;
+    map.lock().unwrap().insert(key, pipeline.clone());
+    Ok(Some(pipeline))
+}
+
+static STRICT_PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
+    OnceLock::new();
+
+/// A kernel of [`QWEN4_STRICT_MSL`], compiled without fast math.
+fn strict_pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline> {
+    let map = STRICT_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (device.id(), name);
+    if let Some(pipeline) = map.lock().unwrap().get(&key) {
+        return Ok(pipeline.clone());
+    }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    let library = device
+        .metal_device()
+        .new_library_with_source(QWEN4_STRICT_MSL, Some(&options))
+        .map_err(candle_core::Error::wrap)?;
+    let function = library
+        .get_function(name, None)
+        .map_err(candle_core::Error::wrap)?;
+    let pipeline = device
+        .metal_device()
+        .new_compute_pipeline_state_with_function(&function)
+        .map_err(candle_core::Error::wrap)?;
+    map.lock().unwrap().insert(key, pipeline.clone());
+    Ok(pipeline)
+}
 
 static LIBRARIES: OnceLock<Mutex<HashMap<DeviceId, candle_metal_kernels::metal::Library>>> =
     OnceLock::new();
@@ -2221,9 +3047,12 @@ pub(super) fn precompile(device: &Device) -> Result<()> {
         "dinf_qwen4_qsa_split_q_gate_f32",
         "dinf_qwen4_mul_sigmoid_f32",
         "dinf_qwen4_sparse_qsa_sdpa_f16",
+        "dinf_qwen4_sparse_qsa_split_f16",
+        "dinf_qwen4_sparse_qsa_merge_f32",
         "dinf_qwen4_argmax_prob_stage1_f32",
         "dinf_qwen4_argmax_prob_stage2_f32",
         "dinf_qwen4_hc_post_combine_gnorm_f32",
+        "dinf_qwen4_hc_post_combine_gnorm_half_f32",
         "dinf_qwen4_hc_down_silu_split_bf16_t1",
         "dinf_qwen4_hc_down_silu_split_bf16_t2",
         "dinf_qwen4_hc_down_silu_split_bf16_t3",
@@ -2258,8 +3087,22 @@ pub(super) fn precompile(device: &Device) -> Result<()> {
         "dinf_qwen4_split_2_cols_f32",
         "dinf_qwen4_split_3_cols_f32",
         "dinf_qwen4_rmsnorm_partial_rope_transpose_f32",
+        "dinf_qwen4_qsa_indexer_scores_f16",
+        "dinf_qwen4_qsa_topk_pools",
+        "dinf_qwen4_qsa_gate_out_f32",
+        "dinf_qwen4_qsa_gate_out_f16",
     ] {
         let _ = pipeline(metal, name)?;
+    }
+    for name in [
+        "dinf_qwen4_ple_gate_value_f32",
+        "dinf_qwen4_ple_conv_f32",
+        "dinf_qwen4_ple_conv_state_f32",
+    ] {
+        let _ = strict_pipeline(metal, name)?;
+    }
+    for tile_q in [INDEXER_SCORE_SMALL_TILE_Q, INDEXER_SCORE_TILE_Q] {
+        let _ = indexer_scores_pipeline(metal, tile_q)?;
     }
     Ok(())
 }
@@ -2288,6 +3131,32 @@ fn metal_buf(t: &Tensor) -> Result<(MetalDevice, candle_metal_kernels::metal::Bu
         ms.buffer().clone(),
         layout.start_offset() * elem_bytes,
     ))
+}
+
+/// Largest kernel output that comes from the scratch pool. The pool keeps
+/// its buffers across a synchronization, where Candle's pool frees every
+/// idle buffer, so a decode step does not allocate its outputs again after
+/// each token. Prefill-sized outputs stay with Candle's pool.
+const SCRATCH_OUTPUT_MAX_BYTES: usize = 1 << 20;
+
+/// An uninitialized output buffer for `elems` values of `dtype`.
+fn output_buffer(
+    device: &MetalDevice,
+    elems: usize,
+    dtype: DType,
+    label: &str,
+) -> Result<Arc<candle_metal_kernels::metal::Buffer>> {
+    let bytes = elems
+        .checked_mul(dtype.size_in_bytes())
+        .ok_or_else(|| candle_core::Error::Msg("qwen4_metal output size overflows usize".into()))?;
+    if bytes <= SCRATCH_OUTPUT_MAX_BYTES {
+        return super::inkling2_metal::alloc_scratch_buffer(device, bytes);
+    }
+    device
+        .new_buffer_builder()
+        .with_size_for(elems, dtype)
+        .with_label(label)
+        .build()
 }
 
 fn wrap_dtype(
@@ -2323,11 +3192,7 @@ pub(super) fn hc_grouped_rmsnorm(x: &Tensor, weight: &Tensor, eps: f32) -> Resul
     let weight = ensure_f32_contig(weight)?;
     let (device, x_buf, x_off) = metal_buf(&x)?;
     let (_, w_buf, w_off) = metal_buf(&weight)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hc * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-gnorm")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hc * hidden, DType::F32, "dinf-qwen4-hc-gnorm")?;
     let pl = pipeline(&device, "dinf_qwen4_hc_grouped_rmsnorm_f32")?;
     let threads = if hidden.is_multiple_of(4) {
         norm_threads(hidden / 4).min(128)
@@ -2367,6 +3232,32 @@ pub(super) fn hc_post_combine_gnorm(
     norm_w: &Tensor,
     eps: f32,
 ) -> Result<(Tensor, Tensor)> {
+    let (res, xn, _) = hc_post_combine_gnorm_impl(residual, block_out, inject, norm_w, eps, false)?;
+    Ok((res, xn))
+}
+
+/// [`hc_post_combine_gnorm`] that also returns the normalized streams in F16
+/// as `[T, hc * hidden]`, the same values a cast of the F32 ones gives, for a
+/// projection that reads half. `None` in that place when `hidden` is not a
+/// multiple of 4.
+pub(super) fn hc_post_combine_gnorm_half(
+    residual: &Tensor,
+    block_out: &Tensor,
+    inject: &Tensor,
+    norm_w: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    hc_post_combine_gnorm_impl(residual, block_out, inject, norm_w, eps, true)
+}
+
+fn hc_post_combine_gnorm_impl(
+    residual: &Tensor,
+    block_out: &Tensor,
+    inject: &Tensor,
+    norm_w: &Tensor,
+    eps: f32,
+    emit_half: bool,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
     let (t, hc, hidden) = residual.dims3()?;
     let residual = ensure_f32_contig(residual)?;
     let block_out = ensure_f32_contig(block_out)?;
@@ -2376,17 +3267,36 @@ pub(super) fn hc_post_combine_gnorm(
     let (_, b_buf, b_off) = metal_buf(&block_out)?;
     let (_, i_buf, i_off) = metal_buf(&inject)?;
     let (_, w_buf, w_off) = metal_buf(&norm_w)?;
-    let res_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hc * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-post-res")
-        .build()?;
-    let xn_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hc * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-post-xn")
-        .build()?;
-    let pl = pipeline(&device, "dinf_qwen4_hc_post_combine_gnorm_f32")?;
+    let res_buf = output_buffer(
+        &device,
+        t * hc * hidden,
+        DType::F32,
+        "dinf-qwen4-hc-post-res",
+    )?;
+    let xn_buf = output_buffer(
+        &device,
+        t * hc * hidden,
+        DType::F32,
+        "dinf-qwen4-hc-post-xn",
+    )?;
+    let half_buf = if emit_half && hidden.is_multiple_of(4) {
+        Some(output_buffer(
+            &device,
+            t * hc * hidden,
+            DType::F16,
+            "dinf-qwen4-hc-post-xn-half",
+        )?)
+    } else {
+        None
+    };
+    let pl = pipeline(
+        &device,
+        if half_buf.is_some() {
+            "dinf_qwen4_hc_post_combine_gnorm_half_f32"
+        } else {
+            "dinf_qwen4_hc_post_combine_gnorm_f32"
+        },
+    )?;
     let threads = if hidden.is_multiple_of(4) {
         norm_threads(hidden / 4).min(128)
     } else {
@@ -2405,6 +3315,9 @@ pub(super) fn hc_post_combine_gnorm(
     enc.set_bytes(6, &(hc as u32));
     enc.set_bytes(7, &(hidden as u32));
     enc.set_bytes(8, &eps);
+    if let Some(half_buf) = half_buf.as_ref() {
+        enc.set_output_buffer(9, Some(half_buf), 0);
+    }
     enc.dispatch_thread_groups(
         objc2_metal::MTLSize {
             width: t * hc,
@@ -2420,6 +3333,7 @@ pub(super) fn hc_post_combine_gnorm(
     Ok((
         wrap_f32(&device, res_buf, (t, hc, hidden)),
         wrap_f32(&device, xn_buf, (t, hc, hidden)),
+        half_buf.map(|half| wrap_dtype(&device, half, (t, hc * hidden), DType::F16)),
     ))
 }
 
@@ -2451,19 +3365,14 @@ pub(super) fn hc_down_silu_split_bf16(
     let x = ensure_f32_contig(x)?;
     let (device, w_buf, w_off) = metal_buf(w)?;
     let (_, x_buf, x_off) = metal_buf(&x)?;
-    let lo_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * low_rank, DType::F32)
-        .with_label("dinf-qwen4-hc-lo")
-        .build()?;
+    let lo_buf = output_buffer(&device, t * low_rank, DType::F32, "dinf-qwen4-hc-lo")?;
     let inj_buf = if has_inject {
-        Some(
-            device
-                .new_buffer_builder()
-                .with_size_for(t * hc, DType::F32)
-                .with_label("dinf-qwen4-hc-inj")
-                .build()?,
-        )
+        Some(output_buffer(
+            &device,
+            t * hc,
+            DType::F32,
+            "dinf-qwen4-hc-inj",
+        )?)
     } else {
         None
     };
@@ -2498,7 +3407,7 @@ pub(super) fn hc_down_silu_split_bf16(
                 depth: 1,
             },
             objc2_metal::MTLSize {
-                width: 128,
+                width: 256,
                 height: 1,
                 depth: 1,
             },
@@ -2558,11 +3467,7 @@ pub(super) fn hc_up_pre_gated_bf16(
     let (device, w_buf, w_off) = metal_buf(w_up)?;
     let (_, lo_buf, lo_off) = metal_buf(&lo)?;
     let (_, xn_buf, xn_off) = metal_buf(&xn)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-up-pre")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hidden, DType::F32, "dinf-qwen4-hc-up-pre")?;
     if low_rank == 256 && t <= 4 {
         let pl = pipeline(
             &device,
@@ -2638,16 +3543,8 @@ pub(super) fn hc_scale_silu_split(
     }
     let lo_inj = ensure_f32_contig(lo_inj)?;
     let (device, in_buf, in_off) = metal_buf(&lo_inj)?;
-    let lo_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * low_rank, DType::F32)
-        .with_label("dinf-qwen4-hc-lo")
-        .build()?;
-    let inj_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hc, DType::F32)
-        .with_label("dinf-qwen4-hc-inj")
-        .build()?;
+    let lo_buf = output_buffer(&device, t * low_rank, DType::F32, "dinf-qwen4-hc-lo")?;
+    let inj_buf = output_buffer(&device, t * hc, DType::F32, "dinf-qwen4-hc-inj")?;
     let pl = pipeline(&device, "dinf_qwen4_hc_scale_silu_split_f32")?;
     let total = t * cols;
     let encoder = device.command_encoder()?;
@@ -2685,11 +3582,7 @@ pub(super) fn scale_silu(x: &Tensor, scale: f32) -> Result<Tensor> {
     let x = ensure_f32_contig(x)?;
     let n = shape.elem_count();
     let (device, in_buf, in_off) = metal_buf(&x)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(n, DType::F32)
-        .with_label("dinf-qwen4-scale-silu")
-        .build()?;
+    let out_buf = output_buffer(&device, n, DType::F32, "dinf-qwen4-scale-silu")?;
     let pl = pipeline(&device, "dinf_qwen4_scale_silu_f32")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-scale-silu");
@@ -2721,11 +3614,7 @@ pub(super) fn hc_pre_gated(xn: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let gate = ensure_f32_contig(gate)?;
     let (device, xn_buf, xn_off) = metal_buf(&xn)?;
     let (_, g_buf, g_off) = metal_buf(&gate)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-pre")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hidden, DType::F32, "dinf-qwen4-hc-pre")?;
     let pl = pipeline(&device, "dinf_qwen4_hc_pre_gated_f32")?;
     let total = if hidden.is_multiple_of(4) {
         t * (hidden / 4)
@@ -2770,11 +3659,7 @@ pub(super) fn hc_post_combine(
     let (device, r_buf, r_off) = metal_buf(&residual)?;
     let (_, b_buf, b_off) = metal_buf(&block_out)?;
     let (_, i_buf, i_off) = metal_buf(&inject)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hc * hidden, DType::F32)
-        .with_label("dinf-qwen4-hc-post")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hc * hidden, DType::F32, "dinf-qwen4-hc-post")?;
     let pl = pipeline(&device, "dinf_qwen4_hc_post_combine_f32")?;
     let total = if hidden.is_multiple_of(4) {
         t * (hidden / 4)
@@ -2843,32 +3728,24 @@ pub(super) fn router_mv_and_topk(
         }
         None => (r_buf.clone(), r_off, false),
     };
-    let logits_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * num_experts, DType::F32)
-        .with_label("dinf-qwen4-router-logits")
-        .build()?;
+    let logits_buf = output_buffer(
+        &device,
+        t * num_experts,
+        DType::F32,
+        "dinf-qwen4-router-logits",
+    )?;
     let sh_out_buf = if has_sh {
-        Some(
-            device
-                .new_buffer_builder()
-                .with_size_for(t, DType::F32)
-                .with_label("dinf-qwen4-sh-logit")
-                .build()?,
-        )
+        Some(output_buffer(
+            &device,
+            t,
+            DType::F32,
+            "dinf-qwen4-sh-logit",
+        )?)
     } else {
         None
     };
-    let ids_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * top_k, DType::U32)
-        .with_label("dinf-qwen4-route-ids")
-        .build()?;
-    let w_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * top_k, DType::F32)
-        .with_label("dinf-qwen4-route-w")
-        .build()?;
+    let ids_buf = output_buffer(&device, t * top_k, DType::U32, "dinf-qwen4-route-ids")?;
+    let w_buf = output_buffer(&device, t * top_k, DType::F32, "dinf-qwen4-route-w")?;
 
     let pl_mv = pipeline(
         &device,
@@ -2993,11 +3870,12 @@ pub(super) fn moe_q8_0_gate_up_silu(
     let (_, u_buf, u_off) = metal_buf(up_w)?;
     let (_, x_buf, x_off) = metal_buf(&x)?;
     let (_, id_buf, id_off) = metal_buf(&ids)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * top_k * ffn_dim, DType::F32)
-        .with_label("dinf-qwen4-moe-gu")
-        .build()?;
+    let out_buf = output_buffer(
+        &device,
+        t * top_k * ffn_dim,
+        DType::F32,
+        "dinf-qwen4-moe-gu",
+    )?;
     let pl = pipeline(&device, "dinf_qwen4_moe_q8_0_gate_up_silu")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-moe-gu");
@@ -3071,11 +3949,7 @@ pub(super) fn moe_q8_0_down_wsum_add_shared(
         }
         None => (a_buf.clone(), a_off, rw_buf.clone(), rw_off, false),
     };
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hidden_dim, DType::F32)
-        .with_label("dinf-qwen4-moe-dn")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hidden_dim, DType::F32, "dinf-qwen4-moe-dn")?;
     let pl = pipeline(&device, "dinf_qwen4_moe_q8_0_down_wsum_add_shared")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-moe-dn");
@@ -3167,36 +4041,22 @@ pub(super) fn moe_q8_0_dedup_ffn(
         None => (x_buf.clone(), x_off, rw_buf.clone(), rw_off, false),
     };
 
-    let ucount_buf = device
-        .new_buffer_builder()
-        .with_size_for(1, DType::U32)
-        .with_label("dinf-qwen4-moe-ucount")
-        .build()?;
-    let uexp_buf = device
-        .new_buffer_builder()
-        .with_size_for(max_slots, DType::U32)
-        .with_label("dinf-qwen4-moe-uexp")
-        .build()?;
-    let rcnt_buf = device
-        .new_buffer_builder()
-        .with_size_for(max_slots, DType::U32)
-        .with_label("dinf-qwen4-moe-rcnt")
-        .build()?;
-    let rmap_buf = device
-        .new_buffer_builder()
-        .with_size_for(max_slots * 4, DType::U32)
-        .with_label("dinf-qwen4-moe-rmap")
-        .build()?;
-    let act_buf = device
-        .new_buffer_builder()
-        .with_size_for(max_slots * ffn_dim, DType::F32)
-        .with_label("dinf-qwen4-moe-act-dedup")
-        .build()?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hidden_dim, DType::F32)
-        .with_label("dinf-qwen4-moe-out-dedup")
-        .build()?;
+    let ucount_buf = output_buffer(&device, 1, DType::U32, "dinf-qwen4-moe-ucount")?;
+    let uexp_buf = output_buffer(&device, max_slots, DType::U32, "dinf-qwen4-moe-uexp")?;
+    let rcnt_buf = output_buffer(&device, max_slots, DType::U32, "dinf-qwen4-moe-rcnt")?;
+    let rmap_buf = output_buffer(&device, max_slots * 4, DType::U32, "dinf-qwen4-moe-rmap")?;
+    let act_buf = output_buffer(
+        &device,
+        max_slots * ffn_dim,
+        DType::F32,
+        "dinf-qwen4-moe-act-dedup",
+    )?;
+    let out_buf = output_buffer(
+        &device,
+        t * hidden_dim,
+        DType::F32,
+        "dinf-qwen4-moe-out-dedup",
+    )?;
 
     let pl_dedup = pipeline(&device, "dinf_qwen4_moe_dedup_experts")?;
     let pl_gu = pipeline(&device, "dinf_qwen4_moe_q8_0_gate_up_silu_dedup")?;
@@ -3310,11 +4170,7 @@ pub(super) fn q8_0_mv_multi(
     let x = ensure_f32_contig(x)?;
     let (device, w_buf, w_off) = metal_buf(w)?;
     let (_, x_buf, x_off) = metal_buf(&x)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * out_dim, DType::F32)
-        .with_label("dinf-qwen4-q8-mv-multi")
-        .build()?;
+    let out_buf = output_buffer(&device, t * out_dim, DType::F32, "dinf-qwen4-q8-mv-multi")?;
     let pl = pipeline(
         &device,
         match t {
@@ -3365,11 +4221,7 @@ pub(super) fn q8_0_swiglu_mv(
     let x = ensure_f32_contig(x)?;
     let (device, w_buf, w_off) = metal_buf(w)?;
     let (_, x_buf, x_off) = metal_buf(&x)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * inter, DType::F32)
-        .with_label("dinf-qwen4-q8-swiglu")
-        .build()?;
+    let out_buf = output_buffer(&device, t * inter, DType::F32, "dinf-qwen4-q8-swiglu")?;
     let pl = pipeline(
         &device,
         match t {
@@ -3414,16 +4266,8 @@ pub(super) fn split_2_cols(src: &Tensor, w0: usize, w1: usize) -> Result<(Tensor
     }
     let src = ensure_f32_contig(src)?;
     let (device, s_buf, s_off) = metal_buf(&src)?;
-    let b0 = device
-        .new_buffer_builder()
-        .with_size_for(t * w0, DType::F32)
-        .with_label("dinf-qwen4-split2-0")
-        .build()?;
-    let b1 = device
-        .new_buffer_builder()
-        .with_size_for(t * w1, DType::F32)
-        .with_label("dinf-qwen4-split2-1")
-        .build()?;
+    let b0 = output_buffer(&device, t * w0, DType::F32, "dinf-qwen4-split2-0")?;
+    let b1 = output_buffer(&device, t * w1, DType::F32, "dinf-qwen4-split2-1")?;
     let pl = pipeline(&device, "dinf_qwen4_split_2_cols_f32")?;
     let total = t * cols;
     let encoder = device.command_encoder()?;
@@ -3474,21 +4318,9 @@ pub(super) fn split_3_cols(
     }
     let src = ensure_f32_contig(src)?;
     let (device, s_buf, s_off) = metal_buf(&src)?;
-    let b0 = device
-        .new_buffer_builder()
-        .with_size_for(t * w0, DType::F32)
-        .with_label("dinf-qwen4-split3-0")
-        .build()?;
-    let b1 = device
-        .new_buffer_builder()
-        .with_size_for(t * w1, DType::F32)
-        .with_label("dinf-qwen4-split3-1")
-        .build()?;
-    let b2 = device
-        .new_buffer_builder()
-        .with_size_for(t * w2, DType::F32)
-        .with_label("dinf-qwen4-split3-2")
-        .build()?;
+    let b0 = output_buffer(&device, t * w0, DType::F32, "dinf-qwen4-split3-0")?;
+    let b1 = output_buffer(&device, t * w1, DType::F32, "dinf-qwen4-split3-1")?;
+    let b2 = output_buffer(&device, t * w2, DType::F32, "dinf-qwen4-split3-2")?;
     let pl = pipeline(&device, "dinf_qwen4_split_3_cols_f32")?;
     let total = t * cols;
     let encoder = device.command_encoder()?;
@@ -3545,11 +4377,12 @@ pub(super) fn rmsnorm_partial_rope_transpose(
     let (_, w_buf, w_off) = metal_buf(&norm_w)?;
     let (_, c_buf, c_off) = metal_buf(&cos)?;
     let (_, s_buf, s_off) = metal_buf(&sin)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(n_heads * t * head_dim, DType::F32)
-        .with_label("dinf-qwen4-norm-rope")
-        .build()?;
+    let out_buf = output_buffer(
+        &device,
+        n_heads * t * head_dim,
+        DType::F32,
+        "dinf-qwen4-norm-rope",
+    )?;
     let pl = pipeline(&device, "dinf_qwen4_rmsnorm_partial_rope_transpose_f32")?;
     let threads = norm_threads(head_dim);
     let encoder = device.command_encoder()?;
@@ -3595,11 +4428,12 @@ pub(super) fn head_rmsnorm_sigmoid_gate(
     let (device, y_buf, y_off) = metal_buf(&y)?;
     let (_, z_buf, z_off) = metal_buf(&z)?;
     let (_, w_buf, w_off) = metal_buf(&weight)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * heads * head_dim, DType::F32)
-        .with_label("dinf-qwen4-dn-gate")
-        .build()?;
+    let out_buf = output_buffer(
+        &device,
+        t * heads * head_dim,
+        DType::F32,
+        "dinf-qwen4-dn-gate",
+    )?;
     let pl = pipeline(&device, "dinf_qwen4_head_rmsnorm_sigmoid_gate_f32")?;
     let threads = norm_threads(head_dim);
     let encoder = device.command_encoder()?;
@@ -3634,11 +4468,7 @@ pub(super) fn scalar_sigmoid_gate(x: &Tensor, gate_logit: &Tensor) -> Result<Ten
     let gate_logit = ensure_f32_contig(gate_logit)?;
     let (device, x_buf, x_off) = metal_buf(&x)?;
     let (_, g_buf, g_off) = metal_buf(&gate_logit)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(t * hidden, DType::F32)
-        .with_label("dinf-qwen4-sh-gate")
-        .build()?;
+    let out_buf = output_buffer(&device, t * hidden, DType::F32, "dinf-qwen4-sh-gate")?;
     let pl = pipeline(&device, "dinf_qwen4_scalar_sigmoid_gate_f32")?;
     let total = t * hidden;
     let encoder = device.command_encoder()?;
@@ -3675,16 +4505,8 @@ pub(super) fn qsa_split_q_gate(
     let q_full = ensure_f32_contig(q_full)?;
     let total = seq_len * num_heads * head_dim;
     let (device, in_buf, in_off) = metal_buf(&q_full)?;
-    let q_buf = device
-        .new_buffer_builder()
-        .with_size_for(total, DType::F32)
-        .with_label("dinf-qwen4-qsa-q")
-        .build()?;
-    let g_buf = device
-        .new_buffer_builder()
-        .with_size_for(total, DType::F32)
-        .with_label("dinf-qwen4-qsa-gate")
-        .build()?;
+    let q_buf = output_buffer(&device, total, DType::F32, "dinf-qwen4-qsa-q")?;
+    let g_buf = output_buffer(&device, total, DType::F32, "dinf-qwen4-qsa-gate")?;
     let pl = pipeline(&device, "dinf_qwen4_qsa_split_q_gate_f32")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-qsa-split");
@@ -3721,11 +4543,7 @@ pub(super) fn mul_sigmoid(x: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let n = shape.elem_count();
     let (device, x_buf, x_off) = metal_buf(&x)?;
     let (_, g_buf, g_off) = metal_buf(&gate)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(n, DType::F32)
-        .with_label("dinf-qwen4-mul-sig")
-        .build()?;
+    let out_buf = output_buffer(&device, n, DType::F32, "dinf-qwen4-mul-sig")?;
     let pl = pipeline(&device, "dinf_qwen4_mul_sigmoid_f32")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-mul-sig");
@@ -3749,6 +4567,347 @@ pub(super) fn mul_sigmoid(x: &Tensor, gate: &Tensor) -> Result<Tensor> {
     );
     Ok(wrap_f32(&device, out_buf, shape))
 }
+
+/// `attn * sigmoid(gate)` as `[T, n_heads * head_dim]`, read straight from the
+/// `[1, n_heads, T, head_dim]` layout the attention kernels write (F32 or
+/// F16). `None` when `attn` is not a contiguous tensor of that shape.
+pub(super) fn qsa_gate_out(attn: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
+    let Ok((1, n_heads, n_tokens, head_dim)) = attn.dims4() else {
+        return Ok(None);
+    };
+    let kernel = match attn.dtype() {
+        DType::F32 => "dinf_qwen4_qsa_gate_out_f32",
+        DType::F16 => "dinf_qwen4_qsa_gate_out_f16",
+        _ => return Ok(None),
+    };
+    let total = n_heads * n_tokens * head_dim;
+    if !attn.is_contiguous() || total == 0 || gate.elem_count() != total {
+        return Ok(None);
+    }
+    let gate = ensure_f32_contig(gate)?;
+    let (device, a_buf, a_off) = metal_buf(attn)?;
+    let (_, g_buf, g_off) = metal_buf(&gate)?;
+    let out_buf = output_buffer(&device, total, DType::F32, "dinf-qwen4-qsa-gate-out")?;
+    let pl = pipeline(&device, kernel)?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("dinf-qwen4-qsa-gate-out");
+    let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+    enc.set_compute_pipeline_state(&pl);
+    enc.set_input_buffer(0, Some(&a_buf), a_off);
+    enc.set_input_buffer(1, Some(&g_buf), g_off);
+    enc.set_output_buffer(2, Some(&out_buf), 0);
+    enc.set_bytes(3, &(n_heads as u32));
+    enc.set_bytes(4, &(n_tokens as u32));
+    enc.set_bytes(5, &(head_dim as u32));
+    enc.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: head_dim.div_ceil(256),
+            height: n_heads,
+            depth: n_tokens,
+        },
+        objc2_metal::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(Some(wrap_f32(
+        &device,
+        out_buf,
+        (n_tokens, n_heads * head_dim),
+    )))
+}
+
+/// `value [T, hidden]` times `gate [T, hc, 1]`, as `[T, hc, hidden]`: the
+/// same products as the broadcast multiply. `None` for other shapes.
+pub(super) fn ple_gate_value(value: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
+    let (Ok((t, hidden)), Ok((gate_t, hc, 1))) = (value.dims2(), gate.dims3()) else {
+        return Ok(None);
+    };
+    if gate_t != t || t == 0 || hc == 0 || hidden == 0 || !hidden.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let value = ensure_f32_contig(value)?;
+    let gate = ensure_f32_contig(gate)?;
+    let (device, v_buf, v_off) = metal_buf(&value)?;
+    let (_, g_buf, g_off) = metal_buf(&gate)?;
+    let out_buf = output_buffer(&device, t * hc * hidden, DType::F32, "dinf-qwen4-ple-gated")?;
+    let pl = strict_pipeline(&device, "dinf_qwen4_ple_gate_value_f32")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("dinf-qwen4-ple-gated");
+    let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+    enc.set_compute_pipeline_state(&pl);
+    enc.set_input_buffer(0, Some(&v_buf), v_off);
+    enc.set_input_buffer(1, Some(&g_buf), g_off);
+    enc.set_output_buffer(2, Some(&out_buf), 0);
+    enc.set_bytes(3, &(t as u32));
+    enc.set_bytes(4, &(hc as u32));
+    enc.set_bytes(5, &(hidden as u32));
+    enc.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: (hidden / 4).div_ceil(256),
+            height: hc,
+            depth: t,
+        },
+        objc2_metal::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(Some(wrap_f32(&device, out_buf, (t, hc, hidden))))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PleConvParams {
+    n_tokens: u32,
+    channels: u32,
+    kern: u32,
+    dil: u32,
+    hist: u32,
+}
+
+/// The PLE causal dilated depthwise convolution before its activation, as
+/// `[T, channels]`, and the history for the next pass, `[channels, hist]` in
+/// an exact buffer of its own. `x` is `[T, channels]`, `state` the history
+/// `[channels, hist]` and `weight` `[channels, kern]`, with
+/// `hist == (kern - 1) * dil`. Every value equals the generic chain of
+/// shifted broadcast multiplies and sums. `None` for other shapes.
+pub(super) fn ple_conv(
+    x: &Tensor,
+    state: &Tensor,
+    weight: &Tensor,
+    dil: usize,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let (Ok((t, channels)), Ok((state_c, hist)), Ok((weight_c, kern))) =
+        (x.dims2(), state.dims2(), weight.dims2())
+    else {
+        return Ok(None);
+    };
+    if t == 0
+        || hist == 0
+        || kern == 0
+        || state_c != channels
+        || weight_c != channels
+        || hist != (kern - 1) * dil
+        || !channels.is_multiple_of(4)
+        || [t + hist, channels, channels * hist]
+            .iter()
+            .any(|&v| v > u32::MAX as usize / 4)
+    {
+        return Ok(None);
+    }
+    let x = ensure_f32_contig(x)?;
+    let state = ensure_f32_contig(state)?;
+    let weight = ensure_f32_contig(weight)?;
+    let (device, x_buf, x_off) = metal_buf(&x)?;
+    let (_, s_buf, s_off) = metal_buf(&state)?;
+    let (_, w_buf, w_off) = metal_buf(&weight)?;
+    let out_buf = output_buffer(&device, t * channels, DType::F32, "dinf-qwen4-ple-conv")?;
+    // The history outlives the pass: it gets an exact buffer of its own, as
+    // `copy_persistent_tensor` gives it on the generic path.
+    let state_buf = device.new_private_buffer(channels * hist, DType::F32, "persistent-cache")?;
+    let params = PleConvParams {
+        n_tokens: t as u32,
+        channels: channels as u32,
+        kern: kern as u32,
+        dil: dil as u32,
+        hist: hist as u32,
+    };
+    let conv_pl = strict_pipeline(&device, "dinf_qwen4_ple_conv_f32")?;
+    let state_pl = strict_pipeline(&device, "dinf_qwen4_ple_conv_state_f32")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("dinf-qwen4-ple-conv");
+    let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+    enc.set_compute_pipeline_state(&conv_pl);
+    enc.set_input_buffer(0, Some(&x_buf), x_off);
+    enc.set_input_buffer(1, Some(&s_buf), s_off);
+    enc.set_input_buffer(2, Some(&w_buf), w_off);
+    enc.set_output_buffer(3, Some(&out_buf), 0);
+    enc.set_bytes(4, &params);
+    enc.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: (channels / 4).div_ceil(256),
+            height: t,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    enc.set_compute_pipeline_state(&state_pl);
+    enc.set_input_buffer(0, Some(&x_buf), x_off);
+    enc.set_input_buffer(1, Some(&s_buf), s_off);
+    enc.set_output_buffer(2, Some(&state_buf), 0);
+    enc.set_bytes(3, &params);
+    enc.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: (channels * hist).div_ceil(256),
+            height: 1,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(Some((
+        wrap_f32(&device, out_buf, (t, channels)),
+        wrap_f32(&device, state_buf, (channels, hist)),
+    )))
+}
+
+/// Fused GPU QSA indexer scoring over row-major F16 preallocated pooled keys
+/// followed by 4-pass radix Top-K pool selection, returning `[n_q, n_top_pools]` U32
+/// directly on Metal with zero host synchronization or CPU/GPU transfers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_qsa_indexer_topk_f16(
+    q_idx: &Tensor,            // [n_idx_heads, n_q, idx_dim] F32
+    pooled_k_backing: &Tensor, // [cap_pools, idx_dim] F16 contiguous
+    n_pools: usize,
+    n_top_pools: usize,
+    first_rank: usize,
+    kpool: usize,
+    inv_sqrt_d: f32,
+) -> Result<Option<Tensor>> {
+    if !q_idx.device().is_metal()
+        || pooled_k_backing.dtype() != DType::F16
+        || !pooled_k_backing.is_contiguous()
+        || n_pools == 0
+        || n_top_pools == 0
+        || kpool == 0
+    {
+        return Ok(None);
+    }
+    let (n_idx_heads, n_q, idx_dim) = q_idx.dims3()?;
+    let (cap_pools, pk_dim) = pooled_k_backing.dims2()?;
+    if n_idx_heads == 0 || n_q == 0 || idx_dim == 0 || pk_dim != idx_dim || n_pools > cap_pools {
+        return Ok(None);
+    }
+    let q_idx = ensure_f32_contig(q_idx)?;
+    let (device, q_buf, q_off) = metal_buf(&q_idx)?;
+    let (_, pk_buf, pk_off) = metal_buf(pooled_k_backing)?;
+    let scores_buf = output_buffer(
+        &device,
+        n_q * n_pools,
+        DType::F32,
+        "dinf-qwen4-qsa-idx-scores",
+    )?;
+    let pools_buf = output_buffer(
+        &device,
+        n_q * n_top_pools,
+        DType::U32,
+        "dinf-qwen4-qsa-topk-pools",
+    )?;
+
+    // Metal 4 scores every row count with the matrix units. Their result for
+    // one query and pool does not depend on the tile shape or on how many
+    // rows a pass has (checked bit for bit), so a prompt chunk, a
+    // verification block and a decode step select the same pools. Devices
+    // without them use the per-pool kernel for every row count instead.
+    let score_tile_q = if n_q >= INDEXER_SCORE_TILE_Q {
+        INDEXER_SCORE_TILE_Q
+    } else {
+        INDEXER_SCORE_SMALL_TILE_Q
+    };
+    let pl_scores_mm = indexer_scores_pipeline(&device, score_tile_q)?;
+    let pl_scores = pipeline(&device, "dinf_qwen4_qsa_indexer_scores_f16")?;
+    let pl_topk = pipeline(&device, "dinf_qwen4_qsa_topk_pools")?;
+    let encoder = device.command_encoder()?;
+    encoder.set_label("dinf-qwen4-qsa-idx-topk");
+    let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+
+    if let Some(pl_scores_mm) = pl_scores_mm {
+        enc.set_compute_pipeline_state(&pl_scores_mm);
+        enc.set_input_buffer(0, Some(&q_buf), q_off);
+        enc.set_input_buffer(1, Some(&pk_buf), pk_off);
+        enc.set_output_buffer(2, Some(&scores_buf), 0);
+        enc.set_bytes(
+            3,
+            &IndexerScoreParams {
+                n_idx_heads: n_idx_heads as u32,
+                n_q: n_q as u32,
+                n_pools: n_pools as u32,
+                idx_dim: idx_dim as u32,
+                inv_sqrt_d,
+            },
+        );
+        enc.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: n_pools.div_ceil(INDEXER_SCORE_TILE),
+                height: n_q.div_ceil(score_tile_q),
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: indexer_score_simdgroups(score_tile_q) * 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else {
+        enc.set_compute_pipeline_state(&pl_scores);
+        enc.set_input_buffer(0, Some(&q_buf), q_off);
+        enc.set_input_buffer(1, Some(&pk_buf), pk_off);
+        enc.set_output_buffer(2, Some(&scores_buf), 0);
+        enc.set_bytes(3, &(n_idx_heads as u32));
+        enc.set_bytes(4, &(n_q as u32));
+        enc.set_bytes(5, &(n_pools as u32));
+        enc.set_bytes(6, &(idx_dim as u32));
+        enc.set_bytes(7, &(first_rank as u32));
+        enc.set_bytes(8, &(kpool as u32));
+        enc.set_bytes(9, &inv_sqrt_d);
+        enc.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: n_pools.div_ceil(4),
+                height: n_q.div_ceil(4),
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    enc.set_compute_pipeline_state(&pl_topk);
+    enc.set_input_buffer(0, Some(&scores_buf), 0);
+    enc.set_output_buffer(1, Some(&pools_buf), 0);
+    enc.set_bytes(2, &(n_pools as u32));
+    enc.set_bytes(3, &(n_top_pools as u32));
+    enc.set_bytes(4, &(first_rank as u32));
+    enc.set_bytes(5, &(kpool as u32));
+    enc.dispatch_thread_groups(
+        objc2_metal::MTLSize {
+            width: n_q,
+            height: 1,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+
+    Ok(Some(wrap_dtype(
+        &device,
+        pools_buf,
+        (n_q, n_top_pools),
+        DType::U32,
+    )))
+}
+
+/// Largest query count that takes the split sparse kernel (decode and
+/// verification rows); a prefill chunk already fills the GPU with one pass.
+const SPARSE_SPLIT_MAX_QUERIES: usize = 8;
+/// Threadgroups the split kernel aims to launch across all of its queries.
+const SPARSE_SPLIT_TARGET_GROUPS: usize = 128;
+const SPARSE_SPLIT_MAX_PARTS: usize = 64;
 
 /// GQA-shared, half4-vectorized online-softmax sparse QSA attention directly over F16 KV cache.
 #[allow(clippy::too_many_arguments)]
@@ -3800,11 +4959,85 @@ pub(super) fn try_sparse_qsa_sdpa_f16(
     let (_, k_buf, k_off) = metal_buf(k_backing)?;
     let (_, v_buf, v_off) = metal_buf(v_backing)?;
     let (_, p_buf, p_off) = metal_buf(&pool_ids)?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(n_heads * n_q * head_dim, DType::F32)
-        .with_label("dinf-qwen4-sparse-sdpa")
-        .build()?;
+    let out_buf = output_buffer(
+        &device,
+        n_heads * n_q * head_dim,
+        DType::F32,
+        "dinf-qwen4-sparse-sdpa",
+    )?;
+    if n_q <= SPARSE_SPLIT_MAX_QUERIES && head_dim == 256 && kpool == 4 {
+        // A few queries leave the single-pass kernel two threadgroups per
+        // query; spread each query's pools over enough slices to fill the GPU.
+        let n_parts = (SPARSE_SPLIT_TARGET_GROUPS / (n_kv_heads * n_q))
+            .next_power_of_two()
+            .clamp(1, SPARSE_SPLIT_MAX_PARTS)
+            .min(n_top_pools.max(1));
+        let slots = n_heads * n_q * n_parts;
+        let acc_buf = output_buffer(
+            &device,
+            slots * head_dim,
+            DType::F32,
+            "dinf-qwen4-sparse-split-acc",
+        )?;
+        let ml_buf = output_buffer(&device, slots * 2, DType::F32, "dinf-qwen4-sparse-split-ml")?;
+        let pl_split = pipeline(&device, "dinf_qwen4_sparse_qsa_split_f16")?;
+        let pl_merge = pipeline(&device, "dinf_qwen4_sparse_qsa_merge_f32")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("dinf-qwen4-sparse-split");
+        let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pl_split);
+        enc.set_input_buffer(0, Some(&q_buf), q_off);
+        enc.set_input_buffer(1, Some(&k_buf), k_off);
+        enc.set_input_buffer(2, Some(&v_buf), v_off);
+        enc.set_input_buffer(3, Some(&p_buf), p_off);
+        enc.set_output_buffer(4, Some(&acc_buf), 0);
+        enc.set_output_buffer(5, Some(&ml_buf), 0);
+        enc.set_bytes(6, &(n_heads as u32));
+        enc.set_bytes(7, &(n_kv_heads as u32));
+        enc.set_bytes(8, &(n_q as u32));
+        enc.set_bytes(9, &(kv_cap as u32));
+        enc.set_bytes(10, &(kv_start as u32));
+        enc.set_bytes(11, &(n_top_pools as u32));
+        enc.set_bytes(12, &(n_parts as u32));
+        enc.set_bytes(13, &(first_rank as u32));
+        enc.set_bytes(14, &scale);
+        enc.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: n_kv_heads * n_parts,
+                height: n_q,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: gqa * 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_compute_pipeline_state(&pl_merge);
+        enc.set_input_buffer(0, Some(&acc_buf), 0);
+        enc.set_input_buffer(1, Some(&ml_buf), 0);
+        enc.set_output_buffer(2, Some(&out_buf), 0);
+        enc.set_bytes(3, &(n_heads as u32));
+        enc.set_bytes(4, &(n_q as u32));
+        enc.set_bytes(5, &(n_parts as u32));
+        enc.dispatch_thread_groups(
+            objc2_metal::MTLSize {
+                width: n_heads,
+                height: n_q,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return Ok(Some(wrap_f32(
+            &device,
+            out_buf,
+            (1, n_heads, n_q, head_dim),
+        )));
+    }
     let pl = pipeline(&device, "dinf_qwen4_sparse_qsa_sdpa_f16")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("dinf-qwen4-sparse-sdpa");
@@ -3853,26 +5086,10 @@ pub(super) fn argmax_prob_f32(logits: &Tensor) -> Result<(u32, f32)> {
         candle_core::bail!("argmax_prob_f32 requires non-empty logits");
     }
     let (device, l_buf, l_off) = metal_buf(&flat)?;
-    let p_max = device
-        .new_buffer_builder()
-        .with_size_for(256, DType::F32)
-        .with_label("dinf-qwen4-amp-max")
-        .build()?;
-    let p_idx = device
-        .new_buffer_builder()
-        .with_size_for(256, DType::U32)
-        .with_label("dinf-qwen4-amp-idx")
-        .build()?;
-    let p_sum = device
-        .new_buffer_builder()
-        .with_size_for(256, DType::F32)
-        .with_label("dinf-qwen4-amp-sum")
-        .build()?;
-    let out_buf = device
-        .new_buffer_builder()
-        .with_size_for(2, DType::U32)
-        .with_label("dinf-qwen4-amp-out")
-        .build()?;
+    let p_max = output_buffer(&device, 256, DType::F32, "dinf-qwen4-amp-max")?;
+    let p_idx = output_buffer(&device, 256, DType::U32, "dinf-qwen4-amp-idx")?;
+    let p_sum = output_buffer(&device, 256, DType::F32, "dinf-qwen4-amp-sum")?;
+    let out_buf = output_buffer(&device, 2, DType::U32, "dinf-qwen4-amp-out")?;
 
     let pl1 = pipeline(&device, "dinf_qwen4_argmax_prob_stage1_f32")?;
     let pl2 = pipeline(&device, "dinf_qwen4_argmax_prob_stage2_f32")?;
@@ -3937,6 +5154,114 @@ mod tests {
             .zip(&bv)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max))
+    }
+
+    fn bits(t: &Tensor) -> Result<Vec<u32>> {
+        Ok(t.flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect())
+    }
+
+    /// The PLE and QSA gate kernels replace chains of generic Metal
+    /// operations and must reproduce them bit for bit.
+    #[test]
+    fn qwen4_ple_and_qsa_gate_kernels_match_the_generic_ops_exactly() -> Result<()> {
+        let Some(dev) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let wave = |n: usize, f: f32, a: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32) * f).sin() * a).collect()
+        };
+
+        // PLE: value * gate, then the dilated convolution and its history.
+        let (hc, hidden, kern, dil) = (4usize, 64usize, 4usize, 3usize);
+        let (channels, hist) = (hc * hidden, (kern - 1) * dil);
+        let weight = Tensor::from_vec(wave(channels * kern, 0.37, 0.9), (channels, kern), &dev)?;
+        for (t, zero_state) in [
+            (1usize, true),
+            (1, false),
+            (5, false),
+            (9, false),
+            (40, false),
+        ] {
+            let value = Tensor::from_vec(wave(t * hidden, 0.113, 1.3), (t, hidden), &dev)?;
+            let gate = Tensor::from_vec(wave(t * hc, 0.71, 1.0), (t, hc, 1), &dev)?;
+            let want_gated = value.unsqueeze(1)?.broadcast_mul(&gate)?;
+            let got_gated = ple_gate_value(&value, &gate)?.expect("PLE gate shape");
+            assert_eq!(bits(&got_gated)?, bits(&want_gated)?, "PLE gate t={t}");
+
+            let x = Tensor::from_vec(wave(t * channels, 0.057, 1.1), (t, channels), &dev)?;
+            let state = if zero_state {
+                Tensor::zeros((channels, hist), DType::F32, &dev)?
+            } else {
+                Tensor::from_vec(wave(channels * hist, 0.19, 0.8), (channels, hist), &dev)?
+            };
+            let padded = Tensor::cat(&[&state, &x.transpose(0, 1)?.contiguous()?], 1)?;
+            let mut want_acc: Option<Tensor> = None;
+            for k in 0..kern {
+                let term = padded
+                    .narrow(1, k * dil, t)?
+                    .broadcast_mul(&weight.narrow(1, k, 1)?)?;
+                want_acc = Some(match want_acc {
+                    Some(acc) => (acc + term)?,
+                    None => term,
+                });
+            }
+            let want_acc = want_acc.unwrap().transpose(0, 1)?.contiguous()?;
+            let want_state = padded.narrow(1, t, hist)?.contiguous()?;
+            let (got_acc, got_state) = ple_conv(&x, &state, &weight, dil)?.expect("PLE conv shape");
+            assert_eq!(bits(&got_acc)?, bits(&want_acc)?, "PLE conv t={t}");
+            assert_eq!(bits(&got_state)?, bits(&want_state)?, "PLE state t={t}");
+        }
+
+        // QSA: transpose [1, H, T, D] to [T, H * D] and gate, from F32 and F16.
+        for (heads, t, d) in [(16usize, 1usize, 256usize), (16, 7, 256), (3, 5, 40)] {
+            let attn = Tensor::from_vec(wave(heads * t * d, 0.091, 2.0), (1, heads, t, d), &dev)?;
+            let gate = Tensor::from_vec(wave(t * heads * d, 0.043, 6.0), (t, heads * d), &dev)?;
+            for attn in [attn.clone(), attn.to_dtype(DType::F16)?] {
+                let flat = attn
+                    .to_dtype(DType::F32)?
+                    .squeeze(0)?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .reshape((t, heads * d))?;
+                let want = mul_sigmoid(&flat, &gate)?;
+                let got = qsa_gate_out(&attn, &gate)?.expect("QSA gate shape");
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(bits(&got)?, bits(&want)?, "QSA gate {heads}x{t}x{d}");
+            }
+        }
+
+        // HC combine + norm with the F16 copy: the F32 outputs are unchanged
+        // and the copy is their cast. 2048 wide keeps values in registers,
+        // 4096 takes the reloading path.
+        for (t, hc, hidden) in [(3usize, 4usize, 2048usize), (2, 4, 4096), (9, 2, 64)] {
+            let residual =
+                Tensor::from_vec(wave(t * hc * hidden, 0.013, 1.7), (t, hc, hidden), &dev)?;
+            let block = Tensor::from_vec(wave(t * hidden, 0.029, 0.9), (t, hidden), &dev)?;
+            let inject = Tensor::from_vec(wave(t * hc, 0.61, 2.0), (t, hc), &dev)?;
+            let norm_w = Tensor::from_vec(wave(hc * hidden, 0.047, 1.0), (hc, hidden), &dev)?;
+            let (want_res, want_xn) =
+                hc_post_combine_gnorm(&residual, &block, &inject, &norm_w, 1e-6)?;
+            let (res, xn, half) =
+                hc_post_combine_gnorm_half(&residual, &block, &inject, &norm_w, 1e-6)?;
+            let half = half.expect("hidden is a multiple of 4");
+            assert_eq!(
+                bits(&res)?,
+                bits(&want_res)?,
+                "HC residual {t}x{hc}x{hidden}"
+            );
+            assert_eq!(bits(&xn)?, bits(&want_xn)?, "HC streams {t}x{hc}x{hidden}");
+            assert_eq!(half.dims(), &[t, hc * hidden]);
+            assert_eq!(
+                bits(&half.to_dtype(DType::F32)?)?,
+                bits(&want_xn.to_dtype(DType::F16)?.to_dtype(DType::F32)?)?,
+                "HC half streams {t}x{hc}x{hidden}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4343,9 +5668,16 @@ mod tests {
         let ref_rope = Tensor::cat(&[&rot, &normed_r.narrow(3, rhalf * 2, rd - rhalf * 2)?], 3)?;
         assert!(max_diff(&ref_rope, &got_rope)? < 1e-5);
 
-        // 8. GQA-shared vectorized sparse_qsa_sdpa_f16 (test both d=64 and d=256 fast path!)
-        for (nh, nkv, d) in [(4usize, 2usize, 64usize), (16usize, 2usize, 256usize)] {
-            let (n_q, kv_cap, kpool, n_top) = (3usize, 24usize, 4usize, 2usize);
+        // 8. GQA-shared vectorized sparse_qsa_sdpa_f16: the generic path (d=64), the
+        // split kernel for a few queries (d=256, with one pool per slice and with
+        // more slices than pools), and the single-pass d=256 path for many queries.
+        for (nh, nkv, d, n_q, kv_cap, n_top, first_rank) in [
+            (4usize, 2usize, 64usize, 3usize, 24usize, 2usize, 13usize),
+            (16, 2, 256, 3, 24, 2, 13),
+            (16, 2, 256, 1, 640, 150, 630),
+            (16, 2, 256, 12, 640, 150, 619),
+        ] {
+            let kpool = 4usize;
             let q_v: Vec<f32> = (0..nh * n_q * d)
                 .map(|i| ((i as f32) * 0.03).sin())
                 .collect();
@@ -4360,7 +5692,15 @@ mod tests {
                 Tensor::from_vec(k_v, (1, nkv, kv_cap, d), &Device::Cpu)?.to_dtype(DType::F16)?;
             let v_c =
                 Tensor::from_vec(v_v, (1, nkv, kv_cap, d), &Device::Cpu)?.to_dtype(DType::F16)?;
-            let pools_vec: Vec<u32> = vec![0, 2, 1, 2, 0, 3];
+            let pools_vec: Vec<u32> = if n_top == 2 {
+                vec![0, 2, 1, 2, 0, 3]
+            } else {
+                // Distinct complete pools below every query's visible count.
+                let visible = ((first_rank + 1) / kpool) as u32;
+                (0..n_q as u32)
+                    .flat_map(|qi| (0..n_top as u32).map(move |p| (p * 7 + qi) % visible))
+                    .collect()
+            };
             let p_m = Tensor::from_vec(pools_vec.clone(), (n_q, n_top), &dev)?;
             let scale = 1.0 / (d as f32).sqrt();
             let got_sdpa = try_sparse_qsa_sdpa_f16(
@@ -4369,7 +5709,7 @@ mod tests {
                 &v_c.to_device(&dev)?,
                 &p_m,
                 0,
-                13,
+                first_rank,
                 kpool,
                 scale,
             )?
@@ -4379,7 +5719,7 @@ mod tests {
             let v_f = v_c.to_dtype(DType::F32)?;
             let mut ref_outs = Vec::new();
             for qi in 0..n_q {
-                let rank = 13 + qi;
+                let rank = first_rank + qi;
                 let nv = (rank + 1) / kpool;
                 let mut idxs: Vec<u32> = Vec::new();
                 for p in 0..n_top {
@@ -4410,8 +5750,149 @@ mod tests {
             }
             let ref_sdpa = Tensor::cat(&ref_outs.iter().collect::<Vec<_>>(), 2)?;
             let sdpa_diff = max_diff(&ref_sdpa, &got_sdpa)?;
-            assert!(sdpa_diff < 2e-4, "sparse SDPA diff {sdpa_diff} (d={d})");
+            assert!(
+                sdpa_diff < 2e-4,
+                "sparse SDPA diff {sdpa_diff} (d={d}, n_q={n_q}, n_top={n_top})"
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_metal_qsa_indexer_scores_and_radix_topk_parity() -> anyhow::Result<()> {
+        let Some(dev) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        precompile(&dev)?;
+
+        let run_case = |n_idx_heads: usize,
+                        idx_dim: usize,
+                        n_q: usize,
+                        cap_pools: usize,
+                        n_pools: usize,
+                        n_top_pools: usize,
+                        kpool: usize,
+                        first_rank: usize,
+                        force_ties: bool|
+         -> anyhow::Result<()> {
+            let inv_sqrt_d = 1.0f32 / (idx_dim as f32).sqrt();
+            let q_vals: Vec<f32> = (0..n_idx_heads * n_q * idx_dim)
+                .map(|i| ((i as f32) * 0.137).sin() * 0.8 + ((i as f32) * 0.041).cos() * 0.4)
+                .collect();
+            let mut pk_vals: Vec<f32> = (0..cap_pools * idx_dim)
+                .map(|i| {
+                    let pool = i / idx_dim;
+                    let d = i % idx_dim;
+                    if pool >= n_pools {
+                        // Sentinel garbage beyond active `n_pools` must never be read.
+                        999.0
+                    } else if force_ties && !pool.is_multiple_of(3) {
+                        // Force massive exact-value ties at threshold (both zero and non-zero).
+                        if pool.is_multiple_of(2) { 0.0 } else { 0.25 }
+                    } else {
+                        (pool as f32 * 0.29 + d as f32 * 0.17).cos() * 0.7
+                    }
+                })
+                .collect();
+            if force_ties {
+                // Ensure every dimension in tied pools is identical.
+                for p in 0..n_pools {
+                    if p % 3 != 0 {
+                        let v = if p % 2 == 0 { 0.0 } else { 0.25 };
+                        for d in 0..idx_dim {
+                            pk_vals[p * idx_dim + d] = v;
+                        }
+                    }
+                }
+            }
+
+            let q_cpu = Tensor::from_vec(q_vals, (n_idx_heads, n_q, idx_dim), &Device::Cpu)?;
+            let pk_cpu_f16 = Tensor::from_vec(pk_vals, (cap_pools, idx_dim), &Device::Cpu)?
+                .to_dtype(DType::F16)?;
+
+            let gpu_pools = try_qsa_indexer_topk_f16(
+                &q_cpu.to_device(&dev)?,
+                &pk_cpu_f16.to_device(&dev)?,
+                n_pools,
+                n_top_pools,
+                first_rank,
+                kpool,
+                inv_sqrt_d,
+            )?
+            .expect("Metal QSA indexer top-k kernel must dispatch")
+            .to_device(&Device::Cpu)?
+            .to_vec2::<u32>()?;
+
+            // Exact CPU reference using the exact F16-quantized pooled keys (matching GPU loads).
+            let pk_ref = pk_cpu_f16.narrow(0, 0, n_pools)?.to_dtype(DType::F32)?;
+            let q_flat = q_cpu.reshape((n_idx_heads * n_q, idx_dim))?;
+            let dots = q_flat
+                .matmul(&pk_ref.transpose(0, 1)?.contiguous()?)?
+                .reshape((n_idx_heads, n_q, n_pools))?;
+            let scores_ref = (dots.relu()?.sum(0)? * (inv_sqrt_d as f64))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            for qi in 0..n_q {
+                let rank = first_rank + qi;
+                let nv = ((rank + 1) / kpool).min(n_pools);
+                let row = &scores_ref[qi * n_pools..qi * n_pools + nv];
+
+                // CPU exact deterministic top-k (score descending, tie-break ascending pool id).
+                let mut order: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+                order.select_nth_unstable_by(n_top_pools - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                let mut ref_set: Vec<u32> = order[..n_top_pools]
+                    .iter()
+                    .map(|&(p, _)| p as u32)
+                    .collect();
+                ref_set.sort_unstable();
+
+                let mut got_set = gpu_pools[qi].clone();
+                assert_eq!(got_set.len(), n_top_pools);
+                for &p in &got_set {
+                    assert!((p as usize) < nv, "selected pool {p} >= nv {nv}");
+                }
+                got_set.sort_unstable();
+                got_set.dedup();
+                assert_eq!(
+                    got_set.len(),
+                    n_top_pools,
+                    "duplicate pool IDs selected on query {qi}"
+                );
+
+                // Under minor F32 dot-product rounding (within 1e-5), boundary items with
+                // near-equal scores can swap only when `!force_ties`. Verify that every
+                // score difference between GPU and CPU selected sets is within 1e-5, and
+                // under `force_ties` assert 100% exact pool-ID set equality!
+                if force_ties {
+                    assert_eq!(
+                        got_set, ref_set,
+                        "exact tie-breaking mismatch on query {qi} (nv={nv}, k={n_top_pools})"
+                    );
+                } else if got_set != ref_set {
+                    let ref_sum: f32 = ref_set.iter().map(|&p| row[p as usize]).sum();
+                    let got_sum: f32 = got_set.iter().map(|&p| row[p as usize]).sum();
+                    assert!(
+                        (ref_sum - got_sum).abs() < 1e-3,
+                        "top-k score sum diverged on query {qi}: ref={ref_sum}, got={got_sum}"
+                    );
+                }
+            }
+            Ok(())
+        };
+
+        // 1. Qwen4-35B-A3B decode/verify geometry with preallocated backing (`cap > n_pools`).
+        run_case(8, 128, 4, 1536, 1024, 512, 4, 4092, false)?;
+        // 2. Multi-block (>256 pools) prefill-style batch with 35 sparse queries.
+        run_case(2, 16, 35, 640, 600, 17, 2, 1120, false)?;
+        // 3. Adversarial massive exact-value ties across >512 pools (tests deterministic lowest-p tie-break).
+        run_case(4, 64, 4, 800, 700, 128, 4, 2796, true)?;
+        // 4. A prompt chunk on the tensor scoring kernel, with partial tiles on both
+        //    edges and pools the first queries cannot see yet; then the same with ties.
+        run_case(4, 128, 150, 3000, 2600, 512, 4, 10_000, false)?;
+        run_case(4, 128, 70, 800, 700, 128, 4, 2796, true)?;
         Ok(())
     }
 

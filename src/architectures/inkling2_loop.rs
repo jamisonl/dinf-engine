@@ -6043,7 +6043,7 @@ pub(crate) mod tests {
             let pairs = (0..count)
                 .map(|j| (projections[j], if j == 1 { &odd } else { &on_gpu[j] }))
                 .collect::<Vec<_>>();
-            let got = Projection::forward_many(&pairs)?;
+            let got = Projection::forward_many_rms(&pairs, None)?;
             for j in 0..count {
                 let expected = inputs[j].matmul(&references[j].t()?)?;
                 let error = max_difference(&expected, &got[j]);

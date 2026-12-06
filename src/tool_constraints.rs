@@ -390,7 +390,10 @@ fn native_grammar(
                 let string = value.get("type").is_some_and(|ty| ty == "string");
                 let value_id = format!("VALUE_{index}_{param_index}");
                 if string {
-                    grammar.push_str(&raw_string_rule(&value_id, value)?);
+                    // Qwen frames a value with a line break on each side
+                    // (two bytes each at most) and the lexer counts them.
+                    let framing = if format == ToolFormat::Qwen { 4 } else { 0 };
+                    grammar.push_str(&raw_string_rule(&value_id, value, framing)?);
                 } else {
                     let mut value_schema = value.clone();
                     if let Some(value_schema) = value_schema.as_object_mut() {
@@ -614,7 +617,24 @@ fn parameter_schema(tool: &ChatTemplateTool) -> Result<Value> {
         .unwrap_or_else(|| json!({"type":"object"})))
 }
 
-fn raw_string_rule(id: &str, schema: &Value) -> Result<String> {
+/// Largest length bound the lexer is asked to count.
+///
+/// `RAW_NATIVE` already tracks every reserved marker, and a counter multiplies
+/// with that. On the Qwen vocabularies a bound of 24 spends llguidance's whole
+/// per-step lexer budget the moment the value opens, and the request fails
+/// with "too many expressions constructed". 16 costs about a quarter of the
+/// budget. DeepSeek V4.1's single marker carries large maximums but not large
+/// minimums, so one limit serves every format.
+const MAX_LEXER_LENGTH_BOUND: u64 = 16;
+
+/// One string parameter's raw value. Length bounds up to
+/// [`MAX_LEXER_LENGTH_BOUND`] are enforced while sampling. A larger bound is
+/// left out here; the response reader checks every string against its
+/// declared lengths, so a value outside them is refused before any tool runs.
+/// `framing` is the number of envelope characters the lexer counts as part of
+/// the value: the upper bound makes room for them, and the reader, which
+/// strips them, has the exact count.
+fn raw_string_rule(id: &str, schema: &Value, framing: u64) -> Result<String> {
     if let Some(value) = schema.get("const").and_then(Value::as_str) {
         return Ok(format!("{id}: {}\n", literal(value)?));
     }
@@ -641,6 +661,14 @@ fn raw_string_rule(id: &str, schema: &Value) -> Result<String> {
         schema.get("pattern").is_none(),
         "native patterned strings require JSON syntax"
     );
+    let min = if min <= MAX_LEXER_LENGTH_BOUND {
+        min
+    } else {
+        0
+    };
+    let max = max
+        .map(|max| max.saturating_add(framing))
+        .filter(|max| *max <= MAX_LEXER_LENGTH_BOUND);
     let bounds = if let Some(max) = max {
         format!("{{{min},{max}}}")
     } else {
@@ -658,6 +686,69 @@ mod sampling_tests {
 
     fn constraint(vocab_size: usize) -> Result<Arc<ToolConstraint>> {
         ToolConstraint::test_required_lookup(vocab_size)
+    }
+
+    /// Walk one Qwen call for a tool whose `name` string has the given bounds,
+    /// a byte at a time, over a vocabulary deep enough to cost the lexer what a
+    /// real one does. `Ok(false)` means the grammar refused a byte of the call.
+    fn walk_bounded_name(min: Option<u64>, max: Option<u64>, value: &str) -> Result<bool> {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz<>/=_ \n-";
+        let mut words = (0u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
+        let eos = words.len() as u32;
+        words.push(vec![TokTrie::SPECIAL_TOKEN_MARKER, b'E']);
+        for a in alphabet {
+            for b in alphabet {
+                words.push(vec![*a, *b]);
+                words.extend(alphabet.iter().map(|c| vec![*a, *b, *c]));
+            }
+        }
+        for letter in b"abcdexyz -" {
+            words.extend((4..=40).map(|length| vec![*letter; length]));
+        }
+        let trie = TokTrie::from(&TokRxInfo::new(words.len() as u32, eos), &words);
+        let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+        let mut factory = ParserFactory::new_simple(&env)?;
+        factory.quiet();
+
+        let mut name = json!({"type": "string"});
+        if let Some(min) = min {
+            name["minLength"] = json!(min);
+        }
+        if let Some(max) = max {
+            name["maxLength"] = json!(max);
+        }
+        let schema = json!({"type": "object", "additionalProperties": false, "required": ["command"],
+            "properties": {"command": {"type": "string"}, "name": name}});
+        let options = ChatTemplateOptions::new([
+            ChatTemplateTool::new("svc").with_parameters_json(schema.to_string())
+        ]);
+        let grammar = ToolConstraint::grammar(ToolFormat::Qwen, &options, None)?;
+        let mut matcher = Matcher::new(factory.create_parser(TopLevelGrammar::from_lark(grammar)));
+        anyhow::ensure!(!matcher.is_error(), "{:?}", matcher.get_error());
+        let call = format!(
+            "<tool_call>\n<function=svc>\n<parameter=command>\nls\n</parameter>\n<parameter=name>\n{value}\n</parameter>\n</function>\n</tool_call>"
+        );
+        for byte in call.bytes() {
+            if !mask(&mut matcher)?.is_allowed(u32::from(byte)) {
+                return Ok(false);
+            }
+            commit(&mut matcher, u32::from(byte))?;
+        }
+        Ok(true)
+    }
+
+    #[test]
+    fn native_string_length_bounds_never_exhaust_the_lexer() -> Result<()> {
+        // These bounds used to spend the lexer's whole step budget as soon as
+        // the value opened, and the request failed. They are the reader's now.
+        assert!(walk_bounded_name(None, Some(48), "web-8123")?);
+        assert!(walk_bounded_name(None, Some(4096), "web-8123")?);
+        assert!(walk_bounded_name(Some(64), None, "web-8123")?);
+        // Short bounds are still counted while sampling, framing included.
+        assert!(walk_bounded_name(None, Some(8), "web-8123")?);
+        assert!(walk_bounded_name(Some(1), Some(12), "w")?);
+        assert!(!walk_bounded_name(None, Some(2), "web-8123")?);
+        Ok(())
     }
 
     #[test]

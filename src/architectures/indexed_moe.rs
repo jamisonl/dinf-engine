@@ -9,7 +9,7 @@ use candle_core::quantized::QTensor;
 use candle_core::{D, DType, Device};
 use candle_core::{Module, Tensor};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
@@ -130,6 +130,16 @@ impl IndexedMoeMatMul {
         self.num_experts
     }
 
+    /// The packed `[num_experts, out_dim, in_dim]` bank on the CUDA device.
+    #[cfg(feature = "cuda")]
+    pub(super) fn cuda_weights(&self) -> Option<&Arc<QTensor>> {
+        match &self.backend {
+            IndexedMoeBackend::Cuda(weights) => Some(weights),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn metal_q8_0_weights(&self) -> Option<(&Tensor, usize, usize, usize)> {
         match &self.backend {
@@ -137,6 +147,52 @@ impl IndexedMoeMatMul {
             #[allow(unreachable_patterns)]
             _ => None,
         }
+    }
+
+    /// [`Self::from_qtensor`] for a bank the caller shares. A bank already
+    /// on the CUDA device is used in place instead of being read back to the
+    /// host and uploaded a second time.
+    pub(super) fn from_arc(
+        packed: Arc<QTensor>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda()
+            && packed.device().same_device(device)
+            && select_backend(device_backend(device), packed.dtype())
+                == Some(IndexedMoeBackendKind::Cuda)
+        {
+            anyhow::ensure!(
+                num_experts > 0
+                    && out_dim > 0
+                    && in_dim > 0
+                    && packed.shape().dims() == [num_experts, out_dim, in_dim]
+                    && in_dim.is_multiple_of(packed.dtype().block_size()),
+                "packed expert shape {:?} differs from [{num_experts}, {out_dim}, {in_dim}]",
+                packed.shape()
+            );
+            let blocks = num_experts * out_dim * in_dim / packed.dtype().block_size();
+            anyhow::ensure!(
+                packed.storage_size_in_bytes() == blocks * packed.dtype().type_size(),
+                "packed expert storage has an unexpected byte length"
+            );
+            super::indexed_moe_epilogue_cuda::precompile(device)?;
+            if super::indexed_moe_cuda::supports(packed.dtype()) {
+                super::indexed_moe_cuda::precompile(device)?;
+            }
+            return Ok(Self {
+                backend: IndexedMoeBackend::Cuda(packed),
+                device: device.clone(),
+                num_experts,
+                out_dim,
+                in_dim,
+                cuda_grouped_wmma: false,
+            });
+        }
+        Self::from_qtensor(&packed, num_experts, out_dim, in_dim, device)
     }
 
     pub(super) fn from_qtensor(

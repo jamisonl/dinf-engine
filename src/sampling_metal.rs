@@ -309,6 +309,70 @@ pub(crate) fn try_greedy_argmax_batch(logits: &[Tensor]) -> anyhow::Result<Optio
     Ok(Some(tokens))
 }
 
+/// The values of an F32 Metal tensor in a host-visible buffer.
+pub(crate) struct HostF32 {
+    staging: std::sync::Arc<candle_metal_kernels::metal::Buffer>,
+    count: usize,
+}
+
+impl HostF32 {
+    pub(crate) fn values(&self) -> &[f32] {
+        // SAFETY: `read_f32` checked that `staging` maps at least `count`
+        // F32 values at a page-aligned address, and waited for the copy that
+        // fills them. `self` holds the only handle that writes or frees the
+        // buffer, so the values stay unchanged while the slice is borrowed.
+        unsafe { std::slice::from_raw_parts(self.staging.contents().cast::<f32>(), self.count) }
+    }
+}
+
+/// Copy a contiguous F32 Metal tensor to a host-visible buffer and wait for
+/// it, so its values can be read where they are. `Tensor::to_vec1` makes the
+/// same copy and then a second one into a new `Vec`. Other tensors give `None`.
+pub(crate) fn read_f32(tensor: &Tensor) -> anyhow::Result<Option<HostF32>> {
+    let count = tensor.elem_count();
+    if !tensor.device().is_metal()
+        || tensor.dtype() != DType::F32
+        || !tensor.is_contiguous()
+        || count == 0
+    {
+        return Ok(None);
+    }
+    let (storage, layout) = tensor.storage_and_layout();
+    let candle_core::Storage::Metal(metal) = &*storage else {
+        return Ok(None);
+    };
+    let width = DType::F32.size_in_bytes();
+    let (Some(bytes), Some(offset)) = (
+        count.checked_mul(width),
+        layout.start_offset().checked_mul(width),
+    ) else {
+        anyhow::bail!("logits readback span overflows usize")
+    };
+    anyhow::ensure!(
+        offset
+            .checked_add(bytes)
+            .is_some_and(|end| end <= metal.buffer().length()),
+        "logits readback span exceeds its Metal buffer"
+    );
+    let device = metal.device();
+    let staging = device
+        .new_buffer_builder()
+        .with_size(bytes)
+        .with_label("dinf-logits-readback")
+        .build()?;
+    anyhow::ensure!(
+        staging.length() >= bytes && !staging.contents().is_null(),
+        "logits readback buffer has no host mapping"
+    );
+    {
+        let mut blit = device.blit_command_encoder()?;
+        blit.set_label("dinf-logits-readback");
+        blit.copy_from_buffer(metal.buffer(), offset, &staging, 0, bytes);
+    }
+    device.flush_and_wait_current()?;
+    Ok(Some(HostF32 { staging, count }))
+}
+
 #[cfg(test)]
 mod tests {
     use candle_core::{DType, Tensor};

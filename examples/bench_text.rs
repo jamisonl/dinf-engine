@@ -194,6 +194,14 @@ fn main() -> Result<()> {
         kv_quant_bits,
     )?;
     if let Some(draft) = &draft {
+        // This run measures the draft, including where it is the slower path.
+        stage.set_options(EngineOptions {
+            speculative: SpeculativeOptions {
+                attach_slower_drafts: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
         stage.attach_speculative_draft(draft)?;
         ensure!(stage.speculative_decoding_enabled(), "draft did not attach");
         if let Some(max) = std::env::var_os("DINF_BENCH_DRAFT_MAX") {
@@ -206,6 +214,7 @@ fn main() -> Result<()> {
                 // DINF_BENCH_DRAFT_FALLBACK=0 keeps drafting for the whole
                 // request, to measure the draft alone.
                 fallback: std::env::var("DINF_BENCH_DRAFT_FALLBACK").as_deref() != Ok("0"),
+                attach_slower_drafts: true,
                 ..Default::default()
             },
             ..Default::default()

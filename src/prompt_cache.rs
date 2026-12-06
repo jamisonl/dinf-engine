@@ -14,7 +14,7 @@ use candle_core::Tensor;
 use crate::{
     KvTokenBudget, PipelineStage, PipelineStageSessionState, TextArithmeticPolicy,
     TextRequestContext,
-    architectures::{self, ImageSpanKey},
+    architectures::{self, ImageSpanKey, MropePositionIds},
     disk_kv_cache::StoredPrefixTag,
 };
 
@@ -120,6 +120,7 @@ pub(crate) struct PromptEntry {
     scope: String,
     tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
+    mrope_positions: Option<MropePositionIds>,
     draft: bool,
     shared_prefix: bool,
     // Caller-supplied names for prefixes of `tokens`.
@@ -551,9 +552,18 @@ impl PipelineStage {
         state: &PipelineStageSessionState,
         allow_embedded: bool,
     ) -> bool {
+        self.can_fork_prompt_state_structurally_with_options(state, allow_embedded, false)
+    }
+
+    fn can_fork_prompt_state_structurally_with_options(
+        &self,
+        state: &PipelineStageSessionState,
+        allow_embedded: bool,
+        allow_mrope: bool,
+    ) -> bool {
         Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)
             && (allow_embedded || !state.has_embedded_prompt)
-            && state.mrope_decode_delta.is_none()
+            && (allow_mrope || state.mrope_decode_delta.is_none())
             && state.next_position > 0
             && state.next_position == state.kv_cache_tokens
     }
@@ -563,7 +573,17 @@ impl PipelineStage {
         state: &PipelineStageSessionState,
         allow_embedded: bool,
     ) -> bool {
-        if !self.can_fork_prompt_state_structurally(state, allow_embedded) {
+        self.can_fork_prompt_state_with_options(state, allow_embedded, false)
+    }
+
+    fn can_fork_prompt_state_with_options(
+        &self,
+        state: &PipelineStageSessionState,
+        allow_embedded: bool,
+        allow_mrope: bool,
+    ) -> bool {
+        if !self.can_fork_prompt_state_structurally_with_options(state, allow_embedded, allow_mrope)
+        {
             return false;
         }
         if self.fixed_state_uses_copy_reserve() {
@@ -659,6 +679,7 @@ impl PipelineStage {
                     entry.pending.is_none()
                         && entry.scope == scope
                         && entry.image_keys.is_empty()
+                        && entry.mrope_positions.is_none()
                         && entry.draft == draft
                         && (!draft || stage.session_speculative_ready(&entry.state))
                         && tokens.starts_with(&entry.tokens)
@@ -792,6 +813,7 @@ impl PipelineStage {
                     entry.pending.is_none()
                         && entry.scope == scope
                         && entry.image_keys.is_empty()
+                        && entry.mrope_positions.is_none()
                         && entry.state.text_arithmetic.is_none()
                         && tokens.starts_with(&entry.tokens)
                         && stage.can_fork_prompt_state_with_embedded(&entry.state, false)
@@ -839,12 +861,14 @@ impl PipelineStage {
     }
 
     /// Reuse the longest cached prefix (plain-text or image-keyed) matching a
-    /// 1D-causal multimodal prompt's token IDs and exact image span digests.
+    /// multimodal prompt's token IDs, exact image span digests, and (when present)
+    /// 3-axis M-RoPE coordinate schedule.
     pub(crate) fn reuse_multimodal_prompt(
         &mut self,
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
+        mrope_positions: Option<&MropePositionIds>,
         draft: bool,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
         let draft = draft && self.speculative.is_some();
@@ -858,6 +882,23 @@ impl PipelineStage {
         if self.desired_text_arithmetic(context).is_some() {
             return Ok(None);
         }
+        let mrope_prefix_matches = |entry: &PromptEntry| -> bool {
+            let prefix_len = entry.tokens.len();
+            match (mrope_positions, entry.mrope_positions.as_ref()) {
+                (None, None) => true,
+                (None, Some(_)) => false,
+                (Some(query), Some(cached)) => {
+                    cached.len() == prefix_len
+                        && query.len() >= prefix_len
+                        && query.temporal()[..prefix_len] == cached.temporal()[..]
+                        && query.height()[..prefix_len] == cached.height()[..]
+                        && query.width()[..prefix_len] == cached.width()[..]
+                }
+                (Some(query), None) => {
+                    entry.image_keys.is_empty() && query.is_identity_prefix(prefix_len)
+                }
+            }
+        };
         let find_ram_match = |stage: &Self| {
             stage
                 .prompt_cache
@@ -874,10 +915,12 @@ impl PipelineStage {
                             &entry.image_keys,
                             entry.tokens.len(),
                         )
+                        && mrope_prefix_matches(entry)
                         && (entry.logits.is_some() || tokens.len() > entry.tokens.len())
-                        && stage.can_fork_prompt_state_with_embedded(
+                        && stage.can_fork_prompt_state_with_options(
                             &entry.state,
                             !entry.image_keys.is_empty(),
+                            entry.mrope_positions.is_some(),
                         )
                         && (!draft
                             || (entry.draft
@@ -895,7 +938,32 @@ impl PipelineStage {
         } else {
             best_ram_tokens.saturating_add(DISK_OVER_RAM_MIN_TOKEN_GAIN)
         };
-        if tokens.len() >= min_disk_tokens
+        if let Some(positions) = mrope_positions {
+            // Disk checkpoints store 1D positions, so M-RoPE prompts may restore
+            // only the pure-text identity prefix strictly before the first image.
+            let first_image_start = image_keys.first().map_or(tokens.len(), |k| k.start);
+            let identity_limit = first_image_start.min(tokens.len()).min(positions.len());
+            let identity_prefix_len = (0..identity_limit)
+                .take_while(|&i| {
+                    let expected = u32::try_from(i).ok();
+                    expected == Some(positions.temporal()[i])
+                        && expected == Some(positions.height()[i])
+                        && expected == Some(positions.width()[i])
+                })
+                .count();
+            if identity_prefix_len >= min_disk_tokens
+                && let Some((state, _logits, reused)) = self.try_restore_from_disk(
+                    scope,
+                    &tokens[..identity_prefix_len],
+                    &[],
+                    draft,
+                    false,
+                    min_disk_tokens,
+                )?
+            {
+                return Ok(Some((state, None, reused)));
+            }
+        } else if tokens.len() >= min_disk_tokens
             && let Some(restored) =
                 self.try_restore_from_disk(scope, tokens, image_keys, draft, true, min_disk_tokens)?
         {
@@ -998,38 +1066,77 @@ impl PipelineStage {
         shared_prefix: bool,
         prefix_tags: &[StoredPrefixTag],
     ) -> Result<Option<Arc<()>>> {
+        self.capture_prompt_with_images_and_mrope(
+            scope,
+            tokens,
+            image_keys,
+            None,
+            draft,
+            state,
+            logits,
+            shared_prefix,
+            prefix_tags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_prompt_with_images_and_mrope(
+        &mut self,
+        scope: &str,
+        tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        mrope_positions: Option<MropePositionIds>,
+        draft: bool,
+        state: &PipelineStageSessionState,
+        logits: &Tensor,
+        shared_prefix: bool,
+        prefix_tags: &[StoredPrefixTag],
+    ) -> Result<Option<Arc<()>>> {
         let draft = draft && self.speculative.is_some();
         self.prune_prompt_cache();
         // Multimodal lookup (`reuse_multimodal_prompt`) requires no prompt-length
         // text arithmetic policy; avoid capturing unusable multimodal snapshots.
-        if !image_keys.is_empty()
+        if (!image_keys.is_empty() || mrope_positions.is_some())
             && TextRequestContext::new(tokens.len())
                 .is_ok_and(|context| self.desired_text_arithmetic(context).is_some())
         {
             return Ok(None);
         }
+        if let Some(positions) = mrope_positions.as_ref()
+            && positions.len() != tokens.len()
+        {
+            return Ok(None);
+        }
         // The disk copy is taken from the live state, so it does not depend
-        // on this snapshot also fitting in memory.
-        self.persist_state_to_disk(
-            scope,
-            tokens,
-            image_keys,
-            draft,
-            state,
-            prefix_tags,
-            Some(logits),
-            if shared_prefix {
-                crate::disk_kv_cache::CheckpointKind::Shared
-            } else {
-                crate::disk_kv_cache::CheckpointKind::Turn
-            },
-        );
+        // on this snapshot also fitting in memory. M-RoPE snapshots stay in RAM
+        // because disk checkpoints do not yet persist 3-axis coordinate schedules.
+        if mrope_positions.is_none() {
+            self.persist_state_to_disk(
+                scope,
+                tokens,
+                image_keys,
+                draft,
+                state,
+                prefix_tags,
+                Some(logits),
+                if shared_prefix {
+                    crate::disk_kv_cache::CheckpointKind::Shared
+                } else {
+                    crate::disk_kv_cache::CheckpointKind::Turn
+                },
+            );
+        }
         let allow_embedded = !image_keys.is_empty();
+        let allow_mrope = mrope_positions.is_some();
         let refusal = if !self.prompt_scope_allowed(scope) {
             Some("scope not allowed")
         } else if self.prompt_cache.max_entries == 0 || self.prompt_cache.max_bytes == 0 {
             Some("prompt cache disabled (zero entries or bytes)")
-        } else if !self.can_fork_prompt_state_structurally(state, allow_embedded) {
+        } else if !self.can_fork_prompt_state_structurally_with_options(
+            state,
+            allow_embedded,
+            allow_mrope,
+        ) {
             Some("session state cannot be forked")
         } else if state.next_position != tokens.len() {
             Some("cache position does not match prompt length")
@@ -1065,9 +1172,13 @@ impl PipelineStage {
         } else {
             0
         };
+        let mrope_bytes = mrope_positions
+            .as_ref()
+            .map_or(0, |p| p.len().saturating_mul(3 * size_of::<u32>()));
         let mut bytes = tokens
             .len()
             .saturating_mul(size_of::<u32>())
+            .saturating_add(mrope_bytes)
             .saturating_add(scope.len())
             .saturating_add(
                 logits
@@ -1153,6 +1264,7 @@ impl PipelineStage {
             scope: scope.to_owned(),
             tokens: tokens.to_vec(),
             image_keys: image_keys.to_vec(),
+            mrope_positions,
             draft,
             shared_prefix,
             prefix_tags: prefix_tags.to_vec(),
@@ -1175,6 +1287,7 @@ impl PipelineStage {
     /// unified-memory hosts would defeat the memory savings of quantized KV.
     pub fn supports_disk_kv_cache(&self) -> bool {
         self.quant_config.is_none()
+            && !matches!(self.arch.family(), "deepseek4" | "deepseek41")
     }
 
     fn disk_cache_model_key(&self) -> String {
@@ -1770,6 +1883,7 @@ impl PipelineStage {
             scope: scope.to_owned(),
             tokens: tokens.to_vec(),
             image_keys: Vec::new(),
+            mrope_positions: None,
             draft: false,
             shared_prefix: false,
             prefix_tags: stored_tags,
@@ -1978,6 +2092,7 @@ impl PipelineStage {
             scope: scope.to_owned(),
             tokens: tokens.to_vec(),
             image_keys: Vec::new(),
+            mrope_positions: None,
             draft,
             shared_prefix: false,
             prefix_tags: Vec::new(),

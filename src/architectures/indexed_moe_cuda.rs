@@ -37,6 +37,7 @@ struct Q4IndexedGeometry {
 
 impl Q4IndexedGeometry {
     /// Geometry for Q4_0 expert banks.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         tokens: usize,
@@ -264,7 +265,7 @@ mod cuda {
     /// Output rows one block computes.
     const WMMA_OUTPUT_TILE: usize = 64;
 
-    const MMA_MODULE_NAME: &str = "dinf_raw_moe_mma_v1";
+    const MMA_MODULE_NAME: &str = "dinf_raw_moe_mma_v2";
     /// Output rows, threads, inner step and dynamic shared bytes (two
     /// buffers each of 128 routes and 128 rows by 72 padded halves) of one
     /// `mma.sync` grouped block.
@@ -316,7 +317,7 @@ mod cuda {
     const Q4_K_KERNELS: QuantKernels = QuantKernels {
         f32: None,
         wmma: Some("dinf_indexed_moe_q4_k_grouped_wmma"),
-        mma: None,
+        mma: Some("dinf_moe_q4_k_grouped_mma"),
         type_size: super::Q4_K_TYPE_SIZE,
         block_elements: super::Q4_K_BLOCK_SIZE,
     };
@@ -326,6 +327,15 @@ mod cuda {
         wmma: Some("dinf_indexed_moe_q5_k_grouped_wmma"),
         mma: None,
         type_size: 176,
+        block_elements: super::Q4_K_BLOCK_SIZE,
+    };
+
+    /// Q6_K stores 256 elements in a 210-byte super-block.
+    const Q6_K_KERNELS: QuantKernels = QuantKernels {
+        f32: None,
+        wmma: Some("dinf_indexed_moe_q6_k_grouped_wmma"),
+        mma: Some("dinf_moe_q6_k_grouped_mma"),
+        type_size: 210,
         block_elements: super::Q4_K_BLOCK_SIZE,
     };
 
@@ -525,6 +535,7 @@ mod cuda {
             GgmlDType::Q8_0 => Some(Q8_0_KERNELS),
             GgmlDType::Q4K => Some(Q4_K_KERNELS),
             GgmlDType::Q5K => Some(Q5_K_KERNELS),
+            GgmlDType::Q6K => Some(Q6_K_KERNELS),
             _ => None,
         }
     }
@@ -608,8 +619,8 @@ __device__ __forceinline__ int dinf_wmma_upper_bound(
 
 // Eight dequantized weights starting at `inner0` (a multiple of eight) of
 // 32-element step `step` in one expert row, rounded to F16. FORMAT is the
-// GGUF block byte size: 22 is Q5_0, 34 is Q8_0, 144 is Q4_K, 176 is Q5_K;
-// DINF_NVFP4 is
+// GGUF block byte size: 22 is Q5_0, 34 is Q8_0, 144 is Q4_K, 176 is Q5_K,
+// 210 is Q6_K; DINF_NVFP4 is
 // NVFP4, whose values F16 holds exactly, and DINF_IQ4_NL is IQ4_NL. One
 // header decode serves the run.
 template <int FORMAT>
@@ -655,6 +666,30 @@ __device__ __forceinline__ void dinf_tile_weights8(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             out[i] = __float2half(d * (float) dinf_iq4nl_values[(quants[i] >> shift) & 15]);
+        }
+        return;
+    }
+    if (FORMAT == 210) {
+        // Q6_K: 128 bytes of low nibbles, 64 bytes of high bit pairs, sixteen
+        // signed sub-block scales, then the super-block scale. A 32-element
+        // step is one quarter of a 128-element half.
+        const unsigned char *packed = weights
+            + (expert_row * (unsigned long long) (in_dim / 256)
+                + (unsigned long long) (step >> 3)) * 210ull;
+        const int half_index = (step & 7) >> 2;
+        const int quarter = step & 3;
+        const float d = __half2float(*reinterpret_cast<const __half *>(packed + 208));
+        const float step_scale = d * (float) reinterpret_cast<const signed char *>(packed)[
+            192 + half_index * 8 + quarter * 2 + (inner0 >> 4)];
+        const unsigned char *low = packed + half_index * 64 + (quarter & 1) * 32 + inner0;
+        const unsigned char *high = packed + 128 + half_index * 32 + inner0;
+        const int low_shift = (quarter >> 1) * 4;
+        const int high_shift = quarter * 2;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int value = ((low[i] >> low_shift) & 15)
+                | (((high[i] >> high_shift) & 3) << 4);
+            out[i] = __float2half(step_scale * (float) (value - 32));
         }
         return;
     }
@@ -969,6 +1004,7 @@ DINF_WMMA_ENTRY(dinf_indexed_moe_q5_0_grouped_wmma, 22)
 DINF_WMMA_ENTRY(dinf_indexed_moe_q8_0_grouped_wmma, 34)
 DINF_WMMA_ENTRY(dinf_indexed_moe_q4_k_grouped_wmma, 144)
 DINF_WMMA_ENTRY(dinf_indexed_moe_q5_k_grouped_wmma, 176)
+DINF_WMMA_ENTRY(dinf_indexed_moe_q6_k_grouped_wmma, 210)
 DINF_WMMA_ENTRY(dinf_indexed_moe_nvfp4_grouped_wmma, DINF_NVFP4)
 DINF_WMMA_ENTRY(dinf_indexed_moe_iq4_nl_grouped_wmma, DINF_IQ4_NL)
 DINF_WMMA_ENTRY(dinf_indexed_moe_mxfp8_grouped_wmma, DINF_MXFP8)
@@ -1660,18 +1696,77 @@ static __device__ __forceinline__ void dinf_cp_async_16(__half *dst, const __hal
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(address), "l"(src));
 }
 
+#define DINF_Q4_K 144
+#define DINF_Q6_K 210
+
 // The raw bytes of one thread's 32 weights of a 64-element step: output row
 // `expert_row`, weights [32 * part, 32 * part + 32) of the step.
 struct DinfRawWeights {
     unsigned int words[8];
     unsigned int scale;
+    float f0;
+    float f1;
 };
 
 template <int FORMAT>
 static __device__ __forceinline__ DinfRawWeights dinf_raw_fetch(
     const unsigned char *weights, unsigned long long expert_row, int step, int in_dim, int part) {
     DinfRawWeights raw;
-    if (FORMAT == DINF_NVFP4) {
+    raw.scale = 0;
+    raw.f0 = 0.0f;
+    raw.f1 = 0.0f;
+    if (FORMAT == DINF_Q4_K) {
+        // Q4_K: 144-byte super-block of 256 weights (2-byte aligned).
+        // `step32 = 2 * step + part` selects the 32-element sub-block `sub = ((step & 3) << 1) | part`.
+        const unsigned char *packed = weights
+            + (expert_row * (unsigned long long) (in_dim / 256) + (unsigned long long) (step >> 2)) * 144ull;
+        const int sub = ((step & 3) << 1) | part;
+        const float d = __half2float(*reinterpret_cast<const __half *>(packed));
+        const float dmin = __half2float(*reinterpret_cast<const __half *>(packed + 2));
+        const unsigned char *scales = packed + 4;
+        int sc, mn;
+        if (sub < 4) {
+            sc = scales[sub] & 63;
+            mn = scales[sub + 4] & 63;
+        } else {
+            sc = (scales[sub + 4] & 15) | ((scales[sub - 4] >> 6) << 4);
+            mn = (scales[sub + 4] >> 4) | ((scales[sub] >> 6) << 4);
+        }
+        raw.f0 = d * (float) sc;
+        raw.f1 = -dmin * (float) mn;
+        const unsigned short *qs = reinterpret_cast<const unsigned short *>(packed + 16 + (step & 3) * 32);
+        const int shift = part * 4;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned int w32 = ((unsigned int) qs[2 * i] | ((unsigned int) qs[2 * i + 1] << 16)) >> shift;
+            raw.words[i] = w32 & 0x0f0f0f0fu;
+        }
+    } else if (FORMAT == DINF_Q6_K) {
+        // Q6_K: 210-byte super-block of 256 weights (2-byte aligned).
+        // `step32 = 2 * step + part`: `half_index = (step >> 1) & 1`, `quarter = ((step & 1) << 1) | part`.
+        const unsigned char *packed = weights
+            + (expert_row * (unsigned long long) (in_dim / 256) + (unsigned long long) (step >> 2)) * 210ull;
+        const int half_index = (step >> 1) & 1;
+        const int quarter = ((step & 1) << 1) | part;
+        const float d = __half2float(*reinterpret_cast<const __half *>(packed + 208));
+        const signed char *sc = reinterpret_cast<const signed char *>(packed + 192 + half_index * 8 + quarter * 2);
+        raw.f0 = d * (float) sc[0];
+        raw.f1 = d * (float) sc[1];
+        const unsigned short *low16 =
+            reinterpret_cast<const unsigned short *>(packed + half_index * 64 + (quarter & 1) * 32);
+        const unsigned short *high16 =
+            reinterpret_cast<const unsigned short *>(packed + 128 + half_index * 32);
+        const int low_shift = (quarter >> 1) * 4;
+        const int high_shift = quarter * 2;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned int ql =
+                ((unsigned int) low16[2 * i] | ((unsigned int) low16[2 * i + 1] << 16)) >> low_shift;
+            const unsigned int qh =
+                ((unsigned int) high16[2 * i] | ((unsigned int) high16[2 * i + 1] << 16)) >> high_shift;
+            raw.words[i] = (ql & 0x0f0f0f0fu) | ((qh & 0x03030303u) << 4);
+        }
+    } else if (FORMAT == DINF_NVFP4) {
         // One 36-byte block per step: four scales, then 8 bytes per
         // 16-weight group (byte j: weight j low, j + 8 high).
         const unsigned int *words = reinterpret_cast<const unsigned int *>(
@@ -1726,7 +1821,25 @@ static __device__ __forceinline__ unsigned int dinf_half2_bits(__half2 value) {
 template <int FORMAT>
 static __device__ __forceinline__ void dinf_raw_decode(
     const DinfRawWeights &raw, const __half *lut, unsigned int *packed) {
-    if (FORMAT == DINF_NVFP4) {
+    if (FORMAT == DINF_Q4_K) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const unsigned int word = raw.words[i >> 1] >> (16 * (i & 1));
+            const float q0 = __uint_as_float(0x4b000000u | (word & 0x0fu)) - 8388608.0f;
+            const float q1 = __uint_as_float(0x4b000000u | ((word >> 8) & 0x0fu)) - 8388608.0f;
+            const float2 pair = make_float2(fmaf(raw.f0, q0, raw.f1), fmaf(raw.f0, q1, raw.f1));
+            packed[i] = dinf_half2_bits(__float2half2_rn(pair));
+        }
+    } else if (FORMAT == DINF_Q6_K) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float s = i < 8 ? raw.f0 : raw.f1;
+            const unsigned int word = raw.words[i >> 1] >> (16 * (i & 1));
+            const float q0 = (__uint_as_float(0x4b000000u | (word & 0x3fu)) - 8388640.0f) * s;
+            const float q1 = (__uint_as_float(0x4b000000u | ((word >> 8) & 0x3fu)) - 8388640.0f) * s;
+            packed[i] = dinf_half2_bits(__float2half2_rn(make_float2(q0, q1)));
+        }
+    } else if (FORMAT == DINF_NVFP4) {
         // fp4 * scale is exact in f16 (at most 6 significant bits). In each
         // 16-weight group, weights 0..7 are the low nibbles of its bytes and
         // 8..15 the high ones.
@@ -1963,7 +2076,9 @@ static __device__ __forceinline__ void dinf_raw_moe_grouped_mma(
 
 DINF_MMA_ENTRY(dinf_raw_moe_nvfp4_grouped_mma, DINF_NVFP4)
 DINF_MMA_ENTRY(dinf_raw_moe_iq4_nl_grouped_mma, DINF_IQ4_NL)
-DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
+DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)
+DINF_MMA_ENTRY(dinf_moe_q4_k_grouped_mma, DINF_Q4_K)
+DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
     );
 
     static MMA_PTX: OnceLock<std::result::Result<String, String>> = OnceLock::new();
@@ -2250,6 +2365,8 @@ DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
         /// SiTU (beta, linear beta) of input rows `[gate | up]` twice the
         /// expert width, applied as the tensor-core path gathers them.
         situ_input: Option<(f32, f32)>,
+        input_id: candle_core::TensorId,
+        ids_id: candle_core::TensorId,
     }
 
     impl candle_core::CustomOp3 for GroupedPromptIndexedQ4<'_> {
@@ -2360,45 +2477,94 @@ DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
                     .ok_or_else(|| {
                         candle_core::Error::Msg("CUDA WMMA indexed MoE input is too large".into())
                     })?;
-                // SAFETY: The gather kernel writes every element, padding
-                // included, before the product kernel reads it on this stream.
-                let mut gathered = unsafe { device.alloc::<half::f16>(gathered_elements)? };
-                let gather = device.get_or_load_custom_func(
-                    WMMA_GATHER_KERNEL_NAME,
-                    WMMA_MODULE_NAME,
-                    wmma_ptx()?,
-                )?;
-                let (routes_wide, padded_wide) = (geometry.routes as i64, padded_routes as i64);
-                let (top_k_wide, input_rows_wide) =
-                    (geometry.top_k as i64, geometry.input_rows as i64);
-                let in_dim_wide = geometry.in_dim as i64;
-                let mut builder = gather.builder();
-                builder
-                    .arg(&input_view)
-                    .arg(&sorted_route_ids_view)
-                    .arg(&mut gathered)
-                    .arg(&routes_wide)
-                    .arg(&padded_wide)
-                    .arg(&top_k_wide)
-                    .arg(&input_rows_wide)
-                    .arg(&in_dim_wide);
                 let (beta, linear_beta) = self.situ_input.unwrap_or((0.0, 0.0));
                 let activation_kind = if self.situ_input.is_some() {
                     2
                 } else {
                     self.activation_kind
                 };
-                builder.arg(&activation_kind).arg(&beta).arg(&linear_beta);
-                // SAFETY: Route IDs are bounds-checked in the kernel and the
-                // input view holds every row a valid route can name.
-                unsafe {
-                    builder.launch(LaunchConfig {
-                        grid_dim: (gathered_elements.div_ceil(WMMA_GATHER_THREADS) as u32, 1, 1),
-                        block_dim: (WMMA_GATHER_THREADS as u32, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
+                type GatherKey = (
+                    candle_core::cuda_backend::DeviceId,
+                    candle_core::TensorId,
+                    candle_core::TensorId,
+                    usize,
+                    usize,
+                    i32,
+                    u32,
+                    u32,
+                );
+                thread_local! {
+                    static LAST_GATHER: std::cell::RefCell<Option<(GatherKey, std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<half::f16>>)>> =
+                        const { std::cell::RefCell::new(None) };
+                    static LAST_TILES: std::cell::RefCell<Option<((candle_core::cuda_backend::DeviceId, candle_core::TensorId, usize), std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>>)>> =
+                        const { std::cell::RefCell::new(None) };
                 }
-                .w()?;
+                let gather_key: GatherKey = (
+                    device.id(),
+                    self.input_id,
+                    self.ids_id,
+                    padded_routes,
+                    geometry.in_dim,
+                    activation_kind,
+                    beta.to_bits(),
+                    linear_beta.to_bits(),
+                );
+                let cached_gather = LAST_GATHER.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .filter(|(k, _)| *k == gather_key)
+                        .map(|(_, s)| std::rc::Rc::clone(s))
+                });
+                let gathered = match cached_gather {
+                    Some(slice) => slice,
+                    None => {
+                        // SAFETY: The gather kernel writes every element, padding
+                        // included, before the product kernel reads it on this stream.
+                        let mut gathered = unsafe { device.alloc::<half::f16>(gathered_elements)? };
+                        let gather = device.get_or_load_custom_func(
+                            WMMA_GATHER_KERNEL_NAME,
+                            WMMA_MODULE_NAME,
+                            wmma_ptx()?,
+                        )?;
+                        let (routes_wide, padded_wide) =
+                            (geometry.routes as i64, padded_routes as i64);
+                        let (top_k_wide, input_rows_wide) =
+                            (geometry.top_k as i64, geometry.input_rows as i64);
+                        let in_dim_wide = geometry.in_dim as i64;
+                        let mut builder = gather.builder();
+                        builder
+                            .arg(&input_view)
+                            .arg(&sorted_route_ids_view)
+                            .arg(&mut gathered)
+                            .arg(&routes_wide)
+                            .arg(&padded_wide)
+                            .arg(&top_k_wide)
+                            .arg(&input_rows_wide)
+                            .arg(&in_dim_wide)
+                            .arg(&activation_kind)
+                            .arg(&beta)
+                            .arg(&linear_beta);
+                        // SAFETY: Route IDs are bounds-checked in the kernel and the
+                        // input view holds every row a valid route can name.
+                        unsafe {
+                            builder.launch(LaunchConfig {
+                                grid_dim: (
+                                    gathered_elements.div_ceil(WMMA_GATHER_THREADS) as u32,
+                                    1,
+                                    1,
+                                ),
+                                block_dim: (WMMA_GATHER_THREADS as u32, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .w()?;
+                        let rc = std::rc::Rc::new(gathered);
+                        LAST_GATHER.with(|slot| {
+                            *slot.borrow_mut() = Some((gather_key, std::rc::Rc::clone(&rc)));
+                        });
+                        rc
+                    }
+                };
 
                 let routes = geometry.routes as i32;
                 let (in_dim, out_dim) = (geometry.in_dim as i32, geometry.out_dim as i32);
@@ -2408,32 +2574,49 @@ DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
                 if max_tiles > i32::MAX as usize / 3 {
                     candle_core::bail!("CUDA WMMA indexed MoE has too many route tiles")
                 }
-                // SAFETY: The tile kernel writes all `max_tiles` triples
-                // before the product kernel reads them on this stream.
-                let mut tiles = unsafe { device.alloc::<u32>(3 * max_tiles)? };
-                let tile_table = device.get_or_load_custom_func(
-                    WMMA_TILES_KERNEL_NAME,
-                    WMMA_MODULE_NAME,
-                    wmma_ptx()?,
-                )?;
-                let max_tiles_arg = max_tiles as i32;
-                let mut builder = tile_table.builder();
-                builder
-                    .arg(&sorted_experts_view)
-                    .arg(&mut tiles)
-                    .arg(&routes)
-                    .arg(&num_experts)
-                    .arg(&max_tiles_arg);
-                // SAFETY: `sorted_experts` holds `routes` entries and the
-                // table has room for the tile bound above.
-                unsafe {
-                    builder.launch(LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (WMMA_TILES_THREADS as u32, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .w()?;
+                let tile_key = (device.id(), self.ids_id, max_tiles);
+                let cached_tiles = LAST_TILES.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .filter(|(k, _)| *k == tile_key)
+                        .map(|(_, s)| std::rc::Rc::clone(s))
+                });
+                let tiles = match cached_tiles {
+                    Some(slice) => slice,
+                    None => {
+                        // SAFETY: The tile kernel writes all `max_tiles` triples
+                        // before the product kernel reads them on this stream.
+                        let mut tiles = unsafe { device.alloc::<u32>(3 * max_tiles)? };
+                        let tile_table = device.get_or_load_custom_func(
+                            WMMA_TILES_KERNEL_NAME,
+                            WMMA_MODULE_NAME,
+                            wmma_ptx()?,
+                        )?;
+                        let max_tiles_arg = max_tiles as i32;
+                        let mut builder = tile_table.builder();
+                        builder
+                            .arg(&sorted_experts_view)
+                            .arg(&mut tiles)
+                            .arg(&routes)
+                            .arg(&num_experts)
+                            .arg(&max_tiles_arg);
+                        // SAFETY: `sorted_experts` holds `routes` entries and the
+                        // table has room for the tile bound above.
+                        unsafe {
+                            builder.launch(LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (WMMA_TILES_THREADS as u32, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .w()?;
+                        let rc = std::rc::Rc::new(tiles);
+                        LAST_TILES.with(|slot| {
+                            *slot.borrow_mut() = Some((tile_key, std::rc::Rc::clone(&rc)));
+                        });
+                        rc
+                    }
+                };
 
                 let mma = kernels.mma.filter(|name| {
                     geometry.in_dim.is_multiple_of(MMA_STEP) && mma_loads(device, name)
@@ -2477,9 +2660,9 @@ DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
                     .with_addresses(&stream, |weight_address, scale_address| {
                         let mut builder = function.builder();
                         builder
-                            .arg(&gathered)
+                            .arg(&*gathered)
                             .arg(&sorted_route_ids_view)
-                            .arg(&tiles)
+                            .arg(&*tiles)
                             .arg(&weight_address)
                             .arg(&mut output)
                             .arg(&routes)
@@ -3149,6 +3332,8 @@ DINF_MMA_ENTRY(dinf_raw_moe_mxfp8_grouped_mma, DINF_MXFP8)"#
                     activation_kind,
                     wmma,
                     situ_input,
+                    input_id: input.id(),
+                    ids_id: expert_ids.id(),
                 },
             )
             .map_err(Into::into)
@@ -3505,6 +3690,7 @@ mod tests {
                 GgmlDType::Q8_0,
                 GgmlDType::Q4K,
                 GgmlDType::Q5K,
+                GgmlDType::Q6K,
             ] {
                 // 70 tokens give one expert more than two 32-route tiles.
                 test_case_with(dtype, false, false, 70, false, true)?;

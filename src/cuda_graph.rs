@@ -31,6 +31,12 @@ use candle_core::cuda_backend::cudarc::driver::{CudaStream, capture_window, resu
 /// Layers recorded before a segment is launched.
 const LAYERS_PER_SEGMENT: usize = 4;
 
+/// Graph slots kept per step variant (see [`set_step_variant`]); a step has
+/// fewer segments than this.
+const VARIANT_STRIDE: usize = 64;
+/// Most step variants with their own graphs.
+const MAX_VARIANTS: usize = 16;
+
 /// An instantiated graph. The driver does not synchronize graph objects;
 /// this one is only reached through `&mut DecodeGraph`.
 struct Exec(sys::CUgraphExec);
@@ -89,6 +95,8 @@ struct Active {
     segments: Vec<Option<Exec>>,
     /// Index of the segment being recorded.
     next: usize,
+    /// Which of the step's kernel sequences this step runs.
+    variant: usize,
     capturing: bool,
     stats: DecodeGraphStats,
     /// A segment's launches were recorded but could not be run.
@@ -196,7 +204,13 @@ fn launch_segment(active: &mut Active) -> Result<()> {
     let graph = unsafe { result::stream::end_capture(cu_stream) }
         .context("CUDA graph capture was invalidated")?;
     let graph = Captured(graph);
-    let index = active.next;
+    // Each variant keeps its own graphs, so a model that cycles through a
+    // few kernel sequences reuses one instead of instantiating each time.
+    let index = if active.next < VARIANT_STRIDE {
+        active.variant * VARIANT_STRIDE + active.next
+    } else {
+        MAX_VARIANTS * VARIANT_STRIDE + active.next
+    };
     active.next += 1;
     if graph.0.is_null() {
         return Ok(());
@@ -240,6 +254,20 @@ fn launch_segment(active: &mut Active) -> Result<()> {
     active.stats.segments += 1;
     active.stats.submit_ns += started.elapsed().as_nanos() as u64;
     Ok(())
+}
+
+/// Name the kernel sequence of the decode step being recorded on this thread.
+///
+/// A step's launches may differ from the previous step's in a way the
+/// architecture can predict (Qwen4 pools indexer keys on every fourth token).
+/// Steps with the same `variant` reuse that variant's graphs. Call before the
+/// step's first layer boundary; without a step being recorded this does nothing.
+pub(crate) fn set_step_variant(variant: usize) {
+    ACTIVE.with(|active| {
+        if let Some(active) = active.borrow_mut().as_mut() {
+            active.variant = variant % MAX_VARIANTS;
+        }
+    });
 }
 
 /// Called by an architecture before each layer of a decode step. When a step
@@ -354,6 +382,7 @@ impl DecodeGraph {
                 stream: Arc::clone(stream),
                 segments: std::mem::take(&mut self.segments),
                 next: 0,
+                variant: 0,
                 capturing: true,
                 stats: DecodeGraphStats::default(),
                 failure: None,
