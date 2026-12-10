@@ -163,7 +163,8 @@ impl ToolConstraint {
         if format == ToolFormat::Inkling {
             return inkling_grammar(&tools, options);
         }
-        let mut grammar = String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]*/\n");
+        let mut grammar =
+            String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]{0,16}/\n");
         grammar.push_str(&excluding_terminal(
             "TEXT",
             &[
@@ -241,15 +242,10 @@ impl ToolConstraint {
         let rest = format!("({prose_items})* {end}");
         if let Some(close) = implicit_reasoning {
             grammar.push_str(&excluding_terminal("INITIAL_REASONING", &[close]));
-            let unfinished = if matches!(
-                options.tool_choice,
-                ChatTemplateToolChoice::Required | ChatTemplateToolChoice::Named(_)
-            ) {
-                ""
-            } else {
-                "INITIAL_REASONING | "
-            };
-            grammar.push_str(&format!("initial_closed[lazy]: INITIAL_REASONING {}\nstart: {unfinished}initial_closed rest\nrest: {rest}\n", literal(close)?));
+            grammar.push_str(&format!(
+                "initial_closed[lazy]: INITIAL_REASONING {}\nstart: initial_closed rest\nrest: {rest}\n",
+                literal(close)?
+            ));
         } else {
             grammar.push_str(&format!("start: {rest}\n"));
         }
@@ -359,7 +355,6 @@ fn native_grammar(
     } else {
         grammar.push_str(&excluding_terminal("RAW_NATIVE", &reserved));
     }
-    grammar.push_str("JSON_STRING: /\"(?:[^\"\\\\\\x00-\\x1f<]|\\\\(?:[\"\\\\\\/bfnrt]|u[0-9a-fA-F]{4}))*\"/\nJSON_NUMBER: /-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/\njson_value: JSON_STRING | JSON_NUMBER | \"true\" | \"false\" | \"null\" | json_object | json_array\njson_object: \"{\" WS (JSON_STRING WS \":\" WS json_value (WS \",\" WS JSON_STRING WS \":\" WS json_value)*)? WS \"}\"\njson_array: \"[\" WS (json_value (WS \",\" WS json_value)*)? WS \"]\"\n");
     let mut calls = Vec::new();
     for (index, tool) in tools.iter().enumerate() {
         anyhow::ensure!(
@@ -372,7 +367,8 @@ fn native_grammar(
             .and_then(Value::as_array)
             .map(|values| values.iter().filter_map(Value::as_str).collect::<Vec<_>>())
             .unwrap_or_default();
-        let mut params = Vec::new();
+        let mut req_params = Vec::new();
+        let mut opt_params = Vec::new();
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
             for (param_index, (key, value)) in properties.iter().enumerate() {
                 anyhow::ensure!(
@@ -382,11 +378,11 @@ fn native_grammar(
                     "tool parameter cannot enter native syntax"
                 );
                 let id = format!("param_{index}_{param_index}");
-                params.push(if required.contains(&key.as_str()) {
-                    id.clone()
+                if required.contains(&key.as_str()) {
+                    req_params.push(id.clone());
                 } else {
-                    format!("{id}?")
-                });
+                    opt_params.push(format!("{id}?"));
+                }
                 let string = value.get("type").is_some_and(|ty| ty == "string");
                 let value_id = format!("VALUE_{index}_{param_index}");
                 if string {
@@ -424,31 +420,39 @@ fn native_grammar(
                         ToolFormat::Atem => "</atem:parameter>",
                         ToolFormat::Json | ToolFormat::Inkling => unreachable!(),
                     };
-                    let tail = format!("{id}_tail");
-                    let ws = if format == ToolFormat::Qwen { "WS" } else { "" };
-                    grammar.push_str(&format!("{tail}[lazy]: {body} {ws} {}\n", literal(close)?));
-                    match format {
-                        ToolFormat::Qwen => grammar.push_str(&format!(
-                            "{id}: {} WS {tail} WS\n",
-                            literal(&format!("<parameter={key}>"))?
-                        )),
-                        ToolFormat::Glm => grammar.push_str(&format!(
-                            "{id}: \"<arg_key>\" {} \"</arg_key>\" \"<arg_value>\" {tail}\n",
-                            literal(key)?
-                        )),
-                        ToolFormat::DeepSeek | ToolFormat::DeepSeekV41 => {
-                            grammar.push_str(&format!(
+                    let exact_string = value.get("const").is_some() || value.get("enum").is_some();
+                    if format == ToolFormat::Qwen && exact_string {
+                        grammar.push_str(&format!(
+                            "{id}: {} ({body} | \"\\n\" {body} \"\\n\" | \"\\r\\n\" {body} \"\\r\\n\") {} WS\n",
+                            literal(&format!("<parameter={key}>"))?,
+                            literal(close)?
+                        ));
+                    } else {
+                        let tail = format!("{id}_tail");
+                        grammar.push_str(&format!("{tail}[lazy]: {body} {}\n", literal(close)?));
+                        match format {
+                            ToolFormat::Qwen => grammar.push_str(&format!(
                                 "{id}: {} {tail} WS\n",
-                                literal(&format!(
-                                    "<｜DSML｜{dsml_space}parameter name=\"{key}\" string=\"true\">"
-                                ))?
-                            ))
+                                literal(&format!("<parameter={key}>"))?
+                            )),
+                            ToolFormat::Glm => grammar.push_str(&format!(
+                                "{id}: \"<arg_key>\" {} \"</arg_key>\" \"<arg_value>\" {tail}\n",
+                                literal(key)?
+                            )),
+                            ToolFormat::DeepSeek | ToolFormat::DeepSeekV41 => {
+                                grammar.push_str(&format!(
+                                    "{id}: {} {tail} WS\n",
+                                    literal(&format!(
+                                        "<｜DSML｜{dsml_space}parameter name=\"{key}\" string=\"true\">"
+                                    ))?
+                                ))
+                            }
+                            ToolFormat::Atem => grammar.push_str(&format!(
+                                "{id}: {} {tail} WS\n",
+                                literal(&format!("<atem:parameter name=\"{key}\">"))?
+                            )),
+                            ToolFormat::Json | ToolFormat::Inkling => unreachable!(),
                         }
-                        ToolFormat::Atem => grammar.push_str(&format!(
-                            "{id}: {} {tail} WS\n",
-                            literal(&format!("<atem:parameter name=\"{key}\">"))?
-                        )),
-                        ToolFormat::Json | ToolFormat::Inkling => unreachable!(),
                     }
                     continue;
                 }
@@ -461,7 +465,20 @@ fn native_grammar(
                 }
             }
         }
-        let parameters = params.join(" ");
+        let req_part = match req_params.as_slice() {
+            [a, b] => format!("({a} {b} | {b} {a})"),
+            [a, b, c] => format!(
+                "({a} {b} {c} | {a} {c} {b} | {b} {a} {c} | {b} {c} {a} | {c} {a} {b} | {c} {b} {a})"
+            ),
+            _ => req_params.join(" "),
+        };
+        let opt_part = opt_params.join(" ");
+        let parameters = match (req_part.is_empty(), opt_part.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => req_part,
+            (true, false) => opt_part,
+            (false, false) => format!("{req_part} {opt_part}"),
+        };
         let id = format!("native_{index}");
         calls.push(id.clone());
         match format {
@@ -515,7 +532,7 @@ fn native_grammar(
 /// Muse addresses each message before its body. Reasoning and commentary can
 /// contain tool examples; only an addressed tool message enters the call grammar.
 fn atem_grammar(tools: &[&ChatTemplateTool], options: &ChatTemplateOptions) -> Result<String> {
-    let mut grammar = String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]*/\n");
+    let mut grammar = String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]{0,16}/\n");
     grammar.push_str(&native_grammar(ToolFormat::Atem, tools, false)?);
     grammar.push_str(&excluding_terminal(
         "MUSE_BODY",
@@ -558,7 +575,7 @@ fn inkling_grammar(tools: &[&ChatTemplateTool], options: &ChatTemplateOptions) -
         INKLING_CONTENT_INVOKE_TOOL_JSON, INKLING_CONTENT_TEXT, INKLING_CONTENT_THINKING,
         INKLING_END_MESSAGE, INKLING_MESSAGE_MODEL,
     };
-    let mut grammar = String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]*/\n");
+    let mut grammar = String::from("%llguidance {\"no_forcing\":true}\nWS: /[ \\t\\r\\n]{0,16}/\n");
     grammar.push_str(&excluding_terminal("INK_BODY", &[INKLING_END_MESSAGE]));
     grammar.push_str(&format!(
         "ink_thought: {} ink_tail\nink_text: {} ink_tail\nink_tail[lazy]: INK_BODY {}\n",
@@ -608,13 +625,61 @@ fn inkling_grammar(tools: &[&ChatTemplateTool], options: &ChatTemplateOptions) -
     Ok(grammar)
 }
 
+fn order_required_properties_first(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let required: Vec<String> = match obj.get("required").and_then(Value::as_array) {
+        Some(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        None => return,
+    };
+    if required.is_empty() {
+        return;
+    }
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    let required_set: std::collections::HashSet<&str> =
+        required.iter().map(String::as_str).collect();
+    let mut seen_optional = false;
+    let needs_reorder = props.keys().any(|key| {
+        if required_set.contains(key.as_str()) {
+            seen_optional
+        } else {
+            seen_optional = true;
+            false
+        }
+    });
+    if !needs_reorder {
+        return;
+    }
+    let mut reordered = serde_json::Map::with_capacity(props.len());
+    for (key, value) in props {
+        if required_set.contains(key.as_str()) {
+            reordered.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in props {
+        if !required_set.contains(key.as_str()) {
+            reordered.insert(key.clone(), value.clone());
+        }
+    }
+    obj.insert("properties".to_owned(), Value::Object(reordered));
+}
+
 fn parameter_schema(tool: &ChatTemplateTool) -> Result<Value> {
-    Ok(tool
+    let mut schema = tool
         .parameters_json
         .as_deref()
         .map(serde_json::from_str::<Value>)
         .transpose()?
-        .unwrap_or_else(|| json!({"type":"object"})))
+        .unwrap_or_else(|| json!({"type":"object"}));
+    order_required_properties_first(&mut schema);
+    Ok(schema)
 }
 
 /// Largest length bound the lexer is asked to count.
@@ -1061,5 +1126,308 @@ mod inkling_tests {
 
         assert!(!accepts(&grammar, &calls));
         assert!(accepts(&grammar, &format!("{thought}{}", call("Paris"))));
+    }
+}
+
+#[cfg(test)]
+mod schema_order_and_vision_tests {
+    use super::deepseek41_tests::accepts;
+    use super::*;
+    use crate::tokenizer::{ChatTemplateToolCall, GgufTokenizer};
+    use candle_core::quantized::gguf_file;
+    use std::collections::HashMap;
+
+    #[test]
+    fn alphabetically_sorted_required_i_does_not_lock_out_optional_actions() {
+        // Simulates an alphabetically sorted flat schema from an older coordinator:
+        // action, actions, clear, i, screenshot, url; required: ["action", "i"].
+        let schema_json = r#"{"type":"object","properties":{"action":{"type":"string"},"actions":{"type":"array"},"clear":{"type":"boolean"},"i":{"type":"string"},"screenshot":{"type":"boolean"},"url":{"type":"string"}},"required":["action","i"],"additionalProperties":false}"#;
+        let tool = ChatTemplateTool::new("browser").with_parameters_json(schema_json);
+        let options =
+            ChatTemplateOptions::new([tool]).with_tool_choice(ChatTemplateToolChoice::Required);
+
+        // Both native Qwen orderings (action then i, and i then action) accept trailing actions.
+        let qwen_grammar = ToolConstraint::grammar(ToolFormat::Qwen, &options, None).unwrap();
+        let action_first = "<tool_call>\n<function=browser>\n<parameter=action>\nbatch\n</parameter>\n<parameter=i>\nSelecting e2\n</parameter>\n<parameter=actions>\n[{\"action\":\"click\"}]\n</parameter>\n</function>\n</tool_call>";
+        let intent_first = "<tool_call>\n<function=browser>\n<parameter=i>\nSelecting e2\n</parameter>\n<parameter=action>\nbatch\n</parameter>\n<parameter=actions>\n[{\"action\":\"click\"}]\n</parameter>\n</function>\n</tool_call>";
+        let missing_intent = "<tool_call>\n<function=browser>\n<parameter=action>\nbatch\n</parameter>\n<parameter=actions>\n[{\"action\":\"click\"}]\n</parameter>\n</function>\n</tool_call>";
+        assert!(accepts(&qwen_grammar, action_first));
+        assert!(accepts(&qwen_grammar, intent_first));
+        assert!(!accepts(&qwen_grammar, missing_intent));
+
+        // JSON mode places required keys (`action`, `i`) before optional keys (`actions`, ...).
+        let json_grammar = ToolConstraint::grammar(ToolFormat::Json, &options, None).unwrap();
+        let json_call = r#"<tool_call>{"name":"browser","arguments":{"action":"batch","i":"Selecting e2","actions":[{"action":"click","x":1,"y":2}]}}</tool_call>"#;
+        assert!(accepts(&json_grammar, json_call));
+    }
+
+    #[test]
+    fn for_chat_keeps_qwen4_native_constraint_with_image_marker() {
+        let vocab = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "hello",
+            "world",
+            " ",
+        ];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String((*t).to_string()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
+
+        let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
+        let tool = ChatTemplateTool::new("browser").with_parameters_json(
+            r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"],"additionalProperties":false}"#,
+        );
+        let marker = "\u{FFFC}";
+        let messages = [
+            ChatTemplateMessage::new("user", "Inspect page"),
+            ChatTemplateMessage::new("assistant", "").with_tool_calls([ChatTemplateToolCall::new(
+                "browser",
+                r#"{"action":"screenshot"}"#,
+            )
+            .with_id("c1")]),
+            ChatTemplateMessage::new("tool", format!("Screenshot\n{marker}"))
+                .with_tool_call_id("c1")
+                .with_name("browser"),
+        ];
+        let options = ChatTemplateOptions::new([tool]).with_image_marker(marker);
+        assert_eq!(
+            tok.selected_tool_format(&messages, &options),
+            ToolFormat::Qwen
+        );
+        assert!(ToolConstraint::for_chat(&tok, &messages, &options).is_ok());
+
+        // Also check grammar directly corresponds to ToolFormat::Qwen (accepts XML, rejects JSON).
+        let grammar = ToolConstraint::grammar(
+            tok.selected_tool_format(&messages, &options),
+            &options,
+            Some("</think>"),
+        )
+        .unwrap();
+        assert!(accepts(
+            &grammar,
+            "</think><tool_call>\n<function=browser>\n<parameter=action>\nscreenshot\n</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(!accepts(
+            &grammar,
+            "</think><tool_call>{\"name\":\"browser\",\"arguments\":{\"action\":\"screenshot\"}}</tool_call>"
+        ));
+    }
+
+    #[test]
+    fn qwen_enum_framing_is_symmetric_and_ws_is_bounded() {
+        let browser = ChatTemplateTool::new("browser").with_parameters_json(
+            r##"{"type":"object","properties":{"i":{"type":"string"},"action":{"type":"string","enum":["click","batch"]},"actions":{"type":"array"}},"required":["i","action"],"additionalProperties":false}"##,
+        );
+        let options =
+            ChatTemplateOptions::new([browser]).with_tool_choice(ChatTemplateToolChoice::Required);
+        let grammar = ToolConstraint::grammar(ToolFormat::Qwen, &options, None).unwrap();
+
+        for action in ["batch", "\nbatch\n", "\r\nbatch\r\n"] {
+            let call = format!(
+                "<tool_call>\n<function=browser>\n<parameter=action>{action}</parameter>\n<parameter=i>\nPlaying move\n</parameter>\n<parameter=actions>\n[{{\"action\":\"click\",\"selector\":\"#board > div[data-i=\\\"58\\\"]\"}},{{\"action\":\"eval\",\"script\":\"(() => (1 >> 0) && 1 < 2)()\"}}]\n</parameter>\n</function>\n</tool_call>"
+            );
+            assert!(accepts(&grammar, &call), "should accept action={action:?}");
+        }
+        for bad_action in ["\nbatch", "batch\n", "\n\nbatch\n", " batch "] {
+            let call = format!(
+                "<tool_call>\n<function=browser>\n<parameter=action>{bad_action}</parameter>\n<parameter=i>\nPlaying move\n</parameter>\n</function>\n</tool_call>"
+            );
+            assert!(
+                !accepts(&grammar, &call),
+                "should reject asymmetric/whitespace action={bad_action:?}"
+            );
+        }
+
+        // Structural whitespace is bounded to at most 16 bytes.
+        let excess_ws = format!(
+            "<tool_call>{}<function=browser>\n<parameter=action>\nbatch\n</parameter>\n<parameter=i>\nPlaying move\n</parameter>\n</function>\n</tool_call>",
+            "\n".repeat(20)
+        );
+        assert!(!accepts(&grammar, &excess_ws));
+
+        // Bounded RAW_NATIVE strings reject excess outer whitespace.
+        let svc = ChatTemplateTool::new("svc").with_parameters_json(
+            r#"{"type":"object","properties":{"name":{"type":"string","maxLength":8}},"required":["name"],"additionalProperties":false}"#,
+        );
+        let svc_grammar = ToolConstraint::grammar(
+            ToolFormat::Qwen,
+            &ChatTemplateOptions::new([svc]).with_tool_choice(ChatTemplateToolChoice::Required),
+            None,
+        )
+        .unwrap();
+        assert!(accepts(
+            &svc_grammar,
+            "<tool_call>\n<function=svc>\n<parameter=name>\nweb-8123\n</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(accepts(
+            &svc_grammar,
+            "<tool_call>\n<function=svc>\n<parameter=name>web-8123</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(!accepts(
+            &svc_grammar,
+            "<tool_call>\n<function=svc>\n<parameter=name>   web-8123   </parameter>\n</function>\n</tool_call>"
+        ));
+    }
+
+    #[test]
+    fn implicit_reasoning_forbids_eos_before_closing_tag_for_auto_tools() -> Result<()> {
+        let tool = ChatTemplateTool::new("lookup").with_parameters_json(
+            r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}"#,
+        );
+        let options = ChatTemplateOptions::new([tool]);
+
+        for (format, close, call) in [
+            (
+                ToolFormat::Qwen,
+                "</think>",
+                "<tool_call>\n<function=lookup>\n<parameter=q>\nhi\n</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                ToolFormat::Json,
+                "<channel|>",
+                r#"<tool_call>{"name":"lookup","arguments":{"q":"hi"}}</tool_call>"#,
+            ),
+        ] {
+            let grammar = ToolConstraint::grammar(format, &options, Some(close))?;
+            assert!(
+                !accepts(&grammar, ""),
+                "empty unclosed reasoning must reject EOS for {format:?}"
+            );
+            assert!(
+                !accepts(&grammar, "still planning </div>"),
+                "unclosed reasoning must reject EOS for {format:?}"
+            );
+            assert!(accepts(&grammar, &format!("{close}Direct answer.")));
+            assert!(accepts(&grammar, &format!("planning{close}Final answer.")));
+            assert!(accepts(&grammar, &format!("planning{close}{call}")));
+            assert!(accepts(&grammar, &format!("{close}{call}")));
+        }
+
+        // Verify the token-level mask for Qwen4's dual stop tokens (<|im_end|> and <|endoftext|>).
+        let vocab = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "plan",
+            "ok",
+        ];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String((*t).to_string()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
+        let tok = GgufTokenizer::from_metadata(&metadata)?;
+        let messages = [ChatTemplateMessage::new("user", "Build a game")];
+        let constraint = ToolConstraint::for_chat(&tok, &messages, &options)?
+            .context("expected Qwen4 tool constraint")?;
+        let mut matcher = constraint.matcher();
+
+        let endoftext = 1u32;
+        let im_end = 3u32;
+        let close_think = 5u32;
+        let plan = 8u32;
+        let ok = 9u32;
+
+        let initial_mask = mask(&mut matcher)?;
+        assert!(!initial_mask.is_allowed(im_end));
+        assert!(!initial_mask.is_allowed(endoftext));
+        assert!(initial_mask.is_allowed(plan));
+        assert!(initial_mask.is_allowed(close_think));
+
+        commit(&mut matcher, plan)?;
+        let mid_think_mask = mask(&mut matcher)?;
+        assert!(!mid_think_mask.is_allowed(im_end));
+        assert!(!mid_think_mask.is_allowed(endoftext));
+        assert!(mid_think_mask.is_allowed(close_think));
+
+        commit(&mut matcher, close_think)?;
+        commit(&mut matcher, ok)?;
+        let post_think_mask = mask(&mut matcher)?;
+        assert!(post_think_mask.is_allowed(im_end));
+        assert!(post_think_mask.is_allowed(endoftext));
+        Ok(())
     }
 }

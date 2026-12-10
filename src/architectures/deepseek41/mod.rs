@@ -924,6 +924,207 @@ impl DeepSeek41Stage {
         }
     }
 
+    /// Execute one decode token for `B` independently cached sessions, batching
+    /// Engram projections, Q/KV/O attention projections, MoE router/shared/routed
+    /// experts (`moe_tile`), and the output head across all `B` lanes while keeping
+    /// each session's `DeepSeek41Cache` and attention state strictly isolated.
+    fn run_decode_batch(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+    ) -> Result<Vec<Tensor>> {
+        let batch = tokens.len();
+        ensure!(
+            caches.len() == batch && positions.len() == batch,
+            "DeepSeek 4.1 decode batch length mismatch: tokens={batch}, caches={}, positions={}",
+            caches.len(),
+            positions.len()
+        );
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if batch == 1 {
+            let StageOutput::Logits(logits) = self.run(
+                StageInput::Tokens(tokens.to_vec()),
+                caches[0],
+                1,
+                positions[0],
+                true,
+            )?
+            else {
+                anyhow::bail!("DeepSeek 4.1 decode batch expected logits output");
+            };
+            return Ok(vec![logits]);
+        }
+        ensure!(
+            tokens.iter().all(|&t| t < 129280),
+            "invalid Maya token sequence in decode batch"
+        );
+        let mut candidates = Vec::with_capacity(batch);
+        for (lane, (slots, &pos)) in caches.iter().zip(positions.iter()).enumerate() {
+            ensure!(
+                slots.len() == 40 && slots[1..].iter().all(Option::is_none),
+                "Maya batch lane {lane} requires slot-zero model cache and 39 empty slots"
+            );
+            let candidate = match &slots[0] {
+                None => DeepSeek41Cache::default(),
+                Some(LayerCache::DeepSeek41(c)) => (**c).clone(),
+                _ => anyhow::bail!("Maya cache type mismatch"),
+            };
+            candidate.validate_position(pos, 1, self.context)?;
+            candidates.push(candidate);
+        }
+
+        let _coder_batch = CoderBatchScope::enter(self.coder);
+        let _packed_reuse = super::deepseek4_qmatmul::PackedReuse4Scope::enter(self.coder);
+        let grouped_iq1 = !self.coder && profile::grouped_iq1_effective();
+        #[cfg(target_os = "macos")]
+        let _native_prefill = prefill_mm::Scope::enter(
+            &self.device,
+            !self.coder && native_prefill_eligible(batch, grouped_iq1),
+        );
+        let tile_plan = profile::prefill_tile_plan(batch, 0, batch)?;
+        let mut experts = self
+            .expert_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Maya whole-forward mutex poisoned"))?;
+        let mut leases = MoeLeases::default();
+        let mut rows = Vec::with_capacity(batch);
+
+        let mut lane_hashes = Vec::with_capacity(batch);
+        for (lane, &token) in tokens.iter().enumerate() {
+            lane_hashes.push(
+                self.layout
+                    .hash(&candidates[lane].history, &[token as i32], None)?,
+            );
+        }
+
+        let result = (|| -> Result<Vec<Tensor>> {
+            for &token in tokens {
+                rows.push(TileRow::new(
+                    self.initial_residual(token as usize)?,
+                    initial_pre(&self.device)?,
+                )?);
+            }
+
+            for (l, layer) in self.layers.iter().enumerate() {
+                // 1. Batched Engram projection across all B lanes (if present on this layer).
+                if let Some(engram) = &layer.engram {
+                    let table_index = usize::from(l == 14);
+                    let mut flat = Vec::with_capacity(batch * 6144);
+                    for hash in &lane_hashes {
+                        let values = engram.table.read_rows(&hash.rows[0][table_index])?;
+                        flat.extend(values.into_iter().flatten());
+                    }
+                    let input = Tensor::from_vec(flat, (batch, 6144), &self.device)?;
+                    let kv_all = engram
+                        .kv
+                        .forward_prefill_matrix(&input)?
+                        .reshape((batch, 5, 5120))?;
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let kv = kv_all.narrow(0, r, 1)?.reshape((5, 5120))?;
+                        row.set_residual(math::engram_add(
+                            &row.residual,
+                            &kv,
+                            &engram.qnorm,
+                            &engram.knorm,
+                            RMS_EPS,
+                        )?)?;
+                    }
+                }
+
+                // 2. Attention prepare + batched Q/KV projections across all B lanes.
+                let mut attn_splits = Vec::with_capacity(batch);
+                let mut attn_inputs = Vec::with_capacity(batch);
+                for row in &rows {
+                    let split = retain_tile_hc(layer.attn_hc.split(&row.residual)?)?;
+                    let x = math::hc_collapse(&row.residual, &row.previous)?;
+                    let x = math::rms_norm(&x, &layer.attn_norm, RMS_EPS)?.reshape((1, 5120))?;
+                    attn_splits.push(split);
+                    attn_inputs.push(x);
+                }
+                let x_all = Tensor::cat(&attn_inputs, 0)?;
+                let qa_all = layer.attention.prepare_qa(&x_all)?;
+                let kv_all = layer.attention.prepare_kv(&x_all)?;
+                let q_all = layer.attention.prepare_q(&qa_all)?;
+
+                // 3. Per-lane attention against each lane's own DeepSeek41Cache.
+                let mut lows = Vec::with_capacity(batch);
+                for r in 0..batch {
+                    let low = layer.attention.attend_prepared(
+                        &x_all.narrow(0, r, 1)?,
+                        &qa_all.narrow(0, r, 1)?,
+                        &kv_all.narrow(0, r, 1)?,
+                        &q_all.narrow(0, r, 1)?,
+                        l,
+                        positions[r],
+                        &mut candidates[r],
+                        &mut rows[r].selection,
+                        true,
+                    )?;
+                    lows.push(low.reshape((1, 8192))?);
+                    rows[r].selection.retain_bounded()?;
+                }
+                let low_all = Tensor::cat(&lows, 0)?;
+
+                // 4. Batched attention output projection across all B lanes.
+                let out_all = layer.attention.project_output(&low_all)?;
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let out = out_all.narrow(0, r, 1)?.reshape(5120)?;
+                    row.set_residual(math::hc_expand(&out, &row.residual, &attn_splits[r])?)?;
+                    row.set_ffn(layer.ffn_hc.split(&row.residual)?)?;
+                    let x = math::hc_collapse(&row.residual, attn_splits[r].pre())?;
+                    row.set_input(
+                        math::rms_norm(&x, &layer.ffn_norm, RMS_EPS)?.reshape((1, 5120))?,
+                    )?;
+                }
+                drop(attn_splits);
+
+                // 5. Batched MoE (router + shared expert + grouped routed experts) across all B lanes.
+                layer.moe_tile(
+                    &mut rows,
+                    l,
+                    &self.device,
+                    &mut experts,
+                    &mut leases,
+                    grouped_iq1,
+                    tile_plan,
+                )?;
+            }
+
+            // 6. Batched output head across all B lanes.
+            let mut norm_rows = Vec::with_capacity(batch);
+            for row in &rows {
+                let x = math::hc_collapse(&row.residual, &row.previous)?;
+                norm_rows.push(math::rms_norm(&x, &self.output_norm, RMS_EPS)?.reshape((1, 5120))?);
+            }
+            let norm_all = Tensor::cat(&norm_rows, 0)?;
+            let logits_all = self.output.forward(&norm_all)?;
+            let mut per_lane = Vec::with_capacity(batch);
+            for r in 0..batch {
+                per_lane.push(logits_all.narrow(0, r, 1)?.reshape(129280)?.contiguous()?);
+            }
+            Ok(per_lane)
+        })();
+
+        // Always fence before lease release, including failures.
+        let fence = self.device.synchronize();
+        profile::publish_cache(|| experts.stats());
+        drop(leases);
+        drop(rows);
+        fence.context("Maya decode batch GPU fence")?;
+        let outputs = result?;
+
+        for (lane, (mut candidate, hash)) in candidates.into_iter().zip(lane_hashes).enumerate() {
+            candidate.history = hash.next_history;
+            candidate.position = positions[lane] + 1;
+            candidate.validate_frontier()?;
+            caches[lane][0] = Some(LayerCache::DeepSeek41(Box::new(candidate)));
+        }
+        Ok(outputs)
+    }
+
     fn run(
         &self,
         input: StageInput,
@@ -2315,6 +2516,21 @@ impl ModelArchitecture for DeepSeek41Stage {
         start_pos: usize,
     ) -> Result<StageOutput> {
         self.run(input, cache, seq_len, start_pos, false)
+    }
+    fn supports_decode_batch(&self) -> bool {
+        true
+    }
+    fn decode_batch_uses_packed_cache(&self) -> bool {
+        false
+    }
+    fn forward_decode_batch(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        _batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+    ) -> Result<Vec<Tensor>> {
+        self.run_decode_batch(tokens, caches, positions)
     }
     fn family(&self) -> &str {
         "deepseek41"

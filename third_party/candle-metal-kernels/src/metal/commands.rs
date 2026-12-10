@@ -22,6 +22,50 @@ static TIMING_ZERO_TIMESTAMP_BUFFERS: AtomicU64 = AtomicU64::new(0);
 static TIMING_INVALID_TIMESTAMP_BUFFERS: AtomicU64 = AtomicU64::new(0);
 static TIMING_GPU_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 
+static REGION_PROFILING_ENABLED: AtomicBool = AtomicBool::new(false);
+static PENDING_REGION_MARK: Mutex<Option<&'static str>> = Mutex::new(None);
+static REGION_TOTALS: Mutex<Option<HashMap<&'static str, (u64, u64)>>> = Mutex::new(None);
+
+/// Enable or disable per-region GPU timestamp profiling on Metal.
+/// When disabled (the default), region marks are never queried.
+pub fn set_region_timing_enabled(enabled: bool) {
+    REGION_PROFILING_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
+            *pending = None;
+        }
+    }
+}
+
+/// Queue a region flush label for the next `command_encoder()` call.
+pub fn arm_region_flush(name: &'static str) {
+    if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
+        *pending = Some(name);
+    }
+}
+
+/// Clear accumulated per-region GPU timestamp totals.
+pub fn reset_region_timing() {
+    if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
+        *pending = None;
+    }
+    if let Ok(mut totals) = REGION_TOTALS.lock() {
+        if let Some(map) = totals.as_mut() {
+            map.clear();
+        }
+    }
+}
+
+/// Drain and return accumulated `(region_name, (total_gpu_ns, count))` rows.
+pub fn take_region_timing() -> Vec<(&'static str, (u64, u64))> {
+    if let Ok(mut totals) = REGION_TOTALS.lock() {
+        if let Some(map) = totals.as_mut() {
+            return map.drain().collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Process-global observation across all devices while enabled (disabled by default).
 ///
 /// Callers must serialize enable/reset/snapshot with GPU requests. Snapshots are
@@ -187,7 +231,7 @@ impl Drop for BlitCommandsGuard<'_> {
 
 struct EntryState {
     current: CommandBuffer,
-    in_flight: Vec<CommandBuffer>,
+    in_flight: Vec<(Option<&'static str>, CommandBuffer)>,
     current_encoder: Option<ComputeCommandEncoder>,
     buffers_since_wait: usize,
 }
@@ -251,6 +295,9 @@ impl Commands {
 
     #[inline]
     fn buffer_limit(&self, buffers_since_wait: usize) -> usize {
+        if REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
+            return usize::MAX;
+        }
         if let Some(limit) = self.compute_per_buffer_override {
             return limit;
         }
@@ -264,11 +311,22 @@ impl Commands {
 
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
         let mut state_guard = self.state.lock().unwrap();
+        if REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
+            let pending_region = PENDING_REGION_MARK.lock().ok().and_then(|mut g| g.take());
+            if let Some(region) = pending_region {
+                if state_guard.current_encoder.is_some()
+                    || self.compute_count.load(Ordering::Acquire) > 0
+                {
+                    self.commit_swap_locked(&mut state_guard, 0, Some(region))?;
+                }
+                return Ok(CommandsGuard { guard: state_guard });
+            }
+        }
         let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
         let flush = count >= self.buffer_limit(state_guard.buffers_since_wait);
 
         if flush {
-            self.commit_swap_locked(&mut state_guard, 1)?;
+            self.commit_swap_locked(&mut state_guard, 1, None)?;
         }
 
         if state_guard.current_encoder.is_none() {
@@ -300,7 +358,7 @@ impl Commands {
         let flush = count >= self.buffer_limit(state_guard.buffers_since_wait);
 
         if flush {
-            self.commit_swap_locked(&mut state_guard, 1)?;
+            self.commit_swap_locked(&mut state_guard, 1, None)?;
         }
 
         // End compute encoder before starting blit.
@@ -349,7 +407,7 @@ impl Commands {
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
         let to_wait = {
             let mut state = self.state.lock()?;
-            self.commit_swap_locked(&mut state, 0)?;
+            self.commit_swap_locked(&mut state, 0, None)?;
             state.buffers_since_wait = 0;
             std::mem::take(&mut state.in_flight)
         };
@@ -358,31 +416,50 @@ impl Commands {
         // older buffer in this snapshot. Completion does not imply success: an
         // earlier command buffer can fail while a later readback buffer completes.
         // Check every status before exposing GPU bytes to the CPU.
-        if let Some(last) = to_wait.last() {
+        if let Some((_, last)) = to_wait.last() {
             Self::ensure_completed(last)?;
         }
-        for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
+        for (_, cb) in &to_wait[..to_wait.len().saturating_sub(1)] {
             Self::ensure_completed(cb)?;
         }
 
         // Observe each buffer exactly once, only after the entire drain succeeds.
         // No timestamp queries while disabled or for pending/failed drains.
-        if TIMING_ENABLED.load(Ordering::Relaxed) {
-            for cb in &to_wait {
+        let timing_enabled = TIMING_ENABLED.load(Ordering::Relaxed);
+        let region_enabled = REGION_PROFILING_ENABLED.load(Ordering::Relaxed);
+        if timing_enabled || region_enabled {
+            let mut region_guard = if region_enabled {
+                Some(REGION_TOTALS.lock().unwrap())
+            } else {
+                None
+            };
+            let mut region_map = region_guard
+                .as_mut()
+                .map(|g| g.get_or_insert_with(HashMap::new));
+            for (region, cb) in &to_wait {
                 let raw = cb.as_ref();
                 let elapsed_ns = gpu_timestamp_elapsed_ns(raw.GPUStartTime(), raw.GPUEndTime());
-                saturating_add_timing(&TIMING_DRAINED_BUFFERS, 1);
-                match elapsed_ns {
-                    GpuTimestampElapsed::Valid(ns) => {
-                        saturating_add_timing(&TIMING_VALID_TIMESTAMP_BUFFERS, 1);
-                        saturating_add_timing(&TIMING_GPU_ELAPSED_NS, ns);
+                if timing_enabled {
+                    saturating_add_timing(&TIMING_DRAINED_BUFFERS, 1);
+                    match elapsed_ns {
+                        GpuTimestampElapsed::Valid(ns) => {
+                            saturating_add_timing(&TIMING_VALID_TIMESTAMP_BUFFERS, 1);
+                            saturating_add_timing(&TIMING_GPU_ELAPSED_NS, ns);
+                        }
+                        GpuTimestampElapsed::Zero => {
+                            saturating_add_timing(&TIMING_ZERO_TIMESTAMP_BUFFERS, 1);
+                        }
+                        GpuTimestampElapsed::Invalid => {
+                            saturating_add_timing(&TIMING_INVALID_TIMESTAMP_BUFFERS, 1);
+                        }
                     }
-                    GpuTimestampElapsed::Zero => {
-                        saturating_add_timing(&TIMING_ZERO_TIMESTAMP_BUFFERS, 1);
-                    }
-                    GpuTimestampElapsed::Invalid => {
-                        saturating_add_timing(&TIMING_INVALID_TIMESTAMP_BUFFERS, 1);
-                    }
+                }
+                if let (Some(map), Some(name), GpuTimestampElapsed::Valid(ns)) =
+                    (region_map.as_deref_mut(), *region, elapsed_ns)
+                {
+                    let entry = map.entry(name).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(ns);
+                    entry.1 = entry.1.saturating_add(1);
                 }
             }
         }
@@ -393,7 +470,7 @@ impl Commands {
     pub fn flush(&self) -> Result<(), MetalKernelError> {
         let mut state = self.state.lock()?;
         if self.compute_count.load(Ordering::Acquire) > 0 {
-            self.commit_swap_locked(&mut state, 0)?;
+            self.commit_swap_locked(&mut state, 0, None)?;
         }
         Ok(())
     }
@@ -402,6 +479,7 @@ impl Commands {
         &self,
         state: &mut EntryState,
         reset_to: usize,
+        region: Option<&'static str>,
     ) -> Result<(), MetalKernelError> {
         if let Some(enc) = state.current_encoder.take() {
             self.end_encoding(enc);
@@ -417,7 +495,7 @@ impl Commands {
         }
         let new_cb = create_command_buffer(&self.command_queue)?;
         let old_cb = std::mem::replace(&mut state.current, new_cb);
-        state.in_flight.push(old_cb);
+        state.in_flight.push((region, old_cb));
         state.buffers_since_wait = state.buffers_since_wait.saturating_add(1);
         self.compute_count.store(reset_to, Ordering::Release);
 

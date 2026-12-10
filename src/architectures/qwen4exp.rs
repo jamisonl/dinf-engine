@@ -41,6 +41,7 @@ use half::{bf16, f16};
 
 #[cfg(target_os = "macos")]
 use super::DeltaNetReplay;
+use super::SpeculativeBatchOutput;
 use super::activation::softplus;
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 use super::indexed_moe::{IndexedMoeMatMul, indexed_moe_available, weighted_route_sum};
@@ -260,6 +261,45 @@ impl Qwen4Linear {
         }
     }
 
+    /// Fused dense Q8_0 matvec + HC post-combine + optional `part_sq` on Metal (`T = 1..=16`).
+    #[cfg(target_os = "macos")]
+    fn try_forward_hc_combine(
+        &self,
+        x: &Tensor,
+        target: HcCombineTarget<'_>,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if !x.device().is_metal() || x.rank() != 2 {
+            return Ok(None);
+        }
+        let rows = x.dim(0)?;
+        if !(1..=16).contains(&rows) {
+            return Ok(None);
+        }
+        let Some((w, out_dim, in_dim)) = self.metal_q8_0_weights() else {
+            return Ok(None);
+        };
+        let (rt, hc, r_hid) = target.residual.dims3()?;
+        if rt != rows
+            || r_hid != out_dim
+            || !out_dim.is_multiple_of(4)
+            || !in_dim.is_multiple_of(32)
+            || (rows <= 8 && rows * hc > 128)
+        {
+            return Ok(None);
+        }
+        super::qwen4_metal::q8_0_mv_hc(
+            w,
+            x,
+            target.residual,
+            target.inject,
+            out_dim,
+            in_dim,
+            target.want_part_sq,
+        )
+        .map(Some)
+        .map_err(Into::into)
+    }
+
     #[cfg(target_os = "macos")]
     fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
         match self {
@@ -320,7 +360,7 @@ impl Qwen4Linear {
                 #[cfg(target_os = "macos")]
                 if x.device().is_metal() && x.rank() == 2 {
                     let rows = x.dim(0)?;
-                    if (2..=4).contains(&rows)
+                    if (1..=8).contains(&rows)
                         && let Some((w, out_dim, in_dim)) = q.q8_0_weights()
                     {
                         return super::qwen4_metal::q8_0_mv_multi(w, x, out_dim, in_dim)
@@ -350,7 +390,9 @@ impl Qwen4Linear {
                     x.to_dtype(DType::F32)?
                 };
                 let dims = x_f32.dims().to_vec();
-                let cols = *dims.last().context("Qwen4 projection input has no dimensions")?;
+                let cols = *dims
+                    .last()
+                    .context("Qwen4 projection input has no dimensions")?;
                 let rows = x_f32.elem_count() / cols.max(1);
                 let flat = x_f32.reshape((rows, cols))?;
                 let out = if rows <= super::qwen4_cuda::MATVEC_MAX_ROWS {
@@ -666,6 +708,31 @@ pub(super) fn resolve_axis_positions(
 
 // ── HyperConnections ────────────────────────────────────────────────────────
 
+/// Target HyperConnection residual + inject weights for fusing post-combine
+/// (and optional per-4-dim partial sum-of-squares) into a block's output projection.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(super) struct HcCombineTarget<'a> {
+    pub(super) residual: &'a Tensor,
+    pub(super) inject: &'a Tensor,
+    pub(super) want_part_sq: bool,
+}
+
+/// Output of a trunk block: either a standard `[T, hidden]` tensor or an already
+/// HC-combined `(new_res [T, hc, hidden], optional part_sq [T, hc, hidden/4])`.
+pub(super) enum BlockOrHcOut {
+    Dense(Tensor),
+    #[cfg(target_os = "macos")]
+    Combined(Tensor, Option<Tensor>),
+}
+
+/// Cached normalization state carried from a block's post-combine into the next `HcMixModule`.
+enum HcPreState {
+    Normed(Tensor, Option<Tensor>),
+    #[cfg(target_os = "macos")]
+    PartSq(Tensor),
+}
+
 enum HcDownProjection {
     Merged(Qwen4Linear),
     Separate {
@@ -742,6 +809,71 @@ impl HcMixModule {
         self.eps
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn can_fuse_from_part_sq(&self, t: usize) -> bool {
+        (1..=16).contains(&t)
+            && self.hc > 0
+            && self.hc <= 4
+            && self.hidden_dim.is_multiple_of(4)
+            && self.hc_low_rank > 0
+            && self.hc_low_rank <= 256
+            && self.hc_low_rank.is_multiple_of(4)
+            && self.up_proj.metal_bf16().is_some()
+            && match &self.down_proj {
+                HcDownProjection::Merged(proj) => proj.metal_bf16().is_some(),
+                HcDownProjection::Separate { down, inject: None } => down.metal_bf16().is_some(),
+                HcDownProjection::Separate {
+                    inject: Some(_), ..
+                } => false,
+            }
+    }
+
+    /// Mix unnormalized `res` (`[T, hc, hidden]`) using precomputed per-4-dim
+    /// `part_sq` (`[T, hc, hidden/4]`) from the previous block's fused output epilogue.
+    #[cfg(target_os = "macos")]
+    pub(super) fn try_forward_from_part_sq(
+        &self,
+        res: &Tensor,
+        part_sq: &Tensor,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        let (t, hc, hidden) = res.dims3()?;
+        if !res.device().is_metal()
+            || !self.can_fuse_from_part_sq(t)
+            || hc != self.hc
+            || hidden != self.hidden_dim
+        {
+            return Ok(None);
+        }
+        let Some(w_up) = self.up_proj.metal_bf16() else {
+            return Ok(None);
+        };
+        let (w_down, has_inject) = match &self.down_proj {
+            HcDownProjection::Merged(proj) => match proj.metal_bf16() {
+                Some(w) => (w, true),
+                None => return Ok(None),
+            },
+            HcDownProjection::Separate { down, inject: None } => match down.metal_bf16() {
+                Some(w) => (w, false),
+                None => return Ok(None),
+            },
+            HcDownProjection::Separate {
+                inject: Some(_), ..
+            } => return Ok(None),
+        };
+        super::qwen4_metal::hc_mix_from_part_sq_bf16(
+            w_down,
+            w_up,
+            res,
+            &self.norm,
+            part_sq,
+            self.hc_low_rank,
+            has_inject,
+            self.eps as f32,
+        )
+        .map(Some)
+        .map_err(Into::into)
+    }
+
     /// Mix already-normalized `xn` (`[T, hc, hidden]`) into `(mixed [T, hidden], inject Option<[T, hc]>)`.
     pub(super) fn forward_normed(&self, xn: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         self.forward_normed_half(xn, None)
@@ -784,6 +916,14 @@ impl HcMixModule {
         }
         let xn_flat = xn.reshape((t, hc * hidden))?;
         let inv_hc = 1.0 / (hc as f64);
+        #[cfg(target_os = "macos")]
+        let use_prefill_up_f16 = xn.device().is_metal()
+            && t > 8
+            && self.hc_low_rank > 0
+            && self.hc_low_rank.is_multiple_of(64)
+            && hidden.is_multiple_of(4)
+            && self.up_proj.metal_bf16().is_some()
+            && super::qwen4_metal::supports_hc_up_prefill(xn.device());
 
         let (lo_act, inject) = match &self.down_proj {
             HcDownProjection::Merged(proj) => {
@@ -803,12 +943,21 @@ impl HcMixModule {
                 } else {
                     let raw = Self::project_down(proj, &xn_flat, half)?;
                     if raw.device().is_metal() {
-                        let (lo_act, inject) = super::qwen4_metal::hc_scale_silu_split(
-                            &raw,
-                            self.hc_low_rank,
-                            hc,
-                            inv_hc as f32,
-                        )?;
+                        let (lo_act, inject) = if use_prefill_up_f16 {
+                            super::qwen4_metal::hc_scale_silu_split_f16(
+                                &raw,
+                                self.hc_low_rank,
+                                hc,
+                                inv_hc as f32,
+                            )?
+                        } else {
+                            super::qwen4_metal::hc_scale_silu_split(
+                                &raw,
+                                self.hc_low_rank,
+                                hc,
+                                inv_hc as f32,
+                            )?
+                        };
                         (lo_act, Some(inject))
                     } else {
                         let lo_inj = (raw * inv_hc)?;
@@ -844,7 +993,11 @@ impl HcMixModule {
                 } else {
                     let raw_lo = Self::project_down(down, &xn_flat, half)?;
                     if raw_lo.device().is_metal() {
-                        super::qwen4_metal::scale_silu(&raw_lo, inv_hc as f32)?
+                        if use_prefill_up_f16 {
+                            super::qwen4_metal::scale_silu_f16(&raw_lo, inv_hc as f32)?
+                        } else {
+                            super::qwen4_metal::scale_silu(&raw_lo, inv_hc as f32)?
+                        }
                     } else {
                         candle_nn::Activation::Silu.forward(&(raw_lo * inv_hc)?)?
                     }
@@ -863,6 +1016,16 @@ impl HcMixModule {
         };
 
         #[cfg(target_os = "macos")]
+        if use_prefill_up_f16
+            && lo_act.dtype() == DType::F16
+            && let Some(w_up) = self.up_proj.metal_bf16()
+            && let Some(mixed) =
+                super::qwen4_metal::hc_up_pre_gated_prefill_bf16(w_up, &lo_act, xn)?
+        {
+            return Ok((mixed, inject));
+        }
+
+        #[cfg(target_os = "macos")]
         if xn.device().is_metal()
             && (1..=8).contains(&t)
             && self.hc_low_rank <= 256
@@ -873,6 +1036,11 @@ impl HcMixModule {
             return Ok((mixed, inject));
         }
 
+        let lo_act = if lo_act.dtype() == DType::F32 {
+            lo_act
+        } else {
+            lo_act.to_dtype(DType::F32)?
+        };
         let gate = self.up_proj.forward(&lo_act)?.reshape((t, hc, hidden))?;
         #[cfg(target_os = "macos")]
         if xn.device().is_metal() {
@@ -940,8 +1108,7 @@ pub(super) fn hc_combine(residual: &Tensor, block_out: &Tensor, inject: &Tensor)
     }
     #[cfg(feature = "cuda")]
     if residual.device().is_cuda() {
-        let (res, _) =
-            super::qwen4_cuda::hc_norm(residual, Some((block_out, inject)), None, true)?;
+        let (res, _) = super::qwen4_cuda::hc_norm(residual, Some((block_out, inject)), None, true)?;
         return res.context("Qwen4 CUDA HC combine returned nothing");
     }
     let w = (candle_nn::ops::sigmoid(inject)? * 2.0)?.unsqueeze(2)?; // [T, hc, 1]
@@ -1585,8 +1752,10 @@ impl PleModule {
         prev_tokens: &mut Vec<u32>,
         conv_state: &mut Option<Tensor>,
         conv_owner: &mut Arc<()>,
-        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-        conv_retired: &mut Option<(Tensor, Arc<()>)>,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] conv_retired: &mut Option<(
+            Tensor,
+            Arc<()>,
+        )>,
         keep_rollback: bool,
     ) -> Result<(Tensor, Option<PleRollback>)> {
         let (t, hc, hidden) = res_hc.dims3()?;
@@ -1798,6 +1967,159 @@ impl PleModule {
         };
         Ok((out, rollback))
     }
+
+    fn forward_batch(
+        &self,
+        res_hc: &Tensor,
+        lane_tokens: &[&[u32]],
+        lane_states: &mut [&mut PleLayerState],
+        keep_rollback: bool,
+    ) -> Result<Tensor> {
+        let (total_t, hc, hidden) = res_hc.dims3()?;
+        let hc_dim = hc * hidden;
+        let device = res_hc.device();
+        anyhow::ensure!(
+            lane_tokens.len() == lane_states.len(),
+            "PLE batch lane count mismatch"
+        );
+        let expected_t: usize = lane_tokens.iter().map(|t| t.len()).sum();
+        anyhow::ensure!(
+            expected_t == total_t,
+            "PLE batch token count {expected_t} != total_t {total_t}"
+        );
+
+        let keep_prev = self.meta.ngram_size.saturating_sub(1);
+        let mut initial_prevs: Vec<Option<Vec<u32>>> = Vec::with_capacity(lane_tokens.len());
+        let mut all_row_indices: Vec<u32> = Vec::with_capacity(total_t * self.meta.ngram_size);
+        for (tokens, state) in lane_tokens.iter().zip(lane_states.iter_mut()) {
+            initial_prevs.push(keep_rollback.then(|| state.prev_tokens.clone()));
+            all_row_indices.extend(compute_ple_row_indices(
+                &state.prev_tokens,
+                tokens,
+                &self.meta,
+            ));
+            if keep_prev > 0 {
+                state.prev_tokens.extend_from_slice(tokens);
+                if state.prev_tokens.len() > keep_prev {
+                    let drop = state.prev_tokens.len() - keep_prev;
+                    state.prev_tokens.drain(0..drop);
+                }
+            }
+        }
+
+        let gathered = self.table.gather_rows(&all_row_indices, device)?;
+        let emb = gathered.reshape((total_t, self.meta.embed_dim()))?;
+
+        let key = grouped_rms_norm(
+            &self.ple_key.forward(&emb)?.reshape((total_t, hc, hidden))?,
+            &self.norm_key,
+            self.eps,
+        )?;
+        let value = self.ple_value.forward(&emb)?;
+        let query = grouped_rms_norm(res_hc, &self.norm_query, self.eps)?;
+
+        let s = ((&key * &query)?.sum_keepdim(2)? * (1.0 / (hidden as f64).sqrt()))?;
+        let mag = s.abs()?.clamp(1e-6f32, f32::INFINITY)?.sqrt()?;
+        let pos = s.gt(0.0f32)?.to_dtype(DType::F32)?;
+        let neg = s.lt(0.0f32)?.to_dtype(DType::F32)?;
+        let sgn = (pos - neg)?;
+        let gate = candle_nn::ops::sigmoid(&(&sgn * &mag)?)?;
+
+        #[cfg(target_os = "macos")]
+        let fused_gated = if device.is_metal() {
+            super::qwen4_metal::ple_gate_value(&value, &gate)?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fused_gated: Option<Tensor> = None;
+        let gated = match fused_gated {
+            Some(gated) => gated,
+            None => value.unsqueeze(1)?.broadcast_mul(&gate)?,
+        };
+        let normalized =
+            grouped_rms_norm(&gated, &self.norm_conv, self.eps)?.reshape((total_t, hc_dim))?;
+
+        let kern = self.meta.conv_kernel;
+        let dil = self.meta.ngram_size;
+        let hist = self.conv_hist_cols();
+        let mut conv_outs = Vec::with_capacity(lane_tokens.len());
+        let mut offset = 0usize;
+        for ((tokens, state), initial_prev) in lane_tokens
+            .iter()
+            .zip(lane_states.iter_mut())
+            .zip(initial_prevs)
+        {
+            let lane_t = tokens.len();
+            let lane_norm = normalized.narrow(0, offset, lane_t)?.contiguous()?;
+            offset += lane_t;
+
+            #[cfg(feature = "cuda")]
+            {
+                state.retired = None;
+            }
+            state.conv_owner = Arc::new(());
+
+            let conv_state = match state.conv_state.take() {
+                Some(s) => s,
+                None => exact_zero_f32((hc_dim, hist), device)?,
+            };
+
+            #[cfg(target_os = "macos")]
+            if !keep_rollback
+                && device.is_metal()
+                && let Some((conv_acc, new_state)) =
+                    super::qwen4_metal::ple_conv(&lane_norm, &conv_state, &self.conv1d_weight, dil)?
+            {
+                state.conv_state = Some(new_state);
+                state.rollback = None;
+                let conv_out = candle_nn::Activation::Silu
+                    .forward(&conv_acc)?
+                    .reshape((lane_t, hc, hidden))?;
+                conv_outs.push(conv_out);
+                continue;
+            }
+
+            let x_ct = lane_norm.transpose(0, 1)?.contiguous()?;
+            let initial_conv_state = keep_rollback.then(|| conv_state.clone());
+            let padded = Tensor::cat(&[&conv_state, &x_ct], 1)?;
+            let new_state = copy_persistent_tensor(&padded.narrow(1, lane_t, hist)?)?;
+            state.conv_state = Some(new_state);
+
+            let mut conv_acc: Option<Tensor> = None;
+            for k in 0..kern {
+                let shifted = padded.narrow(1, k * dil, lane_t)?;
+                let w_k = self.conv1d_weight.narrow(1, k, 1)?;
+                let term = shifted.broadcast_mul(&w_k)?;
+                conv_acc = Some(match conv_acc {
+                    Some(acc) => (acc + term)?,
+                    None => term,
+                });
+            }
+            let conv_out = candle_nn::Activation::Silu
+                .forward(&conv_acc.context("PLE conv kernel must be nonzero")?)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .reshape((lane_t, hc, hidden))?;
+            state.rollback = if keep_rollback {
+                Some(PleRollback {
+                    initial_prev_tokens: initial_prev.unwrap_or_default(),
+                    pass_tokens: tokens.to_vec(),
+                    initial_conv_state: initial_conv_state
+                        .context("missing PLE initial conv state")?,
+                    pass_conv_inputs: x_ct,
+                    keep_prev,
+                    hist,
+                })
+            } else {
+                None
+            };
+            conv_outs.push(conv_out);
+        }
+
+        let conv_out = Tensor::cat(&conv_outs, 0)?;
+        Ok(((res_hc + &gated)? + &conv_out)?)
+    }
 }
 
 struct PleRollback {
@@ -1983,14 +2305,34 @@ impl Qwen4DeltaNetBlock {
         })
     }
 
-    fn forward(
-        &self,
-        cur: &Tensor,
-        slot: &mut Qwen4DeltaNetLayerCache,
-        keep_speculative_snapshots: bool,
-    ) -> Result<Tensor> {
-        let (seq_len, _hidden) = cur.dims2()?;
+    fn project_inputs(&self, cur: &Tensor) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let (seq_len, hidden) = cur.dims2()?;
         let device = cur.device();
+        let _ = (seq_len, hidden);
+
+        #[cfg(target_os = "macos")]
+        if device.is_metal()
+            && (1..=16).contains(&seq_len)
+            && hidden.is_multiple_of(32)
+            && let (DeltaNetQkvGate::Merged(qkv_proj), DeltaNetBetaAlpha::Merged(ba_proj)) =
+                (&self.qkv_gate, &self.beta_alpha)
+            && let (Some((qkv_w, qkv_out, qkv_in)), Some(ba_w)) =
+                (qkv_proj.metal_q8_0_weights(), ba_proj.metal_bf16())
+            && qkv_in == hidden
+            && qkv_out == self.conv_dim + self.value_dim
+            && ba_w.dims2()? == (2 * self.num_v_heads, hidden)
+        {
+            return super::qwen4_metal::dn_proj_fused(
+                qkv_w,
+                ba_w,
+                cur,
+                self.conv_dim,
+                self.value_dim,
+                self.num_v_heads,
+                hidden,
+            )
+            .map_err(Into::into);
+        }
 
         #[cfg(feature = "cuda")]
         let fused_qkv_ba = if device.is_cuda()
@@ -2098,6 +2440,253 @@ impl Qwen4DeltaNetBlock {
                 (beta.forward(cur)?, alpha.forward(cur)?)
             }
         };
+
+        Ok((qkv_all, z_all, beta_all, alpha_all))
+    }
+
+    fn forward_hc(
+        &self,
+        cur: &Tensor,
+        slot: &mut Qwen4DeltaNetLayerCache,
+        keep_speculative_snapshots: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        let device = cur.device();
+        let (qkv_all, z_all, beta_all, alpha_all) = self.project_inputs(cur)?;
+        super::profiling::mark_region(device, "q4.dn.proj");
+        let (recurrent_output, output_gated) = self.scan_lane(
+            &qkv_all,
+            &z_all,
+            &beta_all,
+            &alpha_all,
+            slot,
+            keep_speculative_snapshots,
+        )?;
+        super::profiling::mark_region(device, "q4.dn.scan");
+        let out = self.project_output_hc(
+            &recurrent_output,
+            &z_all,
+            output_gated,
+            #[cfg(target_os = "macos")]
+            hc_target,
+        )?;
+        super::profiling::mark_region(device, "q4.dn.out");
+        Ok(out)
+    }
+
+    fn forward_batch_hc(
+        &self,
+        cur: &Tensor,
+        lane_rows: &[usize],
+        lane_slots: &mut [&mut Qwen4DeltaNetLayerCache],
+        keep_speculative_snapshots: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        anyhow::ensure!(
+            lane_rows.len() == lane_slots.len(),
+            "DeltaNet batch lane count mismatch"
+        );
+        let (qkv_all, z_all, beta_all, alpha_all) = self.project_inputs(cur)?;
+        #[cfg(target_os = "macos")]
+        if cur.device().is_metal()
+            && !keep_speculative_snapshots
+            && lane_rows.len() >= 2
+            && lane_rows.iter().all(|&r| r == 1)
+            && self.key_head_dim == 128
+            && self.value_head_dim == 128
+            && self.conv_kernel <= 8
+        {
+            let device = cur.device();
+            struct PreparedDnLane {
+                conv_state: Tensor,
+                rec_state: Tensor,
+                prev_owner: Option<Arc<()>>,
+                in_place_state: bool,
+                reuse_conv: Option<Tensor>,
+                recycled_conv: Option<Tensor>,
+            }
+            let mut prepared = Vec::with_capacity(lane_slots.len());
+            for slot in lane_slots.iter_mut() {
+                let (conv_state, rec_state, prev_owner) = match slot.cache.take() {
+                    Some(c) => (c.conv_state, c.recurrent_state, Some(c.state_owner)),
+                    None => (
+                        exact_zero_f32((self.conv_dim, self.conv_kernel), device)?,
+                        exact_zero_f32(
+                            (self.num_v_heads, self.key_head_dim, self.value_head_dim),
+                            device,
+                        )?,
+                        None,
+                    ),
+                };
+                let unique_owner = prev_owner
+                    .as_ref()
+                    .is_none_or(|owner| Arc::strong_count(owner) == 1);
+                let in_place_state = unique_owner;
+                let reuse_conv = if in_place_state {
+                    let scratch_conv = slot.scratch_conv.take();
+                    let _ = slot.scratch_rec.take();
+                    let scratch_unique = slot
+                        .scratch_owner
+                        .take()
+                        .is_some_and(|owner| Arc::strong_count(&owner) == 1);
+                    slot.initial_owner = None;
+                    if scratch_unique { scratch_conv } else { None }
+                } else {
+                    slot.scratch_conv = None;
+                    slot.scratch_rec = None;
+                    slot.scratch_owner = None;
+                    slot.initial_owner = None;
+                    None
+                };
+                let recycled_conv = in_place_state.then(|| conv_state.clone());
+                prepared.push(PreparedDnLane {
+                    conv_state,
+                    rec_state,
+                    prev_owner,
+                    in_place_state,
+                    reuse_conv,
+                    recycled_conv,
+                });
+            }
+            let lane_inputs: Vec<super::qwen35_deltanet_metal::DeltaNetBatchLane<'_>> = prepared
+                .iter()
+                .map(|p| super::qwen35_deltanet_metal::DeltaNetBatchLane {
+                    conv_state: &p.conv_state,
+                    rec_state: &p.rec_state,
+                    in_place_state: p.in_place_state,
+                    reuse_conv_state: p.reuse_conv.as_ref(),
+                })
+                .collect();
+            let (gated_all, out_states) = super::qwen35_deltanet_metal::decode_batch_128(
+                &qkv_all,
+                &z_all,
+                &alpha_all,
+                &beta_all,
+                &self.conv1d_weight,
+                &self.a_log,
+                &self.dt_bias,
+                &self.ssm_norm,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.conv_kernel,
+                self.eps as f32,
+                2,
+                &lane_inputs,
+            )?;
+            for ((slot, prep), (next_conv, next_rec)) in
+                lane_slots.iter_mut().zip(prepared).zip(out_states)
+            {
+                let conv_state = ensure_exact_persistent_f32(next_conv)?;
+                let rec_state = ensure_exact_persistent_f32(next_rec)?;
+                let state_owner = if prep.in_place_state {
+                    slot.initial_owner = None;
+                    slot.scratch_conv = prep.recycled_conv;
+                    slot.scratch_owner = Some(Arc::new(()));
+                    prep.prev_owner.unwrap_or_else(|| Arc::new(()))
+                } else {
+                    slot.initial_owner = None;
+                    Arc::new(())
+                };
+                slot.cache = Some(DeltaNetCache {
+                    conv_state,
+                    recurrent_state: rec_state,
+                    speculative_state: None,
+                    state_owner,
+                });
+            }
+            return self.project_output_hc(
+                &gated_all,
+                &z_all,
+                true,
+                #[cfg(target_os = "macos")]
+                hc_target,
+            );
+        }
+        let mut lane_outs = Vec::with_capacity(lane_rows.len());
+        let mut lane_gated = Vec::with_capacity(lane_rows.len());
+        let mut offset = 0usize;
+        for (&rows, slot) in lane_rows.iter().zip(lane_slots.iter_mut()) {
+            let qkv_l = qkv_all.narrow(0, offset, rows)?.contiguous()?;
+            let z_l = z_all.narrow(0, offset, rows)?.contiguous()?;
+            let beta_l = beta_all.narrow(0, offset, rows)?.contiguous()?;
+            let alpha_l = alpha_all.narrow(0, offset, rows)?.contiguous()?;
+            let (out, gated) = self.scan_lane(
+                &qkv_l,
+                &z_l,
+                &beta_l,
+                &alpha_l,
+                slot,
+                keep_speculative_snapshots,
+            )?;
+            lane_outs.push(out);
+            lane_gated.push((gated, z_l));
+            offset += rows;
+        }
+        let all_gated = lane_gated.iter().all(|(g, _)| *g);
+        let none_gated = lane_gated.iter().all(|(g, _)| !*g);
+        if all_gated {
+            let all_f16 = lane_outs.iter().all(|t| t.dtype() == DType::F16);
+            let reshaped = lane_outs
+                .into_iter()
+                .map(|t| {
+                    let rows = t.dim(0)?;
+                    let t = if all_f16 { t } else { t.to_dtype(DType::F32)? };
+                    t.reshape((rows, self.value_dim)).map_err(Into::into)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let combined = Tensor::cat(&reshaped, 0)?;
+            self.project_output_hc(
+                &combined,
+                &z_all,
+                true,
+                #[cfg(target_os = "macos")]
+                hc_target,
+            )
+        } else if none_gated {
+            let combined = Tensor::cat(&lane_outs, 0)?;
+            self.project_output_hc(
+                &combined,
+                &z_all,
+                false,
+                #[cfg(target_os = "macos")]
+                hc_target,
+            )
+        } else {
+            let mut gated_rows = Vec::with_capacity(lane_outs.len());
+            for (out, (is_gated, z_l)) in lane_outs.into_iter().zip(lane_gated) {
+                let seq_len = out.dim(0)?;
+                if is_gated {
+                    gated_rows.push(
+                        out.to_dtype(DType::F32)?
+                            .reshape((seq_len, self.value_dim))?,
+                    );
+                } else {
+                    gated_rows.push(self.gate_recurrent_output(&out, &z_l)?);
+                }
+            }
+            let combined = Tensor::cat(&gated_rows, 0)?;
+            #[cfg(target_os = "macos")]
+            if let Some(target) = hc_target
+                && let Some((new_res, psq)) =
+                    self.out_proj.try_forward_hc_combine(&combined, target)?
+            {
+                return Ok(BlockOrHcOut::Combined(new_res, psq));
+            }
+            Ok(BlockOrHcOut::Dense(self.out_proj.forward(&combined)?))
+        }
+    }
+
+    fn scan_lane(
+        &self,
+        qkv_all: &Tensor,
+        z_all: &Tensor,
+        beta_all: &Tensor,
+        alpha_all: &Tensor,
+        slot: &mut Qwen4DeltaNetLayerCache,
+        keep_speculative_snapshots: bool,
+    ) -> Result<(Tensor, bool)> {
+        let seq_len = qkv_all.dim(0)?;
+        let device = qkv_all.device();
 
         let (conv_state, rec_state, prev_owner) = match slot.cache.take() {
             Some(c) => (c.conv_state, c.recurrent_state, Some(c.state_owner)),
@@ -2437,7 +3026,7 @@ impl Qwen4DeltaNetBlock {
                                 initial_conv_state
                                     .as_ref()
                                     .context("missing DeltaNet initial conv state")?,
-                                &qkv_all,
+                                qkv_all,
                                 self.conv_kernel,
                             )?)?,
                             recurrent_state: copy_persistent_tensor(&recurrent_snaps)?,
@@ -2499,68 +3088,93 @@ impl Qwen4DeltaNetBlock {
             state_owner,
         });
 
+        Ok((recurrent_output, output_gated))
+    }
+
+    fn gate_recurrent_output(&self, recurrent_output: &Tensor, z_all: &Tensor) -> Result<Tensor> {
+        let seq_len = recurrent_output.dim(0)?;
+        let device = recurrent_output.device();
+        #[cfg(target_os = "macos")]
+        if device.is_metal() {
+            return super::qwen4_metal::head_rmsnorm_sigmoid_gate(
+                recurrent_output,
+                z_all,
+                &self.ssm_norm,
+                self.eps as f32,
+            )
+            .map_err(Into::into);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(feature = "cuda")]
+            if device.is_cuda()
+                && recurrent_output.dtype() == DType::F32
+                && z_all.dtype() == DType::F32
+            {
+                return super::qwen4_cuda::dn_gate(
+                    recurrent_output,
+                    z_all,
+                    &self.ssm_norm,
+                    self.eps as f32,
+                )
+                .map_err(Into::into);
+            }
+            let _ = device;
+        }
+        let normed = rms_norm_f32(recurrent_output, &self.ssm_norm, self.eps)?;
+        let z_3d = z_all.reshape((seq_len, self.num_v_heads, self.value_head_dim))?;
+        (&normed * &candle_nn::ops::sigmoid(&z_3d)?)?
+            .reshape((seq_len, self.value_dim))
+            .map_err(Into::into)
+    }
+
+    fn project_output_hc(
+        &self,
+        recurrent_output: &Tensor,
+        z_all: &Tensor,
+        output_gated: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        let seq_len = recurrent_output.dim(0)?;
+        let device = recurrent_output.device();
+        let _ = device;
         // Qwen4 GDN output gating: RMSNorm(y, ssm_norm) * sigmoid(z)
         if output_gated {
             #[cfg(target_os = "macos")]
             if device.is_metal() && recurrent_output.dtype() == DType::F16 {
                 let gated_3d = recurrent_output.reshape((1, seq_len, self.value_dim))?;
                 if let Some(out_3d) = self.out_proj.forward_half_input(&gated_3d)? {
-                    return out_3d.squeeze(0).map_err(Into::into);
+                    return Ok(BlockOrHcOut::Dense(out_3d.squeeze(0)?));
                 }
-                return self.out_proj.forward(
-                    &recurrent_output
-                        .to_dtype(DType::F32)?
-                        .reshape((seq_len, self.value_dim))?,
-                );
+                let gated_f32 = recurrent_output
+                    .to_dtype(DType::F32)?
+                    .reshape((seq_len, self.value_dim))?;
+                if let Some(target) = hc_target
+                    && let Some((new_res, psq)) =
+                        self.out_proj.try_forward_hc_combine(&gated_f32, target)?
+                {
+                    return Ok(BlockOrHcOut::Combined(new_res, psq));
+                }
+                return Ok(BlockOrHcOut::Dense(self.out_proj.forward(&gated_f32)?));
             }
             let gated = recurrent_output.reshape((seq_len, self.value_dim))?;
-            return self.out_proj.forward(&gated);
-        }
-        let gated = {
             #[cfg(target_os = "macos")]
-            if device.is_metal() {
-                super::qwen4_metal::head_rmsnorm_sigmoid_gate(
-                    &recurrent_output,
-                    &z_all,
-                    &self.ssm_norm,
-                    self.eps as f32,
-                )?
-            } else {
-                let normed = rms_norm_f32(&recurrent_output, &self.ssm_norm, self.eps)?;
-                let z_3d = z_all.reshape((seq_len, self.num_v_heads, self.value_head_dim))?;
-                (&normed * &candle_nn::ops::sigmoid(&z_3d)?)?.reshape((seq_len, self.value_dim))?
-            }
-            #[cfg(not(target_os = "macos"))]
+            if let Some(target) = hc_target
+                && let Some((new_res, psq)) =
+                    self.out_proj.try_forward_hc_combine(&gated, target)?
             {
-                #[cfg(feature = "cuda")]
-                let fused = if device.is_cuda()
-                    && recurrent_output.dtype() == DType::F32
-                    && z_all.dtype() == DType::F32
-                {
-                    Some(super::qwen4_cuda::dn_gate(
-                        &recurrent_output,
-                        &z_all,
-                        &self.ssm_norm,
-                        self.eps as f32,
-                    )?)
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "cuda"))]
-                let fused: Option<Tensor> = None;
-                match fused {
-                    Some(gated) => gated,
-                    None => {
-                        let normed = rms_norm_f32(&recurrent_output, &self.ssm_norm, self.eps)?;
-                        let z_3d =
-                            z_all.reshape((seq_len, self.num_v_heads, self.value_head_dim))?;
-                        (&normed * &candle_nn::ops::sigmoid(&z_3d)?)?
-                            .reshape((seq_len, self.value_dim))?
-                    }
-                }
+                return Ok(BlockOrHcOut::Combined(new_res, psq));
             }
-        };
-        self.out_proj.forward(&gated)
+            return Ok(BlockOrHcOut::Dense(self.out_proj.forward(&gated)?));
+        }
+        let gated = self.gate_recurrent_output(recurrent_output, z_all)?;
+        #[cfg(target_os = "macos")]
+        if let Some(target) = hc_target
+            && let Some((new_res, psq)) = self.out_proj.try_forward_hc_combine(&gated, target)?
+        {
+            return Ok(BlockOrHcOut::Combined(new_res, psq));
+        }
+        Ok(BlockOrHcOut::Dense(self.out_proj.forward(&gated)?))
     }
 }
 
@@ -2635,7 +3249,7 @@ impl PreallocatedPooledK {
         Tensor::zeros((capacity, idx_dim), DType::F16, device).map_err(Into::into)
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
     fn empty_f16(initial_pools: usize, idx_dim: usize, device: &Device) -> Result<Self> {
         let capacity = Self::next_capacity(0, initial_pools.max(1))?;
         let data = Self::allocate_f16_storage(capacity, idx_dim, device)?;
@@ -2648,7 +3262,7 @@ impl PreallocatedPooledK {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
     fn commit_one(&mut self) {
         self.len += 1;
         self.record_in_place_write(self.len);
@@ -2935,6 +3549,23 @@ impl std::iter::FromIterator<[u32; 3]> for SharedIdxPos {
     }
 }
 
+#[derive(Debug)]
+struct QsaTailBufOwner {
+    /// Earliest `kv.len` with a live incomplete `idx_tail_k` view into `idx_tail_buf` (`usize::MAX` if none).
+    min_pin: std::sync::atomic::AtomicUsize,
+    /// Highest `kv.len` written into `idx_tail_buf` (`0` if unshared/unused).
+    written_end: std::sync::atomic::AtomicUsize,
+}
+
+impl QsaTailBufOwner {
+    fn new() -> Self {
+        Self {
+            min_pin: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            written_end: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
 pub(super) struct QsaLayerCache {
     kv: PreallocatedKvCache,
     /// Per-layer indexer key pooling compression ratio (`0` when no indexer).
@@ -2945,8 +3576,8 @@ pub(super) struct QsaLayerCache {
     idx_pooled_k: Option<PreallocatedPooledK>,
     /// Preallocated `[kpool, idx_dim]` F16 backing storage for single-token decode tail updates.
     idx_tail_buf: Option<Tensor>,
-    /// Earliest `kv.len` with a live incomplete `idx_tail_k` view into `idx_tail_buf` (`usize::MAX` if none).
-    idx_tail_pin: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared COW ownership metadata for `idx_tail_buf` (`min_pin` and `written_end`).
+    idx_tail_owner: Arc<QsaTailBufOwner>,
     /// Per-token 3-axis M-RoPE positions for every cached key `0..len`.
     idx_pos: SharedIdxPos,
     /// Bounded speculative rollback backup for `idx_tail_k`.
@@ -2961,20 +3592,78 @@ impl QsaLayerCache {
         } else {
             usize::MAX
         };
-        if Arc::strong_count(&self.idx_tail_pin) <= 1 {
-            self.idx_tail_pin.store(tail_pin, Ordering::Release);
+        if Arc::strong_count(&self.idx_tail_owner) <= 1 {
+            self.idx_tail_owner
+                .min_pin
+                .store(tail_pin, Ordering::Release);
+            self.idx_tail_owner
+                .written_end
+                .store(self.kv.len, Ordering::Release);
         } else {
-            self.idx_tail_pin.fetch_min(tail_pin, Ordering::AcqRel);
+            self.idx_tail_owner
+                .min_pin
+                .fetch_min(tail_pin, Ordering::AcqRel);
+            self.idx_tail_owner
+                .written_end
+                .fetch_max(self.kv.len, Ordering::AcqRel);
         }
         Self {
             kv: self.kv.share_checkpoint(),
             kpool: self.kpool,
             idx_tail_k: self.idx_tail_k.clone(),
-            idx_pooled_k: self.idx_pooled_k.as_ref().map(PreallocatedPooledK::share_checkpoint),
+            idx_pooled_k: self
+                .idx_pooled_k
+                .as_ref()
+                .map(PreallocatedPooledK::share_checkpoint),
             idx_tail_buf: self.idx_tail_buf.clone(),
-            idx_tail_pin: Arc::clone(&self.idx_tail_pin),
+            idx_tail_owner: Arc::clone(&self.idx_tail_owner),
             idx_pos: self.idx_pos.checkpoint(),
             idx_rollback: None,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "macos", feature = "cuda", test)),
+        allow(dead_code)
+    )]
+    fn prepare_idx_tail_buf_for_append(&mut self, prev_len: usize, kpool: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let next_end = prev_len.saturating_add(1);
+        if Arc::strong_count(&self.idx_tail_owner) <= 1 {
+            self.idx_tail_owner
+                .min_pin
+                .store(usize::MAX, Ordering::Release);
+            self.idx_tail_owner
+                .written_end
+                .store(next_end, Ordering::Release);
+            return false;
+        }
+        let pin = self.idx_tail_owner.min_pin.load(Ordering::Acquire);
+        if pin != usize::MAX && (prev_len < pin || prev_len / kpool != pin / kpool) {
+            self.idx_tail_buf = None;
+            let owner = Arc::new(QsaTailBufOwner::new());
+            owner.written_end.store(next_end, Ordering::Release);
+            self.idx_tail_owner = owner;
+            return true;
+        }
+        let mut high = self.idx_tail_owner.written_end.load(Ordering::Acquire);
+        loop {
+            if high > prev_len {
+                self.idx_tail_buf = None;
+                let owner = Arc::new(QsaTailBufOwner::new());
+                owner.written_end.store(next_end, Ordering::Release);
+                self.idx_tail_owner = owner;
+                return true;
+            }
+            match self.idx_tail_owner.written_end.compare_exchange_weak(
+                high,
+                next_end,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(observed) => high = observed,
+            }
         }
     }
 
@@ -3006,7 +3695,7 @@ impl QsaLayerCache {
             idx_tail_k,
             idx_pooled_k,
             idx_tail_buf: None,
-            idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
             idx_pos: self.idx_pos.fork(),
             idx_rollback: None,
         })
@@ -3018,7 +3707,7 @@ impl QsaLayerCache {
             return Ok(());
         }
         self.idx_tail_buf = None;
-        self.idx_tail_pin = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        self.idx_tail_owner = Arc::new(QsaTailBufOwner::new());
         anyhow::ensure!(
             count < self.kv.len,
             "cannot discard all {} QSA KV tokens",
@@ -3138,6 +3827,11 @@ impl QsaLayerCache {
         {
             pooled.reset_protected_end_if_only(max_holders, protected_end / self.kpool);
         }
+        if Arc::strong_count(&self.idx_tail_owner) <= max_holders {
+            self.idx_tail_owner
+                .written_end
+                .store(protected_end, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Clear copy-on-write high-water mark when this cache is the unique owner,
@@ -3151,9 +3845,13 @@ impl QsaLayerCache {
         if let Some(pooled) = self.idx_pooled_k.as_mut() {
             pooled.reset_unique_owner();
         }
-        if Arc::strong_count(&self.idx_tail_pin) <= 1 {
-            self.idx_tail_pin
+        if Arc::strong_count(&self.idx_tail_owner) <= 1 {
+            self.idx_tail_owner
+                .min_pin
                 .store(usize::MAX, std::sync::atomic::Ordering::Release);
+            self.idx_tail_owner
+                .written_end
+                .store(0, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -3178,6 +3876,7 @@ impl QsaLayerCache {
         v: Tensor,
         idx_pooled_k: Option<Tensor>,
         idx_tail_k: Option<Tensor>,
+        mrope_positions: Option<&MropePositionIds>,
     ) -> Result<Self> {
         let kv = PreallocatedKvCache::from_f16(k, v)?;
         let len = kv.len;
@@ -3189,8 +3888,7 @@ impl QsaLayerCache {
             Some(t) if t.elem_count() > 0 => Some(copy_persistent_tensor(&t)?),
             _ => None,
         };
-        if kpool > 0 {
-            let expected_pools = len / kpool;
+        if let Some(expected_pools) = len.checked_div(kpool) {
             let actual_pools = idx_pooled_k.as_ref().map_or(0, PreallocatedPooledK::len);
             anyhow::ensure!(
                 actual_pools == expected_pools,
@@ -3207,19 +3905,29 @@ impl QsaLayerCache {
                 "QSA disk restore tail length {actual_rem} != expected {expected_rem}"
             );
         }
-        let idx_pos = (0..len)
-            .map(|p| {
-                let pos = u32::try_from(p).context("QSA disk restore position exceeds u32")?;
-                Ok([pos, pos, pos])
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let idx_pos = if let Some(mrope) = mrope_positions {
+            anyhow::ensure!(
+                mrope.len() >= len,
+                "QSA disk restore M-RoPE schedule length {} < len {len}",
+                mrope.len()
+            );
+            let [t, h, w] = mrope.axes();
+            (0..len).map(|p| [t[p], h[p], w[p]]).collect()
+        } else {
+            (0..len)
+                .map(|p| {
+                    let pos = u32::try_from(p).context("QSA disk restore position exceeds u32")?;
+                    Ok([pos, pos, pos])
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         Ok(Self {
             kv,
             kpool,
             idx_tail_k,
             idx_pooled_k,
             idx_tail_buf: None,
-            idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
             idx_pos: SharedIdxPos::from_vec(idx_pos),
             idx_rollback: None,
         })
@@ -3238,6 +3946,9 @@ pub(crate) enum Qwen4ExportedLayer {
     Qsa(Option<QsaExportedTensors>),
 }
 
+pub(crate) type Qwen4ExportedPle = Vec<Option<(Option<Tensor>, usize)>>;
+pub(crate) type Qwen4ExportedStageTensors = (usize, Vec<Qwen4ExportedLayer>, Qwen4ExportedPle);
+
 enum QsaQkvProj {
     Grouped(Qwen4Linear),
     Separate {
@@ -3253,7 +3964,7 @@ pub(super) struct QsaAttentionBlock {
     q_norm: Tensor,      // [head_dim] F32
     k_norm: Tensor,      // [head_dim] F32
     indexer: Option<QsaIndexer>,
-    rope: ImRopeConfig,
+    pub(super) rope: ImRopeConfig,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -3409,39 +4120,54 @@ impl QsaAttentionBlock {
         self.indexer.as_ref().map_or(0, |idx| idx.compress_ratio)
     }
 
-    pub(super) fn forward(
+    #[allow(clippy::type_complexity)]
+    fn project_qkv_and_indexer(
         &self,
         cur: &Tensor,
-        cache: &mut Option<QsaLayerCache>,
-        axis_positions: &[[u32; 3]],
-        cached_rope: Option<(&Tensor, &Tensor)>,
-        pool_rope: Option<(&Tensor, &Tensor)>,
-        keep_speculative_snapshots: bool,
-    ) -> Result<Tensor> {
-        let (seq_len, _hidden) = cur.dims2()?;
+        project_idx_k: bool,
+        project_idx_q: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>, Option<Tensor>)> {
+        let (seq_len, hidden) = cur.dims2()?;
         let device = cur.device();
-        let _ = pool_rope;
-
-        let prev_len = cache.as_ref().map_or(0, |c| c.kv.len);
-        let total_len = prev_len + seq_len;
-        let needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
-            let n_top_pools = idx.top_k / idx.compress_ratio;
-            let max_visible_pools = total_len / idx.compress_ratio;
-            max_visible_pools > n_top_pools
-        });
-        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-        let all_sparse = needs_sparse
-            && self.indexer.as_ref().is_some_and(|idx| {
-                let kpool = idx.compress_ratio;
-                let n_top_pools = idx.top_k / kpool;
-                prev_len > n_top_pools * kpool + kpool - 2
-            });
-
+        let _ = (seq_len, hidden, device);
         let q_out_dim = self.num_heads * 2 * self.head_dim;
         let kv_out_dim = self.num_kv_heads * self.head_dim;
+
+        #[cfg(target_os = "macos")]
+        if device.is_metal()
+            && (1..=16).contains(&seq_len)
+            && hidden.is_multiple_of(32)
+            && let QsaQkvProj::Grouped(proj) = &self.qkv_proj
+            && let Some((qkv_w, qkv_out, qkv_in)) = proj.metal_q8_0_weights()
+            && qkv_in == hidden
+            && qkv_out == q_out_dim + 2 * kv_out_dim
+        {
+            let ik_w = if project_idx_k {
+                self.indexer
+                    .as_ref()
+                    .and_then(|idx| idx.k_proj.metal_bf16())
+            } else {
+                None
+            };
+            let iq_w = if project_idx_q {
+                self.indexer
+                    .as_ref()
+                    .and_then(|idx| idx.q_proj.metal_bf16())
+            } else {
+                None
+            };
+            let need_ik = project_idx_k && self.indexer.is_some();
+            let need_iq = project_idx_q && self.indexer.is_some();
+            if (!need_ik || ik_w.is_some()) && (!need_iq || iq_w.is_some()) {
+                return super::qwen4_metal::qsa_proj_fused(
+                    qkv_w, ik_w, iq_w, cur, q_out_dim, kv_out_dim, hidden,
+                )
+                .map_err(Into::into);
+            }
+        }
         #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut pre_idx_q_f32: Option<Tensor> = None;
-        let (q_flat, k_flat, v_flat, pre_idx_k_f32) = match &self.qkv_proj {
+        let (q_flat, k_flat, v_flat, mut pre_idx_k_f32) = match &self.qkv_proj {
             QsaQkvProj::Grouped(proj) => {
                 // A prompt chunk projects straight into the three column groups.
                 #[cfg(target_os = "macos")]
@@ -3488,12 +4214,15 @@ impl QsaAttentionBlock {
                     && let (Some(qw), Some(kw), Some(vw)) =
                         (q.cuda_quant(), k.cuda_quant(), v.cuda_quant())
                 {
-                    let ikw = self
-                        .indexer
-                        .as_ref()
-                        .and_then(|idx| idx.k_proj.cuda_quant())
-                        .map(Arc::as_ref);
-                    let iqw = if all_sparse {
+                    let ikw = if project_idx_k {
+                        self.indexer
+                            .as_ref()
+                            .and_then(|idx| idx.k_proj.cuda_quant())
+                            .map(Arc::as_ref)
+                    } else {
+                        None
+                    };
+                    let iqw = if project_idx_q {
                         self.indexer
                             .as_ref()
                             .and_then(|idx| idx.q_proj.cuda_quant())
@@ -3515,6 +4244,203 @@ impl QsaAttentionBlock {
             }
         };
 
+        if let Some(idx) = &self.indexer {
+            if project_idx_k && pre_idx_k_f32.is_none() {
+                pre_idx_k_f32 = Some(idx.k_proj.forward(cur)?);
+            }
+            if project_idx_q && pre_idx_q_f32.is_none() {
+                pre_idx_q_f32 = Some(idx.q_proj.forward(cur)?);
+            }
+        }
+        Ok((q_flat, k_flat, v_flat, pre_idx_k_f32, pre_idx_q_f32))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_hc(
+        &self,
+        cur: &Tensor,
+        cache: &mut Option<QsaLayerCache>,
+        axis_positions: &[[u32; 3]],
+        cached_rope: Option<(&Tensor, &Tensor)>,
+        pool_rope: Option<(&Tensor, &Tensor)>,
+        keep_speculative_snapshots: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        let seq_len = cur.dim(0)?;
+        let prev_len = cache.as_ref().map_or(0, |c| c.kv.len);
+        let total_len = prev_len + seq_len;
+        let needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
+            let n_top_pools = idx.top_k / idx.compress_ratio;
+            let max_visible_pools = total_len / idx.compress_ratio;
+            max_visible_pools > n_top_pools
+        });
+        let all_sparse = needs_sparse
+            && self.indexer.as_ref().is_some_and(|idx| {
+                let kpool = idx.compress_ratio;
+                let n_top_pools = idx.top_k / kpool;
+                prev_len > n_top_pools * kpool + kpool - 2
+            });
+        let (q_flat, k_flat, v_flat, pre_idx_k_f32, pre_idx_q_f32) =
+            self.project_qkv_and_indexer(cur, true, all_sparse)?;
+        super::profiling::mark_region(cur.device(), "q4.qsa.proj");
+        let gated = self.attend_and_gate_lane(
+            cur,
+            &q_flat,
+            &k_flat,
+            &v_flat,
+            pre_idx_k_f32,
+            pre_idx_q_f32,
+            cache,
+            axis_positions,
+            cached_rope,
+            pool_rope,
+            keep_speculative_snapshots,
+        )?;
+        super::profiling::mark_region(cur.device(), "q4.qsa.attn");
+        #[cfg(target_os = "macos")]
+        if let Some(target) = hc_target
+            && let Some((new_res, psq)) = self.o_proj.try_forward_hc_combine(&gated, target)?
+        {
+            super::profiling::mark_region(cur.device(), "q4.qsa.out");
+            return Ok(BlockOrHcOut::Combined(new_res, psq));
+        }
+        let out = self.o_proj.forward(&gated)?;
+        super::profiling::mark_region(cur.device(), "q4.qsa.out");
+        Ok(BlockOrHcOut::Dense(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_batch_hc(
+        &self,
+        cur: &Tensor,
+        lane_rows: &[usize],
+        lane_caches: &mut [&mut Option<QsaLayerCache>],
+        lane_positions: &[&[[u32; 3]]],
+        all_rope: (&Tensor, &Tensor),
+        keep_speculative_snapshots: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        anyhow::ensure!(
+            lane_rows.len() == lane_caches.len() && lane_rows.len() == lane_positions.len(),
+            "QSA batch lane count mismatch"
+        );
+        let any_needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
+            let n_top_pools = idx.top_k / idx.compress_ratio;
+            lane_rows
+                .iter()
+                .zip(lane_caches.iter())
+                .any(|(&rows, cache)| {
+                    let total_len = cache.as_ref().map_or(0, |c| c.kv.len) + rows;
+                    total_len / idx.compress_ratio > n_top_pools
+                })
+        });
+        let (q_flat, k_flat, v_flat, idx_k_all, idx_q_all) =
+            self.project_qkv_and_indexer(cur, true, any_needs_sparse)?;
+        #[cfg(target_os = "macos")]
+        if cur.device().is_metal()
+            && !keep_speculative_snapshots
+            && !any_needs_sparse
+            && lane_rows.iter().all(|&r| r == 1)
+            && self.supports_metal_dense_decode_step(&q_flat, &k_flat, &v_flat)
+        {
+            let gated_all = self.metal_dense_decode_step_batch(
+                &q_flat,
+                &k_flat,
+                &v_flat,
+                idx_k_all.as_ref(),
+                lane_caches,
+                lane_positions,
+                all_rope,
+            )?;
+            #[cfg(target_os = "macos")]
+            if let Some(target) = hc_target
+                && let Some((new_res, psq)) =
+                    self.o_proj.try_forward_hc_combine(&gated_all, target)?
+            {
+                return Ok(BlockOrHcOut::Combined(new_res, psq));
+            }
+            return Ok(BlockOrHcOut::Dense(self.o_proj.forward(&gated_all)?));
+        }
+        let mut lane_gated = Vec::with_capacity(lane_rows.len());
+        let mut offset = 0usize;
+        for ((&rows, cache), &positions) in lane_rows
+            .iter()
+            .zip(lane_caches.iter_mut())
+            .zip(lane_positions.iter())
+        {
+            let cur_l = cur.narrow(0, offset, rows)?.contiguous()?;
+            let q_l = q_flat.narrow(0, offset, rows)?.contiguous()?;
+            let k_l = k_flat.narrow(0, offset, rows)?.contiguous()?;
+            let v_l = v_flat.narrow(0, offset, rows)?.contiguous()?;
+            let idx_k_l = idx_k_all
+                .as_ref()
+                .map(|t| t.narrow(0, offset, rows)?.contiguous())
+                .transpose()?;
+            let idx_q_l = idx_q_all
+                .as_ref()
+                .map(|t| t.narrow(0, offset, rows)?.contiguous())
+                .transpose()?;
+            let cos_l = all_rope.0.narrow(0, offset, rows)?.contiguous()?;
+            let sin_l = all_rope.1.narrow(0, offset, rows)?.contiguous()?;
+            lane_gated.push(self.attend_and_gate_lane(
+                &cur_l,
+                &q_l,
+                &k_l,
+                &v_l,
+                idx_k_l,
+                idx_q_l,
+                cache,
+                positions,
+                Some((&cos_l, &sin_l)),
+                None,
+                keep_speculative_snapshots,
+            )?);
+            offset += rows;
+        }
+        let gated_all = Tensor::cat(&lane_gated, 0)?;
+        #[cfg(target_os = "macos")]
+        if let Some(target) = hc_target
+            && let Some((new_res, psq)) = self.o_proj.try_forward_hc_combine(&gated_all, target)?
+        {
+            return Ok(BlockOrHcOut::Combined(new_res, psq));
+        }
+        Ok(BlockOrHcOut::Dense(self.o_proj.forward(&gated_all)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_and_gate_lane(
+        &self,
+        cur: &Tensor,
+        q_flat: &Tensor,
+        k_flat: &Tensor,
+        v_flat: &Tensor,
+        pre_idx_k_f32: Option<Tensor>,
+        mut pre_idx_q_f32: Option<Tensor>,
+        cache: &mut Option<QsaLayerCache>,
+        axis_positions: &[[u32; 3]],
+        cached_rope: Option<(&Tensor, &Tensor)>,
+        pool_rope: Option<(&Tensor, &Tensor)>,
+        keep_speculative_snapshots: bool,
+    ) -> Result<Tensor> {
+        let (seq_len, _hidden) = cur.dims2()?;
+        let device = cur.device();
+        let _ = pool_rope;
+
+        let prev_len = cache.as_ref().map_or(0, |c| c.kv.len);
+        let total_len = prev_len + seq_len;
+        let needs_sparse = self.indexer.as_ref().is_some_and(|idx| {
+            let n_top_pools = idx.top_k / idx.compress_ratio;
+            let max_visible_pools = total_len / idx.compress_ratio;
+            max_visible_pools > n_top_pools
+        });
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let all_sparse = needs_sparse
+            && self.indexer.as_ref().is_some_and(|idx| {
+                let kpool = idx.compress_ratio;
+                let n_top_pools = idx.top_k / kpool;
+                prev_len > n_top_pools * kpool + kpool - 2
+            });
+
         let owned_rope;
         let (cos, sin) = match cached_rope {
             Some(pair) => pair,
@@ -3523,6 +4449,32 @@ impl QsaAttentionBlock {
                 (&owned_rope.0, &owned_rope.1)
             }
         };
+
+        #[cfg(target_os = "macos")]
+        if device.is_metal()
+            && seq_len == 1
+            && !keep_speculative_snapshots
+            && !needs_sparse
+            && self.supports_metal_dense_decode_step(q_flat, k_flat, v_flat)
+        {
+            let idx_k_owned = match &self.indexer {
+                Some(idx) => Some(match pre_idx_k_f32 {
+                    Some(t) => t,
+                    None => idx.k_proj.forward(cur)?,
+                }),
+                None => None,
+            };
+            let mut one_cache = [cache];
+            return self.metal_dense_decode_step_batch(
+                q_flat,
+                k_flat,
+                v_flat,
+                idx_k_owned.as_ref(),
+                &mut one_cache,
+                &[axis_positions],
+                (cos, sin),
+            );
+        }
 
         let mut pre_q_idx: Option<Tensor> = None;
         #[cfg(feature = "cuda")]
@@ -3539,7 +4491,6 @@ impl QsaAttentionBlock {
         let (q, gate, layer_cache) = if can_fuse_prep_1 {
             #[cfg(feature = "cuda")]
             {
-                use std::sync::atomic::{AtomicUsize, Ordering};
                 if cache.is_none() {
                     let kv = PreallocatedKvCache::empty_f16(
                         self.num_kv_heads,
@@ -3553,7 +4504,7 @@ impl QsaAttentionBlock {
                         idx_tail_k: None,
                         idx_pooled_k: None,
                         idx_tail_buf: None,
-                        idx_tail_pin: Arc::new(AtomicUsize::new(usize::MAX)),
+                        idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
                         idx_pos: SharedIdxPos::from_slice(&[]),
                         idx_rollback: None,
                     });
@@ -3579,17 +4530,7 @@ impl QsaAttentionBlock {
                     let kpool = idx.compress_ratio;
                     let old_pools = prev_len / kpool;
                     layer_cache.idx_rollback = None;
-                    if Arc::strong_count(&layer_cache.idx_tail_pin) <= 1 {
-                        layer_cache.idx_tail_pin.store(usize::MAX, Ordering::Release);
-                    } else {
-                        let pin = layer_cache.idx_tail_pin.load(Ordering::Acquire);
-                        if pin != usize::MAX
-                            && (prev_len < pin || prev_len / kpool != pin / kpool)
-                        {
-                            layer_cache.idx_tail_buf = None;
-                            layer_cache.idx_tail_pin = Arc::new(AtomicUsize::new(usize::MAX));
-                        }
-                    }
+                    layer_cache.prepare_idx_tail_buf_for_append(prev_len, kpool);
                     let rem_in = prev_len % kpool;
                     let rem_after = (rem_in + 1) % kpool;
                     let n_add = usize::from(rem_in + 1 == kpool);
@@ -3615,8 +4556,7 @@ impl QsaAttentionBlock {
                                 pooled.reserve(1)?;
                             }
                             None => {
-                                let init_cap =
-                                    (layer_cache.kv.capacity / kpool + 4).max(new_pools);
+                                let init_cap = (layer_cache.kv.capacity / kpool + 4).max(new_pools);
                                 layer_cache.idx_pooled_k = Some(PreallocatedPooledK::empty_f16(
                                     init_cap,
                                     idx.head_dim,
@@ -3714,35 +4654,34 @@ impl QsaAttentionBlock {
             // On CUDA one kernel per projection norms, rotates and lays out the
             // heads, and the gate is read from the query projection at the end.
             #[cfg(feature = "cuda")]
-            let fused_qk = if device.is_cuda()
-                && q_flat.dtype() == DType::F32
-                && k_flat.dtype() == DType::F32
-            {
-                Some((
-                    super::qwen4_cuda::norm_rope(
-                        &q_flat,
-                        self.num_heads,
-                        2 * self.head_dim,
-                        self.head_dim,
-                        &self.q_norm,
-                        cos,
-                        sin,
-                        self.eps as f32,
-                    )?,
-                    super::qwen4_cuda::norm_rope(
-                        &k_flat,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        self.head_dim,
-                        &self.k_norm,
-                        cos,
-                        sin,
-                        self.eps as f32,
-                    )?,
-                ))
-            } else {
-                None
-            };
+            let fused_qk =
+                if device.is_cuda() && q_flat.dtype() == DType::F32 && k_flat.dtype() == DType::F32
+                {
+                    Some((
+                        super::qwen4_cuda::norm_rope(
+                            &q_flat,
+                            self.num_heads,
+                            2 * self.head_dim,
+                            self.head_dim,
+                            &self.q_norm,
+                            cos,
+                            sin,
+                            self.eps as f32,
+                        )?,
+                        super::qwen4_cuda::norm_rope(
+                            &k_flat,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.head_dim,
+                            &self.k_norm,
+                            cos,
+                            sin,
+                            self.eps as f32,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
             #[cfg(not(feature = "cuda"))]
             let fused_qk: Option<(Tensor, Tensor)> = None;
             let (q, k, gate) = match fused_qk {
@@ -3753,13 +4692,14 @@ impl QsaAttentionBlock {
                         #[cfg(target_os = "macos")]
                         if device.is_metal() {
                             super::qwen4_metal::qsa_split_q_gate(
-                                &q_flat,
+                                q_flat,
                                 seq_len,
                                 self.num_heads,
                                 self.head_dim,
                             )?
                         } else {
-                            let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
+                            let q_full =
+                                q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
                             let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
                             let gate = q_full
                                 .narrow(2, 1, 1)?
@@ -3770,7 +4710,8 @@ impl QsaAttentionBlock {
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
-                            let q_full = q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
+                            let q_full =
+                                q_flat.reshape((seq_len, self.num_heads, 2, self.head_dim))?;
                             let q_raw = q_full.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
                             let gate = q_full
                                 .narrow(2, 1, 1)?
@@ -3853,7 +4794,7 @@ impl QsaAttentionBlock {
                         idx_tail_k: None,
                         idx_pooled_k: None,
                         idx_tail_buf: None,
-                        idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+                        idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
                         idx_pos: SharedIdxPos::from_slice(axis_positions),
                         idx_rollback: None,
                     });
@@ -3867,8 +4808,7 @@ impl QsaAttentionBlock {
                 let kpool = idx.compress_ratio;
                 let old_pools = prev_len / kpool;
                 layer_cache.idx_tail_buf = None;
-                layer_cache.idx_tail_pin =
-                    Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+                layer_cache.idx_tail_owner = Arc::new(QsaTailBufOwner::new());
                 let new_raw = new_raw_f32.to_dtype(DType::F16)?;
                 let prev_tail = layer_cache.idx_tail_k.take();
                 if keep_speculative_snapshots {
@@ -3914,9 +4854,11 @@ impl QsaAttentionBlock {
                     }
                 }
                 layer_cache.idx_tail_k = if rem > 0 {
-                    Some(copy_persistent_tensor(
-                        &combined.narrow(0, n_add * kpool, rem)?,
-                    )?)
+                    Some(copy_persistent_tensor(&combined.narrow(
+                        0,
+                        n_add * kpool,
+                        rem,
+                    )?)?)
                 } else {
                     None
                 };
@@ -3926,6 +4868,7 @@ impl QsaAttentionBlock {
 
         let (k_all, v_all) = layer_cache.kv.active_f16()?;
         let scale = 1.0 / (self.head_dim as f32).sqrt();
+        super::profiling::mark_region(device, "q4.qsa.prep");
 
         let attn_out = if !needs_sparse {
             #[cfg(feature = "cuda")]
@@ -4119,7 +5062,8 @@ impl QsaAttentionBlock {
                         kpool,
                         inv_sqrt_d,
                     )? {
-                    super::qwen4_metal::try_sparse_qsa_sdpa_f16(
+                    super::profiling::mark_region(device, "q4.qsa.idx_topk");
+                    let out = super::qwen4_metal::try_sparse_qsa_sdpa_f16(
                         &q_sparse,
                         &layer_cache.kv.k,
                         &layer_cache.kv.v,
@@ -4128,7 +5072,9 @@ impl QsaAttentionBlock {
                         first_rank,
                         kpool,
                         scale,
-                    )?
+                    )?;
+                    super::profiling::mark_region(device, "q4.qsa.sparse_sdpa");
+                    out
                 } else {
                     None
                 };
@@ -4164,9 +5110,11 @@ impl QsaAttentionBlock {
                                 .to_dtype(DType::F32)?
                                 .transpose(0, 1)?
                                 .contiguous()?;
-                            let head_dots = q_flat
-                                .matmul(&pooled_t)?
-                                .reshape((idx.n_heads, n_sparse, n_pools))?;
+                            let head_dots = q_flat.matmul(&pooled_t)?.reshape((
+                                idx.n_heads,
+                                n_sparse,
+                                n_pools,
+                            ))?;
                             (head_dots.relu()?.sum(0)? * (inv_sqrt_d as f64))?
                         }
                     };
@@ -4265,8 +5213,7 @@ impl QsaAttentionBlock {
                             let nv = (rank + 1) / kpool;
                             let q_i = q_sparse.narrow(2, sq, 1)?;
                             selected_ranks.clear();
-                            for &pool_idx in
-                                &top_pool_ids[sq * n_top_pools..(sq + 1) * n_top_pools]
+                            for &pool_idx in &top_pool_ids[sq * n_top_pools..(sq + 1) * n_top_pools]
                             {
                                 let base = pool_idx * kpool as u32;
                                 for offset in 0..kpool as u32 {
@@ -4288,8 +5235,9 @@ impl QsaAttentionBlock {
                             } else {
                                 let pair = match &kv_contig {
                                     Some(pair) => pair,
-                                    None => kv_contig
-                                        .insert((k_all.contiguous()?, v_all.contiguous()?)),
+                                    None => {
+                                        kv_contig.insert((k_all.contiguous()?, v_all.contiguous()?))
+                                    }
                                 };
                                 (&pair.0, &pair.1)
                             };
@@ -4325,17 +5273,17 @@ impl QsaAttentionBlock {
             }
         };
 
-        // Reshape [1, H, T, D] -> [T, H*D], apply sigmoid(gate), project out.
+        // Reshape [1, H, T, D] -> [T, H*D], apply sigmoid(gate).
         let Some(gate) = gate else {
             #[cfg(feature = "cuda")]
             {
-                let gated = super::qwen4_cuda::attn_gate(
+                return super::qwen4_cuda::attn_gate(
                     &attn_out,
-                    &q_flat,
+                    q_flat,
                     2 * self.head_dim,
                     self.head_dim,
-                )?;
-                return self.o_proj.forward(&gated);
+                )
+                .map_err(Into::into);
             }
             #[cfg(not(feature = "cuda"))]
             anyhow::bail!("Qwen4 attention gate is missing");
@@ -4345,7 +5293,7 @@ impl QsaAttentionBlock {
         if device.is_metal()
             && let Some(gated) = super::qwen4_metal::qsa_gate_out(&attn_out, &gate)?
         {
-            return self.o_proj.forward(&gated);
+            return Ok(gated);
         }
         let flat = attn_out
             .squeeze(0)?
@@ -4364,7 +5312,233 @@ impl QsaAttentionBlock {
                 (&flat * &candle_nn::ops::sigmoid(&gate)?)?
             }
         };
-        self.o_proj.forward(&gated)
+        Ok(gated)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn supports_metal_dense_decode_step(
+        &self,
+        q_flat: &Tensor,
+        k_flat: &Tensor,
+        v_flat: &Tensor,
+    ) -> bool {
+        self.head_dim == 256
+            && self.num_kv_heads > 0
+            && self.num_heads.is_multiple_of(self.num_kv_heads)
+            && self.num_heads / self.num_kv_heads == 8
+            && q_flat.dtype() == DType::F32
+            && k_flat.dtype() == DType::F32
+            && v_flat.dtype() == DType::F32
+            && self.indexer.as_ref().is_none_or(|idx| idx.head_dim <= 256)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn metal_dense_decode_step_batch(
+        &self,
+        q_flat: &Tensor,
+        k_flat: &Tensor,
+        v_flat: &Tensor,
+        idx_k_all: Option<&Tensor>,
+        lane_caches: &mut [&mut Option<QsaLayerCache>],
+        lane_positions: &[&[[u32; 3]]],
+        all_rope: (&Tensor, &Tensor),
+    ) -> Result<Tensor> {
+        let device = q_flat.device();
+        let batch = lane_caches.len();
+        struct PreparedQsaLane {
+            kv_k: Tensor,
+            kv_v: Tensor,
+            kv_cap: usize,
+            kv_write_pos: usize,
+            tail_buf: Option<Tensor>,
+            pooled_buf: Option<Tensor>,
+            rem_in: usize,
+            rem_after: usize,
+            old_pools: usize,
+            n_add: usize,
+            pool_rope_row: Option<usize>,
+        }
+        let mut prepared = Vec::with_capacity(batch);
+        let mut pool_rope_positions: Vec<[u32; 3]> = Vec::new();
+
+        for i in 0..batch {
+            let cache = &mut *lane_caches[i];
+            if cache.is_none() {
+                let kv =
+                    PreallocatedKvCache::empty_f16(self.num_kv_heads, self.head_dim, 1, device)?;
+                *cache = Some(QsaLayerCache {
+                    kv,
+                    kpool: self.indexer.as_ref().map_or(0, |idx| idx.compress_ratio),
+                    idx_tail_k: None,
+                    idx_pooled_k: None,
+                    idx_tail_buf: None,
+                    idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
+                    idx_pos: SharedIdxPos::from_slice(&[]),
+                    idx_rollback: None,
+                });
+            }
+            let layer_cache = cache.as_mut().unwrap();
+            let prev_len = layer_cache.kv.len;
+            let (kv_k, kv_v, kv_write_pos) = layer_cache.kv.reserve(1)?;
+            let kv_cap = layer_cache.kv.capacity;
+            layer_cache.idx_pos.extend_from_slice(lane_positions[i]);
+
+            let (tail_buf, pooled_buf, rem_in, rem_after, old_pools, n_add, pool_rope_row) =
+                if let Some(idx) = &self.indexer {
+                    let kpool = idx.compress_ratio;
+                    let old_pools = prev_len / kpool;
+                    layer_cache.idx_rollback = None;
+                    layer_cache.prepare_idx_tail_buf_for_append(prev_len, kpool);
+                    let rem_in = prev_len % kpool;
+                    let rem_after = (rem_in + 1) % kpool;
+                    let n_add = usize::from(rem_in + 1 == kpool);
+                    let new_pools = old_pools + n_add;
+
+                    if layer_cache.idx_tail_buf.is_none() {
+                        let buf = match layer_cache.idx_tail_k.as_ref() {
+                            Some(prev_tail) if rem_in > 0 && rem_in < kpool => {
+                                let pad = Tensor::zeros(
+                                    (kpool - rem_in, idx.head_dim),
+                                    DType::F16,
+                                    device,
+                                )?;
+                                Tensor::cat(&[prev_tail, &pad], 0)?
+                            }
+                            _ => Tensor::zeros((kpool, idx.head_dim), DType::F16, device)?,
+                        };
+                        layer_cache.idx_tail_buf = Some(buf);
+                    }
+                    let mut prow = None;
+                    if n_add > 0 {
+                        match layer_cache.idx_pooled_k.as_mut() {
+                            Some(pooled) => {
+                                pooled.reserve(1)?;
+                            }
+                            None => {
+                                let init_cap = (layer_cache.kv.capacity / kpool + 4).max(new_pools);
+                                layer_cache.idx_pooled_k = Some(PreallocatedPooledK::empty_f16(
+                                    init_cap,
+                                    idx.head_dim,
+                                    device,
+                                )?);
+                            }
+                        }
+                        let first_pos = layer_cache.idx_pos.at(old_pools * kpool);
+                        prow = Some(pool_rope_positions.len());
+                        pool_rope_positions.push(first_pos);
+                    }
+                    let tb = layer_cache.idx_tail_buf.as_ref().unwrap().clone();
+                    let pb = layer_cache.idx_pooled_k.as_ref().map(|p| p.data.clone());
+                    (Some(tb), pb, rem_in, rem_after, old_pools, n_add, prow)
+                } else {
+                    (None, None, 0, 0, 0, 0, None)
+                };
+
+            prepared.push(PreparedQsaLane {
+                kv_k,
+                kv_v,
+                kv_cap,
+                kv_write_pos,
+                tail_buf,
+                pooled_buf,
+                rem_in,
+                rem_after,
+                old_pools,
+                n_add,
+                pool_rope_row,
+            });
+        }
+
+        let pool_rope_owned = if !pool_rope_positions.is_empty() {
+            Some(self.rope.cos_sin_for_axes(&pool_rope_positions, device)?)
+        } else {
+            None
+        };
+        let (idx_dim, kpool, idx_k_norm) = match &self.indexer {
+            Some(idx) => (idx.head_dim, idx.compress_ratio, Some(&idx.k_norm)),
+            None => (0, 0, None),
+        };
+        let prep_lanes: Vec<super::qwen4_metal::QsaPrepLane<'_>> = prepared
+            .iter()
+            .map(|p| super::qwen4_metal::QsaPrepLane {
+                kv_k: &p.kv_k,
+                kv_v: &p.kv_v,
+                kv_cap: p.kv_cap,
+                kv_write_pos: p.kv_write_pos,
+                tail_buf: p.tail_buf.as_ref(),
+                pooled_buf: p.pooled_buf.as_ref(),
+                rem_in: p.rem_in,
+                old_pools: p.old_pools,
+                pool_rope_row: p.pool_rope_row,
+            })
+            .collect();
+
+        let q_all = super::qwen4_metal::qsa_prep_batch(
+            q_flat,
+            &self.q_norm,
+            k_flat,
+            v_flat,
+            &self.k_norm,
+            all_rope.0,
+            all_rope.1,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.eps as f32,
+            idx_k_all,
+            idx_k_norm,
+            idx_dim,
+            kpool,
+            pool_rope_owned.as_ref().map(|(c, _)| c),
+            pool_rope_owned.as_ref().map(|(_, s)| s),
+            &prep_lanes,
+        )?;
+
+        let mut kv_lanes_owned = Vec::with_capacity(batch);
+        for (i, p) in prepared.into_iter().enumerate() {
+            let layer_cache = lane_caches[i].as_mut().unwrap();
+            layer_cache.kv.commit(1)?;
+            if self.indexer.is_some() {
+                if p.n_add > 0 {
+                    layer_cache.idx_pooled_k.as_mut().unwrap().commit_one();
+                }
+                let tail_buf = p.tail_buf.as_ref().unwrap();
+                layer_cache.idx_tail_k = (p.rem_after > 0)
+                    .then(|| tail_buf.narrow(0, 0, p.rem_after))
+                    .transpose()?;
+            }
+            kv_lanes_owned.push((
+                layer_cache.kv.k.clone(),
+                layer_cache.kv.v.clone(),
+                layer_cache.kv.capacity,
+                layer_cache.kv.start,
+                layer_cache.kv.len,
+            ));
+        }
+
+        let dense_lanes: Vec<super::qwen4_metal::QsaDenseKvLane<'_>> = kv_lanes_owned
+            .iter()
+            .map(
+                |(k, v, cap, start, len)| super::qwen4_metal::QsaDenseKvLane {
+                    kv_k: k,
+                    kv_v: v,
+                    kv_cap: *cap,
+                    kv_start: *start,
+                    kv_len: *len,
+                },
+            )
+            .collect();
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        super::qwen4_metal::qsa_dense_decode_gated_batch(
+            &q_all,
+            q_flat,
+            self.num_heads,
+            self.num_kv_heads,
+            scale,
+            &dense_lanes,
+        )
+        .map_err(Into::into)
     }
 }
 
@@ -4393,9 +5567,21 @@ impl IndexedExperts {
             Self::MAX_ROUTE_ROWS
         };
         let chunk_tokens = (max_route_rows / top_k).max(1);
+        #[cfg(feature = "cuda")]
+        struct ClearCudaPromptCachesOnDrop(bool);
+        #[cfg(feature = "cuda")]
+        impl Drop for ClearCudaPromptCachesOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    super::clear_cuda_moe_prompt_caches();
+                }
+            }
+        }
         let mut outputs = Vec::with_capacity(num_tokens.div_ceil(chunk_tokens));
 
         for start in (0..num_tokens).step_by(chunk_tokens) {
+            #[cfg(feature = "cuda")]
+            let _cuda_prompt_cache_guard = ClearCudaPromptCachesOnDrop(x.device().is_cuda());
             let len = (num_tokens - start).min(chunk_tokens);
             let input = x
                 .narrow(0, start, len)?
@@ -4417,22 +5603,33 @@ impl IndexedExperts {
             };
             #[cfg(target_os = "macos")]
             if let Some(plan) = plan.as_ref() {
-                let activated = match self.gate_proj.forward_gate_up_silu_with_metal_route_plan(
-                    &self.up_proj,
-                    &input,
-                    plan,
-                )? {
+                super::profiling::mark_region(x.device(), "q4.moe.plan");
+                let activated = match self
+                    .gate_proj
+                    .forward_gate_up_silu_f16_with_metal_route_plan(&self.up_proj, &input, plan)?
+                {
                     Some(act) => act,
-                    None => {
-                        let gate = self.gate_proj.forward_with_metal_route_plan(&input, plan)?;
-                        let up = self.up_proj.forward_with_metal_route_plan(&input, plan)?;
-                        silu_mul(&gate, &up)?
-                    }
+                    None => match self.gate_proj.forward_gate_up_silu_with_metal_route_plan(
+                        &self.up_proj,
+                        &input,
+                        plan,
+                    )? {
+                        Some(act) => act,
+                        None => {
+                            let gate =
+                                self.gate_proj.forward_with_metal_route_plan(&input, plan)?;
+                            let up = self.up_proj.forward_with_metal_route_plan(&input, plan)?;
+                            silu_mul(&gate, &up)?
+                        }
+                    },
                 };
+                super::profiling::mark_region(x.device(), "q4.moe.gate_up");
                 let down = self
                     .down_proj
                     .forward_with_metal_route_plan(&activated, plan)?;
+                super::profiling::mark_region(x.device(), "q4.moe.down");
                 outputs.push(weighted_route_sum(&down, &route_weights)?);
+                super::profiling::mark_region(x.device(), "q4.moe.rsum");
                 continue;
             }
 
@@ -4513,7 +5710,7 @@ impl SharedExpert {
                 #[cfg(target_os = "macos")]
                 if x.device().is_metal() {
                     let t = x.dim(0)?;
-                    if (1..=4).contains(&t)
+                    if (1..=8).contains(&t)
                         && let Some((w, _, in_dim)) = proj.metal_q8_0_weights()
                     {
                         super::qwen4_metal::q8_0_swiglu_mv(w, x, *intermediate, in_dim)?
@@ -4648,7 +5845,11 @@ impl Qwen4MoeCuda {
         };
         let shared = shared.and_then(|shared| match &shared.gate_up {
             SharedGateUp::Separate { gate, up } => {
-                match (gate.cuda_quant(), up.cuda_quant(), shared.down_proj.cuda_quant()) {
+                match (
+                    gate.cuda_quant(),
+                    up.cuda_quant(),
+                    shared.down_proj.cuda_quant(),
+                ) {
                     (Some(gate), Some(up), Some(down))
                         if gate.dtype() == up.dtype()
                             && gate.shape().dims() == [ffn, hidden]
@@ -4951,23 +6152,53 @@ impl Qwen4MoeFfn {
 
     #[allow(dead_code)]
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.forward_impl(x, false)
+        match self.forward_impl(
+            x,
+            false,
+            #[cfg(target_os = "macos")]
+            None,
+        )? {
+            BlockOrHcOut::Dense(t) => Ok(t),
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(..) => unreachable!("hc_target was None"),
+        }
     }
 
     /// Like [`Self::forward`], except on CUDA few-row MoE it may return
     /// `[tokens, slots, hidden]` partials that [`hc_combine_and_norm`] and
     /// [`hc_combine`] sum in place inside `q4_hc_norm` without an extra launch.
-    pub(super) fn forward_for_hc(&self, x: &Tensor) -> Result<Tensor> {
-        self.forward_impl(x, true)
+    pub(super) fn forward_for_hc_combine(
+        &self,
+        x: &Tensor,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
+        self.forward_impl(
+            x,
+            true,
+            #[cfg(target_os = "macos")]
+            hc_target,
+        )
     }
 
-    fn forward_impl(&self, x: &Tensor, allow_hc_slots: bool) -> Result<Tensor> {
+    fn forward_impl(
+        &self,
+        x: &Tensor,
+        allow_hc_slots: bool,
+        #[cfg(target_os = "macos")] hc_target: Option<HcCombineTarget<'_>>,
+    ) -> Result<BlockOrHcOut> {
         let _ = allow_hc_slots;
         match &self.inner {
             Qwen4MoeFfnKind::Dense { gate, up, down } => {
                 let g = gate.forward(x)?;
                 let u = up.forward(x)?;
-                down.forward(&silu_mul(&g, &u)?)
+                let act = silu_mul(&g, &u)?;
+                #[cfg(target_os = "macos")]
+                if let Some(target) = hc_target
+                    && let Some((new_res, psq)) = down.try_forward_hc_combine(&act, target)?
+                {
+                    return Ok(BlockOrHcOut::Combined(new_res, psq));
+                }
+                Ok(BlockOrHcOut::Dense(down.forward(&act)?))
             }
             Qwen4MoeFfnKind::Moe {
                 router_w,
@@ -5036,6 +6267,7 @@ impl Qwen4MoeFfn {
                                 hidden,
                                 shared_down,
                             )
+                            .map(BlockOrHcOut::Dense)
                             .map_err(Into::into)
                         } else {
                             qwen4_cuda::moe_down_mix_dp4a(
@@ -5046,6 +6278,7 @@ impl Qwen4MoeFfn {
                                 hidden,
                                 shared_down,
                             )
+                            .map(BlockOrHcOut::Dense)
                             .map_err(Into::into)
                         };
                     }
@@ -5055,20 +6288,21 @@ impl Qwen4MoeFfn {
                             Some(shared) => {
                                 let sh_logit = logits.narrow(1, *num_experts, 1)?;
                                 (moe_out + shared.forward_with_logit(&x, &sh_logit)?)
+                                    .map(BlockOrHcOut::Dense)
                                     .map_err(Into::into)
                             }
-                            None => Ok(moe_out),
+                            None => Ok(BlockOrHcOut::Dense(moe_out)),
                         };
                     }
                 }
 
-                // Fast fused decode/verify path on Metal (`T <= 8`, Q8_0 indexed experts):
-                // coalesced router+sh_gate MV -> U32 topk -> fused Q8_0 gate+up+SiLU ->
-                // fused Q8_0 down+weighted_sum+shared_sigmoid_add (4 serial kernels total!).
+                // Fast fused decode/verify path on Metal (`T <= 16`, Q8_0 indexed experts):
+                // coalesced router+sh_gate MV -> U32 topk -> deduplicated Q8_0 gate+up+SiLU ->
+                // deduplicated Q8_0 down+weighted_sum+shared_sigmoid_add (4 serial kernels total!).
                 #[cfg(target_os = "macos")]
                 if let ExpertBank::Indexed(idx) = experts
                     && device.is_metal()
-                    && (1..=8).contains(&num_tokens)
+                    && (1..=16).contains(&num_tokens)
                     && *num_experts <= 288
                     && *top_k <= 16
                     && hidden.is_multiple_of(32)
@@ -5096,24 +6330,156 @@ impl Qwen4MoeFfn {
                         x,
                         *top_k,
                     )?;
+                    super::profiling::mark_region(device, "q4.moe.route");
                     let t1 = prof.then(|| sync_now(device));
-                    let sh_out = match shared {
-                        Some(sh) => Some(sh.forward_ungated(x)?),
-                        None => None,
+                    let fused_shared_weights = match (shared.as_ref(), sh_logit.as_ref()) {
+                        (Some(sh), Some(sl)) => match &sh.gate_up {
+                            SharedGateUp::Grouped { proj, intermediate }
+                                if *intermediate == ffn_dim =>
+                            {
+                                match (proj.metal_q8_0_weights(), sh.down_proj.metal_q8_0_weights())
+                                {
+                                    (
+                                        Some((sh_gu_w, sh_gu_out, sh_gu_in)),
+                                        Some((sh_dn_w, sh_dn_out, sh_dn_in)),
+                                    ) if sh_gu_out == 2 * ffn_dim
+                                        && sh_gu_in == hidden
+                                        && sh_dn_out == hidden
+                                        && sh_dn_in == ffn_dim =>
+                                    {
+                                        Some((sh_gu_w, sh_dn_w, sl))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
                     };
-                    let t2 = prof.then(|| sync_now(device));
-                    let sh_pair = sh_out.as_ref().zip(sh_logit.as_ref());
-                    let out = if (2..=4).contains(&num_tokens) && num_tokens * *top_k <= 64 {
-                        super::qwen4_metal::moe_q8_0_dedup_ffn(
-                            gate_w, up_w, down_w, x, &ids, &rw, sh_pair, hidden, ffn_dim,
-                        )?
+                    let can_fuse_shared = shared.is_none() || fused_shared_weights.is_some();
+                    let (out, t2) = if can_fuse_shared {
+                        let t2 = prof.then(|| sync_now(device));
+                        let out = if let Some(target) = hc_target {
+                            let (_, hc, _) = target.residual.dims3()?;
+                            let ok_hc = hc > 0
+                                && hidden.is_multiple_of(4)
+                                && (num_tokens > 4 || num_tokens * hc <= 128);
+                            if ok_hc && num_tokens == 1 {
+                                let (new_res, psq) =
+                                    super::qwen4_metal::moe_q8_0_ffn_fused_shared_hc(
+                                        gate_w,
+                                        up_w,
+                                        down_w,
+                                        fused_shared_weights,
+                                        x,
+                                        &ids,
+                                        &rw,
+                                        target.residual,
+                                        target.inject,
+                                        hidden,
+                                        ffn_dim,
+                                        target.want_part_sq,
+                                    )?;
+                                BlockOrHcOut::Combined(new_res, psq)
+                            } else if ok_hc
+                                && (2..=16).contains(&num_tokens)
+                                && num_tokens * *top_k <= 128
+                            {
+                                let (new_res, psq) =
+                                    super::qwen4_metal::moe_q8_0_dedup_ffn_fused_shared_hc(
+                                        gate_w,
+                                        up_w,
+                                        down_w,
+                                        fused_shared_weights,
+                                        x,
+                                        &ids,
+                                        &rw,
+                                        target.residual,
+                                        target.inject,
+                                        hidden,
+                                        ffn_dim,
+                                        target.want_part_sq,
+                                    )?;
+                                BlockOrHcOut::Combined(new_res, psq)
+                            } else if (2..=16).contains(&num_tokens) && num_tokens * *top_k <= 128 {
+                                BlockOrHcOut::Dense(
+                                    super::qwen4_metal::moe_q8_0_dedup_ffn_fused_shared(
+                                        gate_w,
+                                        up_w,
+                                        down_w,
+                                        fused_shared_weights,
+                                        x,
+                                        &ids,
+                                        &rw,
+                                        hidden,
+                                        ffn_dim,
+                                    )?,
+                                )
+                            } else {
+                                BlockOrHcOut::Dense(super::qwen4_metal::moe_q8_0_ffn_fused_shared(
+                                    gate_w,
+                                    up_w,
+                                    down_w,
+                                    fused_shared_weights,
+                                    x,
+                                    &ids,
+                                    &rw,
+                                    hidden,
+                                    ffn_dim,
+                                )?)
+                            }
+                        } else if (2..=16).contains(&num_tokens) && num_tokens * *top_k <= 128 {
+                            BlockOrHcOut::Dense(
+                                super::qwen4_metal::moe_q8_0_dedup_ffn_fused_shared(
+                                    gate_w,
+                                    up_w,
+                                    down_w,
+                                    fused_shared_weights,
+                                    x,
+                                    &ids,
+                                    &rw,
+                                    hidden,
+                                    ffn_dim,
+                                )?,
+                            )
+                        } else {
+                            BlockOrHcOut::Dense(super::qwen4_metal::moe_q8_0_ffn_fused_shared(
+                                gate_w,
+                                up_w,
+                                down_w,
+                                fused_shared_weights,
+                                x,
+                                &ids,
+                                &rw,
+                                hidden,
+                                ffn_dim,
+                            )?)
+                        };
+                        super::profiling::mark_region(device, "q4.moe.ffn");
+                        (out, t2)
                     } else {
-                        let act = super::qwen4_metal::moe_q8_0_gate_up_silu(
-                            gate_w, up_w, x, &ids, ffn_dim, hidden,
-                        )?;
-                        super::qwen4_metal::moe_q8_0_down_wsum_add_shared(
-                            down_w, &act, &ids, &rw, sh_pair, hidden, ffn_dim,
-                        )?
+                        let sh_out = match shared {
+                            Some(sh) => Some(sh.forward_ungated(x)?),
+                            None => None,
+                        };
+                        super::profiling::mark_region(device, "q4.moe.shared");
+                        let t2 = prof.then(|| sync_now(device));
+                        let sh_pair = sh_out.as_ref().zip(sh_logit.as_ref());
+                        let out = if (2..=16).contains(&num_tokens) && num_tokens * *top_k <= 128 {
+                            super::qwen4_metal::moe_q8_0_dedup_ffn(
+                                gate_w, up_w, down_w, x, &ids, &rw, sh_pair, hidden, ffn_dim,
+                            )?
+                        } else {
+                            let act = super::qwen4_metal::moe_q8_0_gate_up_silu(
+                                gate_w, up_w, x, &ids, ffn_dim, hidden,
+                            )?;
+                            super::profiling::mark_region(device, "q4.moe.gu");
+                            super::qwen4_metal::moe_q8_0_down_wsum_add_shared(
+                                down_w, &act, &ids, &rw, sh_pair, hidden, ffn_dim,
+                            )?
+                        };
+                        super::profiling::mark_region(device, "q4.moe.down");
+                        (BlockOrHcOut::Dense(out), t2)
                     };
                     if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
                         let t3 = sync_now(device);
@@ -5143,14 +6509,17 @@ impl Qwen4MoeFfn {
                         true,
                         1.0,
                     )?;
+                    super::profiling::mark_region(device, "q4.moe.route");
                     let t1 = prof.then(|| sync_now(device));
                     let moe_out = idx.forward(x, &ids_f32, &w)?;
+                    super::profiling::mark_region(device, "q4.moe.experts");
                     let t2 = prof.then(|| sync_now(device));
                     let out = if let Some(sh) = shared {
                         (moe_out + sh.forward(x)?)?
                     } else {
                         moe_out
                     };
+                    super::profiling::mark_region(device, "q4.moe.shared");
                     if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
                         let t3 = sync_now(device);
                         profile_record(|p| {
@@ -5159,7 +6528,7 @@ impl Qwen4MoeFfn {
                             p.moe_shared_ns += t3.duration_since(t2).as_nanos() as u64;
                         });
                     }
-                    return Ok(out);
+                    return Ok(BlockOrHcOut::Dense(out));
                 }
 
                 let probs = candle_nn::ops::softmax_last_dim(&logits)?;
@@ -5215,9 +6584,11 @@ impl Qwen4MoeFfn {
                 };
 
                 if let Some(sh) = shared {
-                    (moe_out + sh.forward(x)?).map_err(Into::into)
+                    (moe_out + sh.forward(x)?)
+                        .map(BlockOrHcOut::Dense)
+                        .map_err(Into::into)
                 } else {
-                    Ok(moe_out)
+                    Ok(BlockOrHcOut::Dense(moe_out))
                 }
             }
         }
@@ -5644,13 +7015,7 @@ impl Qwen4Cache {
         Ok(())
     }
 
-    pub(crate) fn export_tensors(
-        &self,
-    ) -> Result<(
-        usize,
-        Vec<Qwen4ExportedLayer>,
-        Vec<Option<(Option<Tensor>, usize)>>,
-    )> {
+    pub(crate) fn export_tensors(&self) -> Result<Qwen4ExportedStageTensors> {
         let layers = self
             .layers
             .iter()
@@ -5682,7 +7047,8 @@ impl Qwen4Cache {
         position: usize,
         tokens: &[u32],
         exported_layers: Vec<Qwen4ExportedLayer>,
-        exported_ple: Vec<Option<(Option<Tensor>, usize)>>,
+        exported_ple: Qwen4ExportedPle,
+        mrope_positions: Option<&MropePositionIds>,
     ) -> Result<Self> {
         anyhow::ensure!(
             tokens.len() >= position,
@@ -5721,6 +7087,7 @@ impl Qwen4Cache {
                                 exported.kv.1,
                                 exported.idx_pooled_k,
                                 exported.idx_tail_k,
+                                mrope_positions,
                             )?;
                             anyhow::ensure!(
                                 qsa.len() == position,
@@ -6224,8 +7591,8 @@ impl Qwen4ExpStage {
             // Segment 0 uploads `pool_rope` only on pool-completion steps, and
             // QSA layers switch from dense to sparse past the dense budget.
             let kpool = self.kpool.max(1);
-            let sparse = self.indexer_top_k > 0
-                && (start_pos + 1) / kpool > self.indexer_top_k / kpool;
+            let sparse =
+                self.indexer_top_k > 0 && (start_pos + 1) / kpool > self.indexer_top_k / kpool;
             let pool_step = usize::from((start_pos + 1).is_multiple_of(kpool));
             crate::decode_step_variant(pool_step + if sparse { 2 } else { 0 });
         }
@@ -6258,9 +7625,8 @@ impl Qwen4ExpStage {
             record_capture(self.num_layers + 1, &inp_embd, &mut captures);
         }
 
-        // The next module's normalized streams, with their F16 copy when the
-        // kernel that normalized a prompt chunk wrote one.
-        let mut pre_normed_attn: Option<(Tensor, Option<Tensor>)> = None;
+        // Cached normalization state carried from the previous block's post-combine.
+        let mut pre_normed_attn: Option<HcPreState> = None;
         let last_layer = self.layers.len().saturating_sub(1);
         for (il, layer) in self.layers.iter().enumerate() {
             if seq_len == 1 {
@@ -6298,27 +7664,50 @@ impl Qwen4ExpStage {
 
             let t0 = prof.then(|| sync_now(&self.device));
             let (attn_in, attn_inject) = match pre_normed_attn.take() {
-                Some((xn, half)) => layer.hc_attn.forward_normed_half(&xn, half.as_ref())?,
+                Some(HcPreState::Normed(xn, half)) => {
+                    layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
+                }
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => layer.hc_attn.forward(&res_hc)?,
+                    }
+                }
                 None => layer.hc_attn.forward(&res_hc)?,
             };
             let attn_inject = attn_inject.context("missing HC attention inject weights")?;
             super::profiling::mark_region(&self.device, "q4.hc_attn");
             let t1 = prof.then(|| sync_now(&self.device));
             let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
+            #[cfg(target_os = "macos")]
+            let attn_hc_target = Some(HcCombineTarget {
+                residual: &res_hc,
+                inject: &attn_inject,
+                want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(seq_len),
+            });
             let attn_out = match (&layer.mixer, &mut q4_cache.layers[il]) {
                 (TokenMixer::DeltaNet(dn), Qwen4LayerCache::DeltaNet(dn_cache)) => {
-                    let out = dn.forward(&attn_in, dn_cache, keep_speculative_snapshots)?;
+                    let out = dn.forward_hc(
+                        &attn_in,
+                        dn_cache,
+                        keep_speculative_snapshots,
+                        #[cfg(target_os = "macos")]
+                        attn_hc_target,
+                    )?;
                     super::profiling::mark_region(&self.device, "q4.deltanet");
                     out
                 }
                 (TokenMixer::Qsa(qsa), Qwen4LayerCache::Qsa(qsa_cache)) => {
-                    let out = qsa.forward(
+                    let out = qsa.forward_hc(
                         &attn_in,
                         qsa_cache,
                         &axis_positions,
                         Some((&rope_cos, &rope_sin)),
                         pool_rope.as_ref().map(|(c, s)| (c, s)),
                         keep_speculative_snapshots,
+                        #[cfg(target_os = "macos")]
+                        attn_hc_target,
                     )?;
                     super::profiling::mark_region(&self.device, "q4.qsa");
                     out
@@ -6326,39 +7715,87 @@ impl Qwen4ExpStage {
                 _ => anyhow::bail!("Qwen4 layer {il} cache kind mismatch"),
             };
             let t2 = prof.then(|| sync_now(&self.device));
-            let (new_res, ffn_xn, ffn_half) =
-                hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
-            res_hc = new_res;
-            super::profiling::mark_region(&self.device, "q4.hc_acomb");
+            let ffn_pre = match attn_out {
+                BlockOrHcOut::Dense(attn_out) => {
+                    let (new_res, ffn_xn, ffn_half) =
+                        hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
+                    res_hc = new_res;
+                    super::profiling::mark_region(&self.device, "q4.hc_acomb");
+                    Some(HcPreState::Normed(ffn_xn, ffn_half))
+                }
+                #[cfg(target_os = "macos")]
+                BlockOrHcOut::Combined(new_res, opt_psq) => {
+                    res_hc = new_res;
+                    opt_psq.map(HcPreState::PartSq)
+                }
+            };
             let t3 = prof.then(|| sync_now(&self.device));
 
-            let (ffn_in, ffn_inject) = layer
-                .hc_ffn
-                .forward_normed_half(&ffn_xn, ffn_half.as_ref())?;
+            let (ffn_in, ffn_inject) = match ffn_pre {
+                Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
+                    .hc_ffn
+                    .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => layer.hc_ffn.forward(&res_hc)?,
+                    }
+                }
+                None => layer.hc_ffn.forward(&res_hc)?,
+            };
             let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
             super::profiling::mark_region(&self.device, "q4.hc_ffn");
             let t4 = prof.then(|| sync_now(&self.device));
-            let ffn_out = layer.ffn.forward_for_hc(&ffn_in)?;
+            #[cfg(target_os = "macos")]
+            let ffn_hc_target = {
+                let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
+                    self.layers[il + 1].hc_attn.can_fuse_from_part_sq(seq_len)
+                } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
+                    self.hc_head.can_fuse_from_part_sq(seq_len)
+                } else {
+                    false
+                };
+                Some(HcCombineTarget {
+                    residual: &res_hc,
+                    inject: &ffn_inject,
+                    want_part_sq,
+                })
+            };
+            let ffn_out = layer.ffn.forward_for_hc_combine(
+                &ffn_in,
+                #[cfg(target_os = "macos")]
+                ffn_hc_target,
+            )?;
             super::profiling::mark_region(&self.device, "q4.moe");
             let t5 = prof.then(|| sync_now(&self.device));
-            if il < last_layer && self.layers[il + 1].ple.is_none() {
-                let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
-                    &res_hc,
-                    &ffn_out,
-                    &ffn_inject,
-                    &self.layers[il + 1].hc_attn,
-                )?;
-                res_hc = next_res;
-                pre_normed_attn = Some((next_xn, next_half));
-            } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
-                let (next_res, head_xn) =
-                    hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
-                res_hc = next_res;
-                pre_normed_attn = Some((head_xn, None));
-            } else {
-                res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
+            match ffn_out {
+                BlockOrHcOut::Dense(ffn_out) => {
+                    if il < last_layer && self.layers[il + 1].ple.is_none() {
+                        let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
+                            &res_hc,
+                            &ffn_out,
+                            &ffn_inject,
+                            &self.layers[il + 1].hc_attn,
+                        )?;
+                        res_hc = next_res;
+                        pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
+                    } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
+                        let (next_res, head_xn) =
+                            hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
+                        res_hc = next_res;
+                        pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
+                    } else {
+                        res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
+                    }
+                    super::profiling::mark_region(&self.device, "q4.hc_fcomb");
+                }
+                #[cfg(target_os = "macos")]
+                BlockOrHcOut::Combined(next_res, opt_psq) => {
+                    res_hc = next_res;
+                    pre_normed_attn = opt_psq.map(HcPreState::PartSq);
+                }
             }
-            super::profiling::mark_region(&self.device, "q4.hc_fcomb");
             if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
                 (t0, t1, t2, t3, t4, t5)
             {
@@ -6405,7 +7842,14 @@ impl Qwen4ExpStage {
 
         let t_head = prof.then(|| sync_now(&self.device));
         let (head_mixed, _) = match pre_normed_attn.take() {
-            Some((head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
+            Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
+            #[cfg(target_os = "macos")]
+            Some(HcPreState::PartSq(psq)) => {
+                match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
+                    Some(out) => out,
+                    None => self.hc_head.forward(&res_hc)?,
+                }
+            }
             None => {
                 let head_res = if all_logits || seq_len == 1 {
                     res_hc
@@ -6419,7 +7863,7 @@ impl Qwen4ExpStage {
             #[cfg(target_os = "macos")]
             if self.device.is_metal() && head_mixed.rank() == 2 {
                 let rows = head_mixed.dim(0)?;
-                if (2..=4).contains(&rows)
+                if (1..=8).contains(&rows)
                     && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
                 {
                     super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
@@ -6449,6 +7893,439 @@ impl Qwen4ExpStage {
             logits.squeeze(0)? // [vocab_size]
         };
         Ok((StageOutput::Logits(logits), captured))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batched_lanes(
+        &self,
+        lane_tokens: &[&[u32]],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+        keep_speculative_snapshots: bool,
+        squeeze_single_row_logits: bool,
+    ) -> Result<Vec<(Tensor, Vec<Tensor>)>> {
+        let n_lanes = lane_tokens.len();
+        anyhow::ensure!(
+            n_lanes > 0,
+            "Qwen4 batched forward requires at least one lane"
+        );
+        anyhow::ensure!(
+            caches.len() == n_lanes && positions.len() == n_lanes && mrope_deltas.len() == n_lanes,
+            "Qwen4 batched forward lane count mismatch"
+        );
+        let lane_rows: Vec<usize> = lane_tokens.iter().map(|t| t.len()).collect();
+        anyhow::ensure!(
+            lane_rows.iter().all(|&rows| rows > 0),
+            "Qwen4 batched forward lanes must be non-empty"
+        );
+        let total_rows: usize = lane_rows.iter().sum();
+
+        // Validate positions, axis schedules, and cache state before mutating
+        // any session cache so preflight/validation failures stay clean.
+        let mut lane_axis_positions: Vec<Vec<[u32; 3]>> = Vec::with_capacity(n_lanes);
+        for (lane_idx, ((&rows, &start_pos), &delta)) in lane_rows
+            .iter()
+            .zip(positions.iter())
+            .zip(mrope_deltas.iter())
+            .enumerate()
+        {
+            anyhow::ensure!(
+                !caches[lane_idx].is_empty(),
+                "Qwen4 lane {lane_idx} cache slice is empty"
+            );
+            match &caches[lane_idx][0] {
+                Some(LayerCache::Qwen4(c)) => {
+                    anyhow::ensure!(
+                        c.position == start_pos,
+                        "Qwen4 lane {lane_idx} cache position {} != requested start_pos {start_pos}",
+                        c.position
+                    );
+                    anyhow::ensure!(
+                        c.layers.len() == self.layers.len()
+                            && c.ple_states.len() == self.layers.len(),
+                        "Qwen4 lane {lane_idx} cache layer count ({}, {}) != stage layer count {}",
+                        c.layers.len(),
+                        c.ple_states.len(),
+                        self.layers.len()
+                    );
+                }
+                None => {
+                    anyhow::ensure!(
+                        start_pos == 0,
+                        "Qwen4 lane {lane_idx} empty cache requires start_pos 0, got {start_pos}"
+                    );
+                }
+                Some(_) => {
+                    anyhow::bail!(
+                        "Qwen4 lane {lane_idx} cache slot 0 holds another architecture's cache"
+                    );
+                }
+            }
+            let axes = match delta {
+                Some(d) => {
+                    let pos = MropePositionIds::text_with_delta(start_pos, d, rows)?;
+                    resolve_axis_positions(start_pos, rows, Some(&pos))?
+                }
+                None => resolve_axis_positions(start_pos, rows, None)?,
+            };
+            lane_axis_positions.push(axes);
+        }
+
+        let mut all_tokens: Vec<u32> = Vec::with_capacity(total_rows);
+        for tokens in lane_tokens {
+            all_tokens.extend_from_slice(tokens);
+        }
+        let mut all_axis_positions: Vec<[u32; 3]> = Vec::with_capacity(total_rows);
+        for axes in &lane_axis_positions {
+            all_axis_positions.extend_from_slice(axes);
+        }
+
+        let prof = profile_enabled();
+        let t_embed_start = prof.then(|| sync_now(&self.device));
+        let inp_embd = packed_embedding_rows(&self.embedding, &all_tokens, &self.device)?;
+        let (all_rope_cos, all_rope_sin) = self
+            .rope
+            .cos_sin_for_axes(&all_axis_positions, &self.device)?;
+
+        let mut q4_caches: Vec<Box<Qwen4Cache>> = caches
+            .iter_mut()
+            .map(|cache| match cache[0].take() {
+                Some(LayerCache::Qwen4(c)) => c,
+                None => Box::new(Qwen4Cache::new(&self.layers)),
+                Some(_) => unreachable!("validated above"),
+            })
+            .collect();
+
+        let mut res_hc = inp_embd
+            .unsqueeze(1)?
+            .broadcast_as((total_rows, self.hc_count, self.hidden_dim))?
+            .contiguous()?;
+        super::profiling::mark_region(&self.device, "q4.embed");
+        if let Some(t0) = t_embed_start {
+            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+            profile_record(|p| {
+                p.calls += 1;
+                p.tokens += total_rows as u64;
+                p.embed_ns += dt;
+            });
+        }
+
+        let mut lane_captures: Vec<Vec<Option<Tensor>>> =
+            (0..n_lanes).map(|_| vec![None; layer_ids.len()]).collect();
+        let record_batched_capture =
+            |id: usize, tensor: &Tensor, out: &mut [Vec<Option<Tensor>>]| -> Result<()> {
+                if !layer_ids.contains(&id) {
+                    return Ok(());
+                }
+                let mut offset = 0usize;
+                for (lane_idx, &rows) in lane_rows.iter().enumerate() {
+                    let slice = tensor.narrow(0, offset, rows)?.contiguous()?;
+                    offset += rows;
+                    for (slot, &wanted) in out[lane_idx].iter_mut().zip(layer_ids) {
+                        if wanted == id {
+                            *slot = Some(slice.clone());
+                        }
+                    }
+                }
+                Ok(())
+            };
+        record_batched_capture(self.num_layers + 1, &inp_embd, &mut lane_captures)?;
+
+        let lane_pos_slices: Vec<&[[u32; 3]]> =
+            lane_axis_positions.iter().map(Vec::as_slice).collect();
+
+        let mut pre_normed_attn: Option<HcPreState> = None;
+        let last_layer = self.layers.len().saturating_sub(1);
+        for (il, layer) in self.layers.iter().enumerate() {
+            if layer_ids.contains(&il) {
+                let mean = res_hc.mean(1)?;
+                record_batched_capture(il, &mean, &mut lane_captures)?;
+            }
+
+            if let Some(ple) = &layer.ple {
+                pre_normed_attn = None;
+                let t0 = prof.then(|| sync_now(&self.device));
+                let mut ple_states: Vec<&mut PleLayerState> = q4_caches
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(lane_idx, c)| {
+                        c.ple_states[il].as_mut().with_context(|| {
+                            format!("missing Qwen4 PLE cache slot for lane {lane_idx} layer {il}")
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                res_hc = ple.forward_batch(
+                    &res_hc,
+                    lane_tokens,
+                    &mut ple_states,
+                    keep_speculative_snapshots,
+                )?;
+                super::profiling::mark_region(&self.device, "q4.ple");
+                if let Some(t0) = t0 {
+                    let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+                    profile_record(|p| p.ple_ns += dt);
+                }
+            }
+
+            let t0 = prof.then(|| sync_now(&self.device));
+            let (attn_in, attn_inject) = match pre_normed_attn.take() {
+                Some(HcPreState::Normed(xn, half)) => {
+                    layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
+                }
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => layer.hc_attn.forward(&res_hc)?,
+                    }
+                }
+                None => layer.hc_attn.forward(&res_hc)?,
+            };
+            let attn_inject = attn_inject.context("missing HC attention inject weights")?;
+            super::profiling::mark_region(&self.device, "q4.hc_attn");
+            let t1 = prof.then(|| sync_now(&self.device));
+            let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
+            #[cfg(target_os = "macos")]
+            let attn_hc_target = Some(HcCombineTarget {
+                residual: &res_hc,
+                inject: &attn_inject,
+                want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(total_rows),
+            });
+            let attn_out = match &layer.mixer {
+                TokenMixer::DeltaNet(dn) => {
+                    let mut dn_slots: Vec<&mut Qwen4DeltaNetLayerCache> = q4_caches
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(lane_idx, c)| match &mut c.layers[il] {
+                            Qwen4LayerCache::DeltaNet(slot) => Ok(slot),
+                            _ => anyhow::bail!(
+                                "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
+                            ),
+                        })
+                        .collect::<Result<_>>()?;
+                    let out = dn.forward_batch_hc(
+                        &attn_in,
+                        &lane_rows,
+                        &mut dn_slots,
+                        keep_speculative_snapshots,
+                        #[cfg(target_os = "macos")]
+                        attn_hc_target,
+                    )?;
+                    super::profiling::mark_region(&self.device, "q4.deltanet");
+                    out
+                }
+                TokenMixer::Qsa(qsa) => {
+                    let mut qsa_caches: Vec<&mut Option<QsaLayerCache>> = q4_caches
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(lane_idx, c)| match &mut c.layers[il] {
+                            Qwen4LayerCache::Qsa(slot) => Ok(slot),
+                            _ => anyhow::bail!(
+                                "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
+                            ),
+                        })
+                        .collect::<Result<_>>()?;
+                    let out = qsa.forward_batch_hc(
+                        &attn_in,
+                        &lane_rows,
+                        &mut qsa_caches,
+                        &lane_pos_slices,
+                        (&all_rope_cos, &all_rope_sin),
+                        keep_speculative_snapshots,
+                        #[cfg(target_os = "macos")]
+                        attn_hc_target,
+                    )?;
+                    super::profiling::mark_region(&self.device, "q4.qsa");
+                    out
+                }
+            };
+            let t2 = prof.then(|| sync_now(&self.device));
+            let ffn_pre = match attn_out {
+                BlockOrHcOut::Dense(attn_out) => {
+                    let (new_res, ffn_xn, ffn_half) =
+                        hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
+                    res_hc = new_res;
+                    super::profiling::mark_region(&self.device, "q4.hc_acomb");
+                    Some(HcPreState::Normed(ffn_xn, ffn_half))
+                }
+                #[cfg(target_os = "macos")]
+                BlockOrHcOut::Combined(new_res, opt_psq) => {
+                    res_hc = new_res;
+                    opt_psq.map(HcPreState::PartSq)
+                }
+            };
+            let t3 = prof.then(|| sync_now(&self.device));
+
+            let (ffn_in, ffn_inject) = match ffn_pre {
+                Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
+                    .hc_ffn
+                    .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => layer.hc_ffn.forward(&res_hc)?,
+                    }
+                }
+                None => layer.hc_ffn.forward(&res_hc)?,
+            };
+            let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
+            super::profiling::mark_region(&self.device, "q4.hc_ffn");
+            let t4 = prof.then(|| sync_now(&self.device));
+            #[cfg(target_os = "macos")]
+            let ffn_hc_target = {
+                let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
+                    self.layers[il + 1]
+                        .hc_attn
+                        .can_fuse_from_part_sq(total_rows)
+                } else if il == last_layer {
+                    self.hc_head.can_fuse_from_part_sq(total_rows)
+                } else {
+                    false
+                };
+                Some(HcCombineTarget {
+                    residual: &res_hc,
+                    inject: &ffn_inject,
+                    want_part_sq,
+                })
+            };
+            let ffn_out = layer.ffn.forward_for_hc_combine(
+                &ffn_in,
+                #[cfg(target_os = "macos")]
+                ffn_hc_target,
+            )?;
+            super::profiling::mark_region(&self.device, "q4.moe");
+            let t5 = prof.then(|| sync_now(&self.device));
+            match ffn_out {
+                BlockOrHcOut::Dense(ffn_out) => {
+                    if il < last_layer && self.layers[il + 1].ple.is_none() {
+                        let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
+                            &res_hc,
+                            &ffn_out,
+                            &ffn_inject,
+                            &self.layers[il + 1].hc_attn,
+                        )?;
+                        res_hc = next_res;
+                        pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
+                    } else if il == last_layer {
+                        let (next_res, head_xn) =
+                            hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
+                        res_hc = next_res;
+                        pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
+                    } else {
+                        res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
+                    }
+                    super::profiling::mark_region(&self.device, "q4.hc_fcomb");
+                }
+                #[cfg(target_os = "macos")]
+                BlockOrHcOut::Combined(next_res, opt_psq) => {
+                    res_hc = next_res;
+                    pre_normed_attn = opt_psq.map(HcPreState::PartSq);
+                }
+            }
+            if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
+                (t0, t1, t2, t3, t4, t5)
+            {
+                let t6 = sync_now(&self.device);
+                profile_record(|p| {
+                    p.hc_attn_ns += t1.duration_since(t0).as_nanos() as u64;
+                    if is_dn {
+                        p.deltanet_ns += t2.duration_since(t1).as_nanos() as u64;
+                    } else {
+                        p.qsa_ns += t2.duration_since(t1).as_nanos() as u64;
+                    }
+                    p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
+                    p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
+                    if !self.device.is_metal() {
+                        p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
+                    }
+                    p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
+                });
+            }
+        }
+
+        for ((mut q4_cache, cache_slot), &rows) in q4_caches
+            .into_iter()
+            .zip(caches.iter_mut())
+            .zip(lane_rows.iter())
+        {
+            q4_cache.position += rows;
+            cache_slot[0] = Some(LayerCache::Qwen4(q4_cache));
+        }
+
+        if layer_ids.contains(&self.num_layers) {
+            let flat_hc = res_hc.reshape((total_rows, self.hc_count * self.hidden_dim))?;
+            record_batched_capture(self.num_layers, &flat_hc, &mut lane_captures)?;
+        }
+
+        let t_head = prof.then(|| sync_now(&self.device));
+        let (head_mixed, _) = match pre_normed_attn.take() {
+            Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
+            #[cfg(target_os = "macos")]
+            Some(HcPreState::PartSq(psq)) => {
+                match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
+                    Some(out) => out,
+                    None => self.hc_head.forward(&res_hc)?,
+                }
+            }
+            None => self.hc_head.forward(&res_hc)?,
+        };
+        let all_logits = {
+            #[cfg(target_os = "macos")]
+            if self.device.is_metal() && head_mixed.rank() == 2 {
+                let rows = head_mixed.dim(0)?;
+                if (1..=8).contains(&rows)
+                    && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
+                {
+                    super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
+                } else if rows == 2 {
+                    self.lm_head
+                        .forward(&head_mixed.unsqueeze(0)?)?
+                        .squeeze(0)?
+                } else {
+                    self.lm_head.forward(&head_mixed)?
+                }
+            } else {
+                self.lm_head.forward(&head_mixed)?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.lm_head.forward(&head_mixed)?
+            }
+        };
+        super::profiling::mark_region(&self.device, "q4.head_lm");
+        if let Some(t0) = t_head {
+            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+            profile_record(|p| p.head_lm_ns += dt);
+        }
+
+        let mut results = Vec::with_capacity(n_lanes);
+        let mut offset = 0usize;
+        for (lane_idx, (&rows, captures)) in lane_rows.iter().zip(lane_captures).enumerate() {
+            let lane_logits = all_logits.narrow(0, offset, rows)?.contiguous()?;
+            offset += rows;
+            let lane_logits = if squeeze_single_row_logits && rows == 1 {
+                lane_logits.squeeze(0)?
+            } else {
+                lane_logits
+            };
+            let captured = captures
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    slot.with_context(|| {
+                        format!(
+                            "Qwen4 lane {lane_idx} failed to capture feature {}",
+                            layer_ids[i]
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            results.push((lane_logits, captured));
+        }
+        Ok(results)
     }
 }
 
@@ -6533,6 +8410,112 @@ impl ModelArchitecture for Qwen4ExpStage {
 
     fn decode_batch_uses_packed_cache(&self) -> bool {
         false
+    }
+
+    fn supports_decode_batch(&self) -> bool {
+        true
+    }
+
+    fn supports_speculative_batch(&self) -> bool {
+        true
+    }
+
+    fn supports_mrope_batch(&self) -> bool {
+        true
+    }
+
+    fn forward_decode_batch(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+    ) -> Result<Vec<Tensor>> {
+        let mrope_deltas = vec![None; tokens.len()];
+        self.forward_decode_batch_with_mrope(tokens, caches, batch_cache, positions, &mrope_deltas)
+    }
+
+    fn forward_decode_batch_with_mrope(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        _batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<Vec<Tensor>> {
+        let lane_tokens: Vec<&[u32]> = tokens.iter().map(std::slice::from_ref).collect();
+        let outputs = self.forward_batched_lanes(
+            &lane_tokens,
+            caches,
+            positions,
+            mrope_deltas,
+            &[],
+            false,
+            true,
+        )?;
+        Ok(outputs.into_iter().map(|(logits, _)| logits).collect())
+    }
+
+    fn forward_decode_batch_with_captures(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        _batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+    ) -> Result<Vec<(Tensor, Vec<Tensor>)>> {
+        let lane_tokens: Vec<&[u32]> = tokens.iter().map(std::slice::from_ref).collect();
+        self.forward_batched_lanes(
+            &lane_tokens,
+            caches,
+            positions,
+            mrope_deltas,
+            layer_ids,
+            false,
+            true,
+        )
+    }
+
+    fn forward_speculative_batch(
+        &self,
+        inputs: &[Vec<u32>],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+        layer_ids: &[usize],
+    ) -> Result<Vec<SpeculativeBatchOutput>> {
+        let mrope_deltas = vec![None; inputs.len()];
+        self.forward_speculative_batch_with_mrope(
+            inputs,
+            caches,
+            positions,
+            &mrope_deltas,
+            layer_ids,
+        )
+    }
+
+    fn forward_speculative_batch_with_mrope(
+        &self,
+        inputs: &[Vec<u32>],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+    ) -> Result<Vec<SpeculativeBatchOutput>> {
+        let lane_tokens: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        let outputs = self.forward_batched_lanes(
+            &lane_tokens,
+            caches,
+            positions,
+            mrope_deltas,
+            layer_ids,
+            true,
+            false,
+        )?;
+        Ok(outputs
+            .into_iter()
+            .map(|(logits, captures)| SpeculativeBatchOutput { logits, captures })
+            .collect())
     }
 
     fn fixed_cache_bytes(&self, verification_rows: usize) -> Result<usize> {
@@ -6689,6 +8672,22 @@ impl ModelArchitecture for Qwen4ExpStage {
     }
 
     fn speculative_output_head(&self, rows: &Tensor) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if self.device.is_metal() && rows.rank() == 2 {
+            let n_rows = rows.dim(0)?;
+            if (1..=8).contains(&n_rows)
+                && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
+            {
+                return super::qwen4_metal::q8_0_mv_multi(w, rows, out_dim, in_dim)
+                    .map_err(Into::into);
+            } else if n_rows == 2 {
+                return self
+                    .lm_head
+                    .forward(&rows.unsqueeze(0)?)?
+                    .squeeze(0)
+                    .map_err(Into::into);
+            }
+        }
         self.lm_head.forward(rows)
     }
 
@@ -8236,6 +10235,8 @@ mod tests {
                 draft: true,
                 tokens: prompt_67,
                 image_keys: &[],
+                mrope_positions: None,
+                mrope_decode_delta: None,
                 cache: &live.cache,
                 speculative: live.speculative_cache.as_ref(),
                 sliding_layers: &[],
@@ -8267,6 +10268,8 @@ mod tests {
                 draft: true,
                 tokens: &prompt_68,
                 image_keys: &[],
+                mrope_positions: None,
+                mrope_decode_delta: None,
                 cache: &live.cache,
                 speculative: live.speculative_cache.as_ref(),
                 sliding_layers: &[],
@@ -8394,6 +10397,247 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_and_mtp_mrope_multimodal_disk_kv_persistence_and_parity() -> Result<()> {
+        use crate::disk_kv_cache::{
+            CheckpointKind, SnapshotSource, flush_disk_kv_cache, load_best_snapshot_with_mrope,
+            save_snapshot,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-mm-disk-target.gguf");
+        let mtp_path = dir.path().join("qwen4-mm-disk-mtp.gguf");
+        let kv_dir = dir.path().join("kv-store-mm");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut stage = PipelineStage::from_gguf(
+            &target_path,
+            LayerRange::try_solo(SYNTH_LAYERS)?,
+            &Device::Cpu,
+            None,
+        )?;
+        let mut options = crate::EngineOptions::default();
+        options.speculative.allow_approximate = true;
+        stage.set_options(options)?;
+        stage.attach_speculative_draft(&mtp_path)?;
+
+        // 1. Construct a 15-token Turn 1 multimodal M-RoPE prompt (15 % kpool(2) == 1 -> non-empty idx_tail_k!):
+        //    [5 text] + [4-token 2x2 image] + [6 text] = 15 tokens.
+        //    Max M-RoPE coordinate = 12, so decode_delta = 13 - 15 = -2.
+        let mut turn1_tokens = vec![1u32, 2, 3, 4, 5, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG];
+        turn1_tokens.extend_from_slice(&[10, 11, 12, 13, 14, 15]);
+        assert_eq!(turn1_tokens.len(), 15);
+        let img_emb = stage.embed_tokens(&[20, 21, 22, 23])?;
+        let digest = [0xCDu8; 32];
+        let image_key = crate::architectures::ImageSpanKey {
+            start: 5,
+            len: 4,
+            digest,
+        };
+        let turn1_pos = MropePositionIds::new(
+            vec![0, 1, 2, 3, 4, 5, 5, 5, 5, 7, 8, 9, 10, 11, 12],
+            vec![0, 1, 2, 3, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12],
+            vec![0, 1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11, 12],
+        )?;
+        assert_eq!(turn1_pos.decode_delta(turn1_tokens.len())?, -2);
+
+        // Cold Turn 1 speculative prefill baseline.
+        let mut emb_pieces = vec![stage.embed_tokens(&turn1_tokens[..5])?, img_emb];
+        emb_pieces.push(stage.embed_tokens(&turn1_tokens[9..])?);
+        let turn1_emb = Tensor::cat(&emb_pieces.iter().collect::<Vec<_>>(), 0)?;
+        let mut live = stage.new_session_state();
+        let StageOutput::Logits(logits_t1) = stage.speculative_prefill_with_session(
+            &mut live,
+            StageInput::positioned_activations(turn1_emb, turn1_pos.clone())
+                .with_tokens(turn1_tokens.clone()),
+            turn1_tokens.len(),
+            0,
+        )?
+        else {
+            anyhow::bail!("expected logits");
+        };
+        assert_eq!(live.mrope_decode_delta, Some(-2));
+
+        save_snapshot(
+            &kv_dir,
+            256 * 1024 * 1024,
+            SnapshotSource {
+                scope: "q4-mm-disk",
+                draft: true,
+                tokens: &turn1_tokens,
+                image_keys: std::slice::from_ref(&image_key),
+                mrope_positions: Some(&turn1_pos),
+                mrope_decode_delta: live.mrope_decode_delta,
+                cache: &live.cache,
+                speculative: live.speculative_cache.as_ref(),
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&logits_t1),
+                has_embedded_prompt: true,
+                fixed_cache_allocation_tokens: live.fixed_cache_allocation_tokens,
+                kind: CheckpointKind::Turn,
+            },
+        )?;
+        flush_disk_kv_cache();
+
+        // Check immediate post-image MTP proposal at position 15 on live state (`pending_pos = [12, 12, 12]`).
+        let live_t1_ver = stage
+            .begin_speculative_verification(&mut live, 29, 4)?
+            .expect("live MTP verify right after Turn 1 must run");
+        let live_t1_proposed = live_t1_ver.proposed.clone();
+        stage.abort_speculative_verification(&mut live, live_t1_ver);
+
+        // Advance live reference by 4 follow-up tokens crossing kpool boundaries (15 -> 19),
+        // forcing QsaLayerCache to pool idx_tail_k using restored idx_pos.
+        let follow = [24u32, 25, 26, 27];
+        let mut live_ext_t = turn1_pos.temporal().to_vec();
+        let mut live_ext_h = turn1_pos.height().to_vec();
+        let mut live_ext_w = turn1_pos.width().to_vec();
+        for p in 15..19 {
+            let c = (p as i64 - 2) as u32;
+            live_ext_t.push(c);
+            live_ext_h.push(c);
+            live_ext_w.push(c);
+        }
+        let turn2_tokens: Vec<u32> = turn1_tokens.iter().copied().chain(follow).collect();
+        let turn2_pos = MropePositionIds::new(live_ext_t, live_ext_h, live_ext_w)?;
+        let mut ref_logits = logits_t1.clone();
+        for (idx, &tok) in follow.iter().enumerate() {
+            let pos = 15 + idx;
+            let StageOutput::Logits(l) = stage.speculative_prefill_with_session(
+                &mut live,
+                StageInput::positioned_activations(
+                    stage.embed_tokens(&[tok])?,
+                    MropePositionIds::text_with_delta(pos, -2, 1)?,
+                )
+                .with_tokens(vec![tok]),
+                1,
+                pos,
+            )?
+            else {
+                anyhow::bail!("expected logits");
+            };
+            ref_logits = l;
+        }
+        let ref_ver = stage
+            .begin_speculative_verification(&mut live, 31, 4)?
+            .expect("live MTP verify after M-RoPE extension must run");
+        let ref_proposed = ref_ver.proposed.clone();
+        stage.abort_speculative_verification(&mut live, ref_ver);
+        stage.clear_session_state(&mut live);
+
+        // 2. Restore Turn 1 from disk with draft enabled: check immediate MTP parity AND extension parity!
+        let restored = load_best_snapshot_with_mrope(
+            &kv_dir,
+            "q4-mm-disk",
+            &turn2_tokens,
+            std::slice::from_ref(&image_key),
+            Some(&turn2_pos),
+            true,
+            &Device::Cpu,
+        )?
+        .expect("expected M-RoPE disk snapshot hit");
+        assert_eq!(restored.reused, 15);
+        assert!(restored.has_embedded_prompt);
+        assert_eq!(restored.mrope_decode_delta, Some(-2));
+        assert!(restored.speculative_cache.is_some());
+        let diff_t1 = max_abs_diff(&logits_t1, restored.logits.as_ref().unwrap())?;
+        assert!(diff_t1 < 1e-4, "restored Turn 1 logits diverged: {diff_t1}");
+
+        let mut state = stage.new_session_state();
+        state.cache = restored.cache;
+        state.speculative_cache = restored.speculative_cache;
+        state.next_position = 15;
+        state.kv_cache_tokens = 15;
+        state.has_embedded_prompt = restored.has_embedded_prompt;
+        state.mrope_decode_delta = restored.mrope_decode_delta;
+        let (cap, alloc) = crate::architectures::kv_cache_allocation_tokens(&state.cache)?;
+        state.kv_cache_lane_capacity_tokens = cap;
+        state.kv_cache_allocation_tokens = alloc;
+        state.kv_token_budget.replace(0, 15);
+        state.kv_token_budget.replace_allocated(0, alloc);
+
+        let restored_t1_ver = stage
+            .begin_speculative_verification(&mut state, 29, 4)?
+            .expect("restored MTP verify right after Turn 1 must run");
+        assert_eq!(
+            restored_t1_ver.proposed, live_t1_proposed,
+            "restored Qwen4 M-RoPE MTP Turn-1 proposals diverged (check pending_pos / idx_pos)"
+        );
+        stage.abort_speculative_verification(&mut state, restored_t1_ver);
+
+        let mut got_logits = restored.logits.unwrap();
+        for (idx, &tok) in follow.iter().enumerate() {
+            let pos = 15 + idx;
+            let StageOutput::Logits(l) = stage.speculative_prefill_with_session(
+                &mut state,
+                StageInput::positioned_activations(
+                    stage.embed_tokens(&[tok])?,
+                    MropePositionIds::text_with_delta(pos, -2, 1)?,
+                )
+                .with_tokens(vec![tok]),
+                1,
+                pos,
+            )?
+            else {
+                anyhow::bail!("expected logits");
+            };
+            got_logits = l;
+        }
+        let diff = max_abs_diff(&ref_logits, &got_logits)?;
+        assert!(
+            diff < 1e-4,
+            "Qwen4 M-RoPE disk restore (15 tok, non-empty idx_tail_k) diverged: max_abs_diff={diff}"
+        );
+        let got_ver = stage
+            .begin_speculative_verification(&mut state, 31, 4)?
+            .expect("restored MTP verify after M-RoPE extension must run");
+        assert_eq!(
+            got_ver.proposed, ref_proposed,
+            "restored Qwen4 M-RoPE MTP extension proposals diverged from live state"
+        );
+        stage.abort_speculative_verification(&mut state, got_ver);
+        stage.clear_session_state(&mut state);
+
+        // 3. Mismatched M-RoPE coordinates and plain 1D query must NOT hit the M-RoPE disk snapshot!
+        let mut alt_w = turn1_pos.width().to_vec();
+        alt_w[6] = 99;
+        let alt_pos = MropePositionIds::new(
+            turn1_pos.temporal().to_vec(),
+            turn1_pos.height().to_vec(),
+            alt_w,
+        )?;
+        assert!(
+            load_best_snapshot_with_mrope(
+                &kv_dir,
+                "q4-mm-disk",
+                &turn1_tokens,
+                &[image_key],
+                Some(&alt_pos),
+                true,
+                &Device::Cpu,
+            )?
+            .is_none(),
+            "mismatched M-RoPE coordinates must not hit Qwen4 disk checkpoint"
+        );
+        assert!(
+            load_best_snapshot_with_mrope(
+                &kv_dir,
+                "q4-mm-disk",
+                &turn1_tokens,
+                &[],
+                None,
+                true,
+                &Device::Cpu,
+            )?
+            .is_none(),
+            "plain 1D query must not hit Qwen4 M-RoPE disk checkpoint"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn qwen4_budgets_pregrow_eviction_and_rollback_guards() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let target_path = dir.path().join("qwen4-guards.gguf");
@@ -8460,7 +10704,7 @@ mod tests {
                     &device,
                 )?)?),
                 idx_tail_buf: None,
-                idx_tail_pin: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+                idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
                 idx_pos: (0..5).map(|i| [i as u32; 3]).collect(),
                 idx_rollback: None,
             };
@@ -8469,6 +10713,552 @@ mod tests {
                 qsa.discard_newest(2).is_err(),
                 "discard_newest without rollback snapshot must error when tail_len < rem"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_idx_tail_buf_cow_allows_linear_graph_decode_and_detaches_on_branch() -> Result<()> {
+        let device = Device::Cpu;
+        let kpool = 4usize;
+        let make_cache = |len: usize| -> Result<QsaLayerCache> {
+            let k = Tensor::zeros((1, 2, len, 16), DType::F16, &device)?;
+            let v = Tensor::zeros((1, 2, len, 16), DType::F16, &device)?;
+            let kv = PreallocatedKvCache::from_f16(k, v)?;
+            let tail = (!len.is_multiple_of(kpool))
+                .then(|| Tensor::zeros((len % kpool, 16), DType::F16, &device))
+                .transpose()?;
+            Ok(QsaLayerCache {
+                kv,
+                kpool,
+                idx_tail_k: tail,
+                idx_pooled_k: None,
+                idx_tail_buf: Some(Tensor::zeros((kpool, 16), DType::F16, &device)?),
+                idx_tail_owner: Arc::new(QsaTailBufOwner::new()),
+                idx_pos: (0..len).map(|i| [i as u32; 3]).collect(),
+                idx_rollback: None,
+            })
+        };
+
+        // 1. Linear per-step CUDA-graph capture (checkpoint -> append -> drop) across an entire pool
+        //    must keep reusing the same `idx_tail_buf` without detaching.
+        let mut linear = make_cache(4)?;
+        linear.idx_tail_k = None;
+        for step in 4..8 {
+            let cp = linear.checkpoint();
+            assert!(!linear.prepare_idx_tail_buf_for_append(step, kpool));
+            assert!(linear.idx_tail_buf.is_some());
+            linear.kv.len = step + 1;
+            linear.idx_tail_k = (!(step + 1).is_multiple_of(kpool))
+                .then(|| Tensor::zeros(((step + 1) % kpool, 16), DType::F16, &device))
+                .transpose()?;
+            drop(cp);
+        }
+
+        // 2. Branching from a live len=5 checkpoint after another owner wrote slot 1 (len=6)
+        //    must detach `idx_tail_buf` so sibling's slot 1 is preserved.
+        let mut branch_a = make_cache(5)?;
+        let mut branch_b = branch_a.checkpoint();
+        assert!(!branch_a.prepare_idx_tail_buf_for_append(5, kpool));
+        branch_a.kv.len = 6;
+        branch_a.idx_tail_k = Some(Tensor::zeros((2, 16), DType::F16, &device)?);
+        assert!(
+            branch_b.prepare_idx_tail_buf_for_append(5, kpool),
+            "branch resuming from shared len=5 checkpoint after len=6 write must detach"
+        );
+        assert!(branch_b.idx_tail_buf.is_none());
+        drop(branch_a);
+
+        // 3. Multi-checkpoint (C1 at len=5, advance to len=6, C2 at len=6, resume C1 at len=5)
+        //    must detach while C2 is still alive.
+        let mut base = make_cache(5)?;
+        let mut c1 = base.checkpoint();
+        assert!(!base.prepare_idx_tail_buf_for_append(5, kpool));
+        base.kv.len = 6;
+        base.idx_tail_k = Some(Tensor::zeros((2, 16), DType::F16, &device)?);
+        let c2 = base.checkpoint();
+        assert!(
+            c1.prepare_idx_tail_buf_for_append(5, kpool),
+            "resuming C1 while C2 holds len=6 tail view must detach"
+        );
+        assert!(c1.idx_tail_buf.is_none());
+        drop(c2);
+        drop(base);
+
+        // 4. Failed-capture rollback: restore from checkpoint and drop mutated copy -> strong_count == 1
+        //    so retrying at len=5 reuses `idx_tail_buf` without detaching.
+        let mut failed = make_cache(5)?;
+        let restored = failed.checkpoint();
+        assert!(!failed.prepare_idx_tail_buf_for_append(5, kpool));
+        drop(failed);
+        let mut restored = restored;
+        assert!(
+            !restored.prepare_idx_tail_buf_for_append(5, kpool),
+            "unique restored owner after failed capture rollback must reuse idx_tail_buf"
+        );
+        assert!(restored.idx_tail_buf.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_decode_batch_matches_scalar_across_ragged_lanes_with_sparse_qsa_and_mrope_cpu_and_metal()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("qwen4-decode-batch.gguf");
+        write_synthetic_qwen4_gguf(&path, GgmlDType::Q5_0)?;
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+
+        let prompt_short = vec![1u32, 5, 9];
+        // 10 tokens (> SYNTH_IDX_TOPK = 4) triggers sparse QSA k-pool indexing + tail.
+        let prompt_sparse = vec![2u32, 6, 10, 14, 18, 22, 26, 30, 34, 38];
+        // Multimodal M-RoPE prompt: 2 text + 4 image (2x2) + 2 text -> decode delta = -2.
+        let prompt_mm = vec![1u32, 2, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, 10, 11];
+        let mm_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 4, 5],
+            vec![0, 1, 2, 2, 3, 3, 4, 5],
+            vec![0, 1, 2, 3, 2, 3, 4, 5],
+        )?;
+        let decode_steps: [[u32; 3]; 4] = [[13, 42, 15], [17, 46, 19], [21, 50, 23], [25, 54, 27]];
+
+        for device in devices {
+            let mut stage = PipelineStage::from_gguf(
+                &path,
+                LayerRange::try_solo(SYNTH_LAYERS)?,
+                &device,
+                None,
+            )?;
+            assert!(stage.supports_decode_batch());
+            assert!(!stage.decode_batch_uses_packed_cache());
+
+            let img_emb = stage.embed_tokens(&[20, 21, 22, 23])?;
+            let prefix = stage.embed_tokens(&prompt_mm[..2])?;
+            let suffix = stage.embed_tokens(&prompt_mm[6..])?;
+            let mm_emb = Tensor::cat(&[&prefix, &img_emb, &suffix], 0)?;
+            let mm_input = StageInput::positioned_activations(mm_emb, mm_pos.clone())
+                .with_tokens(prompt_mm.clone());
+
+            // Reference scalar sessions.
+            let mut ref_a = stage.new_session_state();
+            let mut ref_b = stage.new_session_state();
+            let mut ref_c = stage.new_session_state();
+            stage.prefill_with_session(
+                &mut ref_a,
+                StageInput::Tokens(prompt_short.clone()),
+                prompt_short.len(),
+                0,
+            )?;
+            stage.prefill_with_session(
+                &mut ref_b,
+                StageInput::Tokens(prompt_sparse.clone()),
+                prompt_sparse.len(),
+                0,
+            )?;
+            stage.prefill_with_session(&mut ref_c, mm_input.clone(), prompt_mm.len(), 0)?;
+            ref_c.mrope_decode_delta = Some(-2);
+
+            // Batched sessions with identical prefixes.
+            let mut bat_a = stage.new_session_state();
+            let mut bat_b = stage.new_session_state();
+            let mut bat_c = stage.new_session_state();
+            stage.prefill_with_session(
+                &mut bat_a,
+                StageInput::Tokens(prompt_short.clone()),
+                prompt_short.len(),
+                0,
+            )?;
+            stage.prefill_with_session(
+                &mut bat_b,
+                StageInput::Tokens(prompt_sparse.clone()),
+                prompt_sparse.len(),
+                0,
+            )?;
+            stage.prefill_with_session(&mut bat_c, mm_input, prompt_mm.len(), 0)?;
+            bat_c.mrope_decode_delta = Some(-2);
+
+            let tol = if device.is_metal() { 2e-3 } else { 1e-4 };
+            for (step_idx, toks) in decode_steps.iter().enumerate() {
+                let pos_a = ref_a.next_position;
+                let ref_logits_a = extract_logits(stage.forward_with_session(
+                    &mut ref_a,
+                    StageInput::Tokens(vec![toks[0]]),
+                    1,
+                    pos_a,
+                )?)?;
+                let pos_b = ref_b.next_position;
+                let ref_logits_b = extract_logits(stage.forward_with_session(
+                    &mut ref_b,
+                    StageInput::Tokens(vec![toks[1]]),
+                    1,
+                    pos_b,
+                )?)?;
+                let pos_c = ref_c.next_position;
+                let mm_pos_step = MropePositionIds::text_with_delta(pos_c, -2, 1)?;
+                let mm_in = StageInput::positioned_activations(
+                    stage.embed_tokens(&[toks[2]])?,
+                    mm_pos_step,
+                )
+                .with_tokens(vec![toks[2]]);
+                let ref_logits_c =
+                    extract_logits(stage.forward_with_session(&mut ref_c, mm_in, 1, pos_c)?)?;
+
+                let bat_logits = stage.forward_decode_batch_with_sessions(
+                    &mut [&mut bat_a, &mut bat_b, &mut bat_c],
+                    toks,
+                )?;
+                assert_eq!(bat_logits.len(), 3);
+                for (lane, (ref_l, bat_l)) in [ref_logits_a, ref_logits_b, ref_logits_c]
+                    .iter()
+                    .zip(&bat_logits)
+                    .enumerate()
+                {
+                    let diff = max_abs_diff(ref_l, bat_l)?;
+                    assert!(
+                        diff < tol,
+                        "decode batch parity mismatch on {device:?} step={step_idx} lane={lane}: max_abs_diff={diff} (tol={tol})"
+                    );
+                }
+            }
+
+            // Verify cache states remain valid for a subsequent scalar decode step on every lane.
+            let tail_tok = 7u32;
+            let ref_tail_pos = ref_b.next_position;
+            let ref_tail = extract_logits(stage.forward_with_session(
+                &mut ref_b,
+                StageInput::Tokens(vec![tail_tok]),
+                1,
+                ref_tail_pos,
+            )?)?;
+            let bat_tail_pos = bat_b.next_position;
+            let bat_tail = extract_logits(stage.forward_with_session(
+                &mut bat_b,
+                StageInput::Tokens(vec![tail_tok]),
+                1,
+                bat_tail_pos,
+            )?)?;
+            let diff = max_abs_diff(&ref_tail, &bat_tail)?;
+            assert!(
+                diff < tol,
+                "post-batch scalar continuation mismatch on {device:?}: max_abs_diff={diff}"
+            );
+
+            drop((ref_a, ref_b, ref_c, bat_a, bat_b, bat_c));
+            assert_eq!(stage.total_kv_cache_tokens(), 0);
+            assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_speculative_batch_matches_single_lane_mtp_with_mrope_and_rollback_cpu_and_metal()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-spec-batch-target.gguf");
+        let mtp_path = dir.path().join("qwen4-spec-batch-mtp.gguf");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+
+        let prompt_a = vec![1u32, 4, 7, 10, 13];
+        let prompt_b = vec![2u32, 5, 8, 11, 14, 17, 20, 23, 26];
+        let prompt_mm = vec![
+            1u32, 2, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, 10, 11, 12, 13,
+        ];
+        let mm_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 4, 5, 6, 7],
+            vec![0, 1, 2, 2, 3, 3, 4, 5, 6, 7],
+            vec![0, 1, 2, 3, 2, 3, 4, 5, 6, 7],
+        )?;
+
+        for device in devices {
+            let mut stage = PipelineStage::from_gguf(
+                &target_path,
+                LayerRange::try_solo(SYNTH_LAYERS)?,
+                &device,
+                None,
+            )?;
+            let mut opts = crate::EngineOptions::default();
+            opts.speculative.allow_approximate = true;
+            opts.speculative.shared_verification = true;
+            opts.speculative.fallback = false;
+            stage.set_options(opts)?;
+            stage.attach_speculative_draft(&mtp_path)?;
+            assert!(
+                stage.supports_speculative_batch(),
+                "Qwen4 MTP stage must support shared speculative batching on {device:?}"
+            );
+            assert_eq!(stage.effective_speculative_block_size()?, Some(4));
+
+            let img_emb = stage.embed_tokens(&[20, 21, 22, 23])?;
+            let make_mm_span = || crate::architectures::ImageEmbeddingSpan {
+                start: 2,
+                embeddings: img_emb.clone(),
+                bidirectional: false,
+                digest: Some([0xCDu8; 32]),
+            };
+
+            let greedy = SamplingParams {
+                temperature: 0.0,
+                max_tokens: 10,
+                ..Default::default()
+            };
+
+            // 1. Greedy single-lane MTP reference vs shared speculative batch (including M-RoPE lane!).
+            let mut ref_a =
+                GenerationSession::new(&stage, prompt_a.clone(), greedy.clone(), vec![]);
+            let mut ref_b =
+                GenerationSession::new(&stage, prompt_b.clone(), greedy.clone(), vec![]);
+            let mut ref_c = GenerationSession::new_with_positioned_image_spans(
+                &stage,
+                prompt_mm.clone(),
+                vec![make_mm_span()],
+                mm_pos.clone(),
+                greedy.clone(),
+                vec![],
+            )?;
+            while !ref_a.is_finished() {
+                ref_a.step(&mut stage)?;
+            }
+            while !ref_b.is_finished() {
+                ref_b.step(&mut stage)?;
+            }
+            while !ref_c.is_finished() {
+                ref_c.step(&mut stage)?;
+            }
+
+            let mut bat_a =
+                GenerationSession::new(&stage, prompt_a.clone(), greedy.clone(), vec![]);
+            let mut bat_b =
+                GenerationSession::new(&stage, prompt_b.clone(), greedy.clone(), vec![]);
+            let mut bat_c = GenerationSession::new_with_positioned_image_spans(
+                &stage,
+                prompt_mm.clone(),
+                vec![make_mm_span()],
+                mm_pos.clone(),
+                greedy.clone(),
+                vec![],
+            )?;
+            // Prefill all three sessions first.
+            bat_a.step(&mut stage)?;
+            bat_b.step(&mut stage)?;
+            bat_c.step(&mut stage)?;
+            assert!(bat_a.can_speculative_batch(&stage));
+            assert!(bat_b.can_speculative_batch(&stage));
+            assert!(bat_c.can_speculative_batch(&stage));
+
+            let mut batch_rounds = 0usize;
+            while !(bat_a.is_finished() && bat_b.is_finished() && bat_c.is_finished()) {
+                if bat_a.can_speculative_batch(&stage)
+                    && bat_b.can_speculative_batch(&stage)
+                    && bat_c.can_speculative_batch(&stage)
+                {
+                    let res = GenerationSession::step_speculative_batch(
+                        &mut stage,
+                        &mut [&mut bat_a, &mut bat_b, &mut bat_c],
+                    )
+                    .map_err(|e| anyhow::anyhow!("step_speculative_batch failed: {e:?}"))?;
+                    for lane_res in res {
+                        lane_res?;
+                    }
+                    batch_rounds += 1;
+                } else {
+                    for s in [&mut bat_a, &mut bat_b, &mut bat_c] {
+                        if !s.is_finished() {
+                            s.step(&mut stage)?;
+                        }
+                    }
+                }
+            }
+            assert!(
+                batch_rounds >= 2,
+                "expected at least 2 shared speculative verification rounds on {device:?}, got {batch_rounds}"
+            );
+            assert_eq!(bat_a.generated(), ref_a.generated());
+            assert_eq!(bat_b.generated(), ref_b.generated());
+            assert_eq!(bat_c.generated(), ref_c.generated());
+            drop((ref_a, ref_b, ref_c, bat_a, bat_b, bat_c));
+
+            // 2. Temperature > 0 (DraftSampling rejection sampling) across concurrent lanes.
+            let sampled_params = SamplingParams {
+                temperature: 0.7,
+                top_k: 8,
+                top_p: 0.9,
+                max_tokens: 10,
+                ..Default::default()
+            };
+            let mut s0 =
+                GenerationSession::new(&stage, prompt_a.clone(), sampled_params.clone(), vec![]);
+            let mut s1 =
+                GenerationSession::new(&stage, prompt_b.clone(), sampled_params.clone(), vec![]);
+            s0.step(&mut stage)?;
+            s1.step(&mut stage)?;
+            let mut sampled_batch_rounds = 0usize;
+            while !(s0.is_finished() && s1.is_finished()) {
+                if s0.can_speculative_batch(&stage) && s1.can_speculative_batch(&stage) {
+                    let res = GenerationSession::step_speculative_batch(
+                        &mut stage,
+                        &mut [&mut s0, &mut s1],
+                    )
+                    .map_err(|e| anyhow::anyhow!("sampled step_speculative_batch failed: {e:?}"))?;
+                    for lane_res in res {
+                        lane_res?;
+                    }
+                    sampled_batch_rounds += 1;
+                } else {
+                    if !s0.is_finished() {
+                        s0.step(&mut stage)?;
+                    }
+                    if !s1.is_finished() {
+                        s1.step(&mut stage)?;
+                    }
+                }
+            }
+            assert!(sampled_batch_rounds >= 1);
+            assert_eq!(s0.generated().len(), 10);
+            assert_eq!(s1.generated().len(), 10);
+            drop((s0, s1));
+
+            assert_eq!(stage.total_kv_cache_tokens(), 0);
+            assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_batched_decode_syncs_mtp_cache_and_resumes_single_lane_speculative_cpu_and_metal()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("qwen4-hybrid-target.gguf");
+        let mtp_path = dir.path().join("qwen4-hybrid-mtp.gguf");
+        write_synthetic_qwen4_gguf(&target_path, GgmlDType::Q5_0)?;
+        write_synthetic_qwen4_mtp_gguf(&mtp_path)?;
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+
+        let prompt_a = vec![1u32, 4, 7, 10, 13];
+        let prompt_b = vec![2u32, 5, 8, 11, 14, 17, 20, 23, 26];
+        let prompt_mm = vec![
+            1u32, 2, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, SYNTH_IMG, 10, 11, 12, 13,
+        ];
+        let mm_pos = MropePositionIds::new(
+            vec![0, 1, 2, 2, 2, 2, 4, 5, 6, 7],
+            vec![0, 1, 2, 2, 3, 3, 4, 5, 6, 7],
+            vec![0, 1, 2, 3, 2, 3, 4, 5, 6, 7],
+        )?;
+
+        for device in devices {
+            let mut stage = PipelineStage::from_gguf(
+                &target_path,
+                LayerRange::try_solo(SYNTH_LAYERS)?,
+                &device,
+                None,
+            )?;
+            let mut opts = crate::EngineOptions::default();
+            opts.speculative.allow_approximate = true;
+            opts.speculative.shared_verification = false;
+            opts.speculative.fallback = false;
+            stage.set_options(opts)?;
+            stage.attach_speculative_draft(&mtp_path)?;
+            assert!(stage.prefers_decode_batch_over_speculative());
+
+            let img_emb = stage.embed_tokens(&[20, 21, 22, 23])?;
+            let make_mm_span = || crate::architectures::ImageEmbeddingSpan {
+                start: 2,
+                embeddings: img_emb.clone(),
+                bidirectional: false,
+                digest: Some([0xEFu8; 32]),
+            };
+            let greedy = SamplingParams {
+                temperature: 0.0,
+                max_tokens: 12,
+                ..Default::default()
+            };
+
+            // Reference single-lane runs (MTP active from start to finish).
+            let mut ref_a =
+                GenerationSession::new(&stage, prompt_a.clone(), greedy.clone(), vec![]);
+            let mut ref_c = GenerationSession::new_with_positioned_image_spans(
+                &stage,
+                prompt_mm.clone(),
+                vec![make_mm_span()],
+                mm_pos.clone(),
+                greedy.clone(),
+                vec![],
+            )?;
+            while !ref_a.is_finished() {
+                ref_a.step(&mut stage)?;
+            }
+            while !ref_c.is_finished() {
+                ref_c.step(&mut stage)?;
+            }
+
+            // Concurrent sessions: prefill, run 4 tensor-batched decode steps
+            // (with batched 1-layer MTP cache sync), then drop peer lanes and
+            // finish solo via MTP speculative decoding.
+            let mut bat_a =
+                GenerationSession::new(&stage, prompt_a.clone(), greedy.clone(), vec![]);
+            let mut bat_b =
+                GenerationSession::new(&stage, prompt_b.clone(), greedy.clone(), vec![]);
+            let mut bat_c = GenerationSession::new_with_positioned_image_spans(
+                &stage,
+                prompt_mm.clone(),
+                vec![make_mm_span()],
+                mm_pos.clone(),
+                greedy.clone(),
+                vec![],
+            )?;
+            bat_a.step(&mut stage)?;
+            bat_b.step(&mut stage)?;
+            bat_c.step(&mut stage)?;
+
+            for _ in 0..4 {
+                assert!(bat_a.decode_batch_position(&stage).is_some());
+                assert!(bat_b.decode_batch_position(&stage).is_some());
+                assert!(bat_c.decode_batch_position(&stage).is_some());
+                GenerationSession::step_decode_batch(
+                    &mut stage,
+                    &mut [&mut bat_a, &mut bat_b, &mut bat_c],
+                )
+                .map_err(|e| anyhow::anyhow!("hybrid step_decode_batch failed: {e:?}"))?;
+            }
+            assert_eq!(bat_a.speculative_stats().passes, 0);
+            assert_eq!(bat_c.speculative_stats().passes, 0);
+
+            // Drop lane B and resume solo MTP on both lane A and M-RoPE lane C!
+            drop(bat_b);
+            while !bat_a.is_finished() {
+                bat_a.step(&mut stage)?;
+            }
+            while !bat_c.is_finished() {
+                bat_c.step(&mut stage)?;
+            }
+            assert!(
+                bat_a.speculative_stats().passes >= 1,
+                "lane A must seamlessly resume MTP after batched decode on {device:?}"
+            );
+            assert!(
+                bat_c.speculative_stats().passes >= 1,
+                "M-RoPE lane C must seamlessly resume MTP after batched decode on {device:?}"
+            );
+            assert_eq!(bat_a.generated(), ref_a.generated());
+            assert_eq!(bat_c.generated(), ref_c.generated());
+
+            drop((ref_a, ref_c, bat_a, bat_c));
+            assert_eq!(stage.total_kv_cache_tokens(), 0);
+            assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
         }
         Ok(())
     }

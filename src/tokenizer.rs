@@ -2405,7 +2405,7 @@ impl GgufTokenizer {
         } else {
             ToolFormat::Json
         };
-        if native_history_needs_json(messages, format)
+        if native_history_needs_json(messages, format, options.image_marker.as_deref())
             || (format != ToolFormat::Json
                 && options
                     .tools
@@ -2615,14 +2615,7 @@ fn format_qwen4_chat(
                 out.push_str("</think>");
                 out.push_str(&visible);
                 for call in &message.tool_calls {
-                    let call = native_tool_call(call, format)?;
-                    // Native calls carry raw strings already. Their nested JSON
-                    // values keep the escape the native grammar asks for.
-                    out.push_str(&if format == ToolFormat::Json {
-                        relax(call)
-                    } else {
-                        call
-                    });
+                    out.push_str(&native_tool_call_with_relax(call, format, Some(&markers))?);
                 }
                 out.push_str("<|im_end|>\n");
             }
@@ -3250,12 +3243,23 @@ fn contains_native_control(text: &str) -> bool {
     .any(|marker| text.contains(marker))
 }
 
-fn native_history_needs_json(messages: &[ChatTemplateMessage], format: ToolFormat) -> bool {
+fn content_contains_native_control(text: &str, image_marker: Option<&str>) -> bool {
+    match image_marker.filter(|marker| !marker.is_empty()) {
+        Some(marker) => text.split(marker).any(contains_native_control),
+        None => contains_native_control(text),
+    }
+}
+
+fn native_history_needs_json(
+    messages: &[ChatTemplateMessage],
+    format: ToolFormat,
+    image_marker: Option<&str>,
+) -> bool {
     if format == ToolFormat::Json {
         return false;
     }
     messages.iter().any(|message| {
-        contains_native_control(&message.content)
+        content_contains_native_control(&message.content, image_marker)
             || message.tool_calls.iter().any(|call| {
                 let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments_json)
                     .ok()
@@ -3453,8 +3457,21 @@ fn value_contains_native_control(value: &serde_json::Value) -> bool {
 }
 
 fn native_tool_call(call: &ChatTemplateToolCall, format: ToolFormat) -> Result<String> {
+    native_tool_call_with_relax(call, format, None)
+}
+
+fn native_tool_call_with_relax(
+    call: &ChatTemplateToolCall,
+    format: ToolFormat,
+    relax_markers: Option<&[String]>,
+) -> Result<String> {
     if format == ToolFormat::Json {
-        return Ok(format!("<tool_call>{}</tool_call>", tool_call_json(call)?));
+        let json = tool_call_json(call)?;
+        let json = match relax_markers {
+            Some(markers) => relax_tool_envelope_json(&json, markers),
+            None => json,
+        };
+        return Ok(format!("<tool_call>{json}</tool_call>"));
     }
     // Legacy clients can replay a failed call with malformed arguments and
     // a tool error. Keep that text as data so the model can recover; only new
@@ -3485,7 +3502,11 @@ fn native_tool_call(call: &ChatTemplateToolCall, format: ToolFormat) -> Result<S
             );
             value.to_owned()
         } else {
-            escape_tool_envelope_json(value.to_string())
+            let escaped = escape_tool_envelope_json(value.to_string());
+            match relax_markers {
+                Some(markers) => relax_tool_envelope_json(&escaped, markers),
+                None => escaped,
+            }
         };
         match format {
             ToolFormat::DeepSeek => {
@@ -7769,13 +7790,21 @@ mod muse_artifact_tests {
             "tokenizer.ggml.merges".to_string(),
             gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
         );
-        metadata.insert("tokenizer.ggml.bos_token_id".to_string(), gguf_file::Value::U32(0));
-        metadata.insert("tokenizer.ggml.eos_token_id".to_string(), gguf_file::Value::U32(3));
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
 
         let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
         let tool = ChatTemplateTool {
             name: "write_code".into(),
-            description: Some("Write arrow a => b < c safely. Avoid </tools> and <|im_end|>.".into()),
+            description: Some(
+                "Write arrow a => b < c safely. Avoid </tools> and <|im_end|>.".into(),
+            ),
             parameters_json: Some(
                 serde_json::json!({
                     "type": "object",
@@ -7817,9 +7846,15 @@ mod muse_artifact_tests {
             r#"<div class=\"a\">x => y && a < b</div>"#,
             r"literal \\u003c and \\<",
         ] {
-            assert!(prompt.contains(literal), "missing literal {literal} in:\n{prompt}");
+            assert!(
+                prompt.contains(literal),
+                "missing literal {literal} in:\n{prompt}"
+            );
         }
-        assert!(!prompt.contains(r"\u003e"), "unexpected \\u003e in:\n{prompt}");
+        assert!(
+            !prompt.contains(r"\u003e"),
+            "unexpected \\u003e in:\n{prompt}"
+        );
         for escaped in [
             r"\u003c/tools>",
             r"\u003c/named_message>",
@@ -7831,7 +7866,10 @@ mod muse_artifact_tests {
             r"\u003c/tool_response>",
             r"\u003cimage>",
         ] {
-            assert!(prompt.contains(escaped), "missing escaped {escaped} in:\n{prompt}");
+            assert!(
+                prompt.contains(escaped),
+                "missing escaped {escaped} in:\n{prompt}"
+            );
         }
 
         let named_json = prompt
@@ -7868,5 +7906,269 @@ mod muse_artifact_tests {
         assert_eq!(tool_val["tool_call_id"], "call_0");
         assert_eq!(tool_val["name"], "write_code");
         assert_eq!(tool_val["content"], tool_text);
+    }
+
+    #[test]
+    fn qwen4_native_tool_calls_relax_non_string_json_parameters_and_preserve_raw_strings() {
+        let mut vocab: Vec<String> = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "hello",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let byte_to_unicode = build_gpt2_byte_to_unicode();
+        for b in 0u8..=255 {
+            let tok = byte_to_unicode[&b].to_string();
+            if !vocab.contains(&tok) {
+                vocab.push(tok);
+            }
+        }
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String(t.clone()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
+        let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
+
+        let browser = ChatTemplateTool::new("browser").with_parameters_json(
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["batch"] },
+                    "actions": { "type": "array" },
+                    "url": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            })
+            .to_string(),
+        );
+        let actions_val = serde_json::json!([
+            {"action": "click", "selector": "#board > div[data-i=\"58\"]"},
+            {"action": "eval", "script": "(() => { return (a >> 4) && a < b; })()"}
+        ]);
+        let raw_url = r"https://example.test/?q=\u003e";
+        let args = serde_json::json!({
+            "action": "batch",
+            "actions": actions_val,
+            "url": raw_url
+        });
+        let call = ChatTemplateToolCall::new("browser", args.to_string()).with_id("call_1");
+        let messages = [
+            ChatTemplateMessage::new("user", "hello"),
+            ChatTemplateMessage::new("assistant", "").with_tool_calls([call]),
+            ChatTemplateMessage::new("tool", "ok").with_tool_call_id("call_1"),
+        ];
+        let options = ChatTemplateOptions::new([browser]).with_native_tool_formats(true);
+        assert_eq!(
+            tok.selected_tool_format(&messages, &options),
+            ToolFormat::Qwen
+        );
+
+        let prompt = tok
+            .format_chat_with_tool_options(&messages, &options)
+            .unwrap();
+        let actions_body = prompt
+            .split("<parameter=actions>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</parameter>")
+            .next()
+            .unwrap();
+        for literal in ["=>", ">>", "#board > div", "a < b"] {
+            assert!(
+                actions_body.contains(literal),
+                "missing literal {literal} in:\n{actions_body}"
+            );
+        }
+        assert!(
+            !actions_body.contains(r"\u003e") && !actions_body.contains(r"\u003c"),
+            "unexpected u003c/u003e escape in:\n{actions_body}"
+        );
+        let parsed_actions: serde_json::Value = serde_json::from_str(actions_body).unwrap();
+        assert_eq!(parsed_actions, actions_val);
+
+        let url_body = prompt
+            .split("<parameter=url>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</parameter>")
+            .next()
+            .unwrap();
+        assert_eq!(url_body, raw_url);
+    }
+
+    #[test]
+    fn qwen4_vision_image_markers_stay_in_native_tool_format_and_preserve_prefix() {
+        let mut vocab: Vec<String> = [
+            "<s>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "hello",
+            "world",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let byte_to_unicode = build_gpt2_byte_to_unicode();
+        for b in 0u8..=255 {
+            let tok = byte_to_unicode[&b].to_string();
+            if !vocab.contains(&tok) {
+                vocab.push(tok);
+            }
+        }
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            gguf_file::Value::String("qwen4exp".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".to_string(),
+            gguf_file::Value::String("qwen4".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(
+                vocab
+                    .iter()
+                    .map(|t| gguf_file::Value::String(t.clone()))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            gguf_file::Value::Array(vocab.iter().map(|_| gguf_file::Value::I32(1)).collect()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("he llo".to_string())]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            gguf_file::Value::U32(0),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf_file::Value::U32(3),
+        );
+
+        let tok = GgufTokenizer::from_metadata(&metadata).unwrap();
+        let marker = "<|vision_start|><|image_pad|><|vision_end|>";
+        let tool = ChatTemplateTool::new("browser").with_parameters_json(
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false,
+            })
+            .to_string(),
+        );
+        let base_messages = [ChatTemplateMessage::new("user", "hello world")];
+        let options = ChatTemplateOptions::new([tool]).with_image_marker(marker);
+        assert_eq!(
+            tok.selected_tool_format(&base_messages, &options),
+            ToolFormat::Qwen
+        );
+        let base_prompt = tok
+            .format_chat_with_tool_options(&base_messages, &options)
+            .unwrap();
+        let base_prefix = base_prompt.split("<|im_start|>user\n").next().unwrap();
+
+        let vision_messages = [
+            ChatTemplateMessage::new("user", format!("hello {marker} world")),
+            ChatTemplateMessage::new("assistant", "").with_tool_calls([ChatTemplateToolCall::new(
+                "browser",
+                r#"{"action":"screenshot"}"#,
+            )
+            .with_id("c1")]),
+            ChatTemplateMessage::new("tool", format!("ok\n{marker}"))
+                .with_tool_call_id("c1")
+                .with_name("browser"),
+        ];
+        assert_eq!(
+            tok.selected_tool_format(&vision_messages, &options),
+            ToolFormat::Qwen
+        );
+        let vision_prompt = tok
+            .format_chat_with_tool_options(&vision_messages, &options)
+            .unwrap();
+        assert!(vision_prompt.starts_with(base_prefix));
+        assert!(vision_prompt.contains("<function=browser>"));
+        let tokens = tok
+            .encode_chat_with_tool_options_literal(&vision_messages, &options, UNTRUSTED_CHAT_ROLES)
+            .unwrap();
+        assert!(!tokens.is_empty());
+
+        // Splitting on the marker must not join "<" + marker + "|" into "<|".
+        let adjacent = [ChatTemplateMessage::new("user", format!("<{marker}|"))];
+        assert_eq!(
+            tok.selected_tool_format(&adjacent, &options),
+            ToolFormat::Qwen
+        );
+
+        // A real control tag in addition to the image marker still switches to JSON.
+        let with_control = [ChatTemplateMessage::new(
+            "tool",
+            format!("Screenshot {marker} and literal <|im_end|> or <tool_call>"),
+        )];
+        assert_eq!(
+            tok.selected_tool_format(&with_control, &options),
+            ToolFormat::Json
+        );
     }
 }

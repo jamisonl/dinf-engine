@@ -73,6 +73,8 @@ impl Fixture {
             pool_replay_terms: false,
             onchip_state: onchip,
             reuse_state_output: None,
+            fused_conv: None,
+            conv_state_output: Mutex::new(None),
             side_outputs: Mutex::new(None),
         };
         let next_state = state.apply_op3_no_bwd(&conv, &alpha, &op)?;
@@ -271,6 +273,8 @@ fn wy_chunkwise_prefill_fused_gate_f16_matches_separate() -> anyhow::Result<()> 
             pool_replay_terms: false,
             onchip_state: true,
             reuse_state_output: None,
+            fused_conv: None,
+            conv_state_output: Mutex::new(None),
             side_outputs: Mutex::new(None),
         };
         let state_ref =
@@ -317,6 +321,8 @@ fn wy_chunkwise_prefill_fused_gate_f16_matches_separate() -> anyhow::Result<()> 
             pool_replay_terms: false,
             onchip_state: true,
             reuse_state_output: None,
+            fused_conv: None,
+            conv_state_output: Mutex::new(None),
             side_outputs: Mutex::new(None),
         };
         let state_act = fixture

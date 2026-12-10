@@ -2200,17 +2200,57 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
         Ok((sorted_route_ids, sorted_experts))
     }
 
+    type RouteSortCache = Option<(candle_core::TensorId, Tensor, Tensor)>;
+    type GatherKey = (
+        candle_core::cuda_backend::DeviceId,
+        candle_core::TensorId,
+        candle_core::TensorId,
+        usize,
+        usize,
+        i32,
+        u32,
+        u32,
+    );
+    type GatherCache = Option<(
+        GatherKey,
+        std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<half::f16>>,
+    )>;
+    type TileCache = Option<(
+        (
+            candle_core::cuda_backend::DeviceId,
+            candle_core::TensorId,
+            usize,
+        ),
+        std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>>,
+    )>;
+
+    thread_local! {
+        // NOTE: Keying by `TensorId` assumes callers do not mutate `input` or
+        // `expert_ids` in place between projections; `clear_prompt_caches`
+        // drops retained device buffers at pass, chunk, and stage boundaries.
+        static LAST_ROUTES: std::cell::RefCell<RouteSortCache> =
+            const { std::cell::RefCell::new(None) };
+        static LAST_GATHER: std::cell::RefCell<GatherCache> =
+            const { std::cell::RefCell::new(None) };
+        static LAST_TILES: std::cell::RefCell<TileCache> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Drop thread-local CUDA prompt route/gather/tile caches so temporary
+    /// device buffers are returned promptly after a chunk or forward pass.
+    pub(crate) fn clear_prompt_caches() {
+        LAST_ROUTES.with(|slot| *slot.borrow_mut() = None);
+        LAST_GATHER.with(|slot| *slot.borrow_mut() = None);
+        LAST_TILES.with(|slot| *slot.borrow_mut() = None);
+    }
+
     /// [`sort_routes`] of a prompt's expert IDs, remembering the last result
     /// on this thread. A layer routes its gate/up and its down projection by
     /// the same IDs tensor, so the second one reuses the first one's sort.
     /// Tensor IDs are never reused, so a hit is always that same tensor.
     fn sorted_routes_of(expert_ids: &Tensor) -> anyhow::Result<(Tensor, Tensor)> {
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<(candle_core::TensorId, Tensor, Tensor)>> =
-                const { std::cell::RefCell::new(None) };
-        }
         let id = expert_ids.id();
-        let hit = LAST.with(|last| {
+        let hit = LAST_ROUTES.with(|last| {
             last.borrow()
                 .as_ref()
                 .filter(|(key, _, _)| *key == id)
@@ -2220,7 +2260,7 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
             return Ok(sorted);
         }
         let sorted = sort_routes(&expert_ids.flatten_all()?.contiguous()?)?;
-        LAST.with(|last| {
+        LAST_ROUTES.with(|last| {
             *last.borrow_mut() = Some((id, sorted.0.clone(), sorted.1.clone()));
         });
         Ok(sorted)
@@ -2483,22 +2523,10 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
                 } else {
                     self.activation_kind
                 };
-                type GatherKey = (
-                    candle_core::cuda_backend::DeviceId,
-                    candle_core::TensorId,
-                    candle_core::TensorId,
-                    usize,
-                    usize,
-                    i32,
-                    u32,
-                    u32,
-                );
-                thread_local! {
-                    static LAST_GATHER: std::cell::RefCell<Option<(GatherKey, std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<half::f16>>)>> =
-                        const { std::cell::RefCell::new(None) };
-                    static LAST_TILES: std::cell::RefCell<Option<((candle_core::cuda_backend::DeviceId, candle_core::TensorId, usize), std::rc::Rc<candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>>)>> =
-                        const { std::cell::RefCell::new(None) };
-                }
+                // Only cache the gathered activation across projections when the
+                // input is unrouted (`[tokens, 1, hidden]`), which gate and up
+                // share; per-route `down_proj` inputs are single-use.
+                let can_reuse_gather = geometry.input_rows == 1;
                 let gather_key: GatherKey = (
                     device.id(),
                     self.input_id,
@@ -2509,12 +2537,17 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
                     beta.to_bits(),
                     linear_beta.to_bits(),
                 );
-                let cached_gather = LAST_GATHER.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .filter(|(k, _)| *k == gather_key)
-                        .map(|(_, s)| std::rc::Rc::clone(s))
-                });
+                let cached_gather = if can_reuse_gather {
+                    LAST_GATHER.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .filter(|(k, _)| *k == gather_key)
+                            .map(|(_, s)| std::rc::Rc::clone(s))
+                    })
+                } else {
+                    LAST_GATHER.with(|slot| *slot.borrow_mut() = None);
+                    None
+                };
                 let gathered = match cached_gather {
                     Some(slice) => slice,
                     None => {
@@ -2559,9 +2592,11 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
                         }
                         .w()?;
                         let rc = std::rc::Rc::new(gathered);
-                        LAST_GATHER.with(|slot| {
-                            *slot.borrow_mut() = Some((gather_key, std::rc::Rc::clone(&rc)));
-                        });
+                        if can_reuse_gather {
+                            LAST_GATHER.with(|slot| {
+                                *slot.borrow_mut() = Some((gather_key, std::rc::Rc::clone(&rc)));
+                            });
+                        }
                         rc
                     }
                 };
@@ -3342,9 +3377,9 @@ DINF_MMA_ENTRY(dinf_moe_q6_k_grouped_mma, DINF_Q6_K)"#
 
 #[cfg(feature = "cuda")]
 pub(super) use cuda::{
-    RawExpertFormat, forward, forward_candle_k_quant, forward_grouped_wmma, forward_raw,
-    forward_raw_after_situ, forward_raw_situ, forward_relu_squared, precompile, precompile_raw,
-    supports, supports_f32_decode, supports_grouped_wmma,
+    RawExpertFormat, clear_prompt_caches, forward, forward_candle_k_quant, forward_grouped_wmma,
+    forward_raw, forward_raw_after_situ, forward_raw_situ, forward_relu_squared, precompile,
+    precompile_raw, supports, supports_f32_decode, supports_grouped_wmma,
 };
 
 #[cfg(test)]

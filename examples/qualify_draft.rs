@@ -103,16 +103,17 @@ fn main() -> Result<()> {
         &device,
         None,
     )?;
-    stage.attach_speculative_draft(Path::new(&args[1]))?;
-    ensure!(stage.speculative_decoding_enabled(), "draft did not attach");
     let approximate = std::env::var("DINF_ALLOW_APPROXIMATE_SPECULATIVE").as_deref() == Ok("1");
     stage.set_options(EngineOptions {
         speculative: SpeculativeOptions {
             allow_approximate: approximate,
+            attach_slower_drafts: true,
             ..Default::default()
         },
         ..Default::default()
     })?;
+    stage.attach_speculative_draft(Path::new(&args[1]))?;
+    ensure!(stage.speculative_decoding_enabled(), "draft did not attach");
     let greedy = SamplingParams {
         temperature: 0.0,
         max_tokens: count,

@@ -127,6 +127,30 @@ kernel void dinf_weighted_route_sum_f32(
   out[gid] = sum;
 }
 
+kernel void dinf_weighted_route_sum_f32_vec4(
+    device const float *routes [[buffer(0)]],
+    device const float *weights [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &top_k [[buffer(3)]],
+    constant uint &hidden_dim [[buffer(4)]],
+    constant uint &elements4 [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= elements4) {
+    return;
+  }
+  const uint h4 = hidden_dim >> 2;
+  const uint token = gid / h4;
+  const uint col4 = gid - token * h4;
+  device const float4 *r4 = (device const float4 *)routes;
+  device float4 *o4 = (device float4 *)out;
+  const ulong base = ulong(token) * ulong(top_k);
+  float4 sum = float4(0.0f);
+  for (uint route = 0; route < top_k; ++route) {
+    sum += r4[(base + route) * ulong(h4) + col4] * weights[base + route];
+  }
+  o4[gid] = sum;
+}
+
 // dinf_weighted_route_sum_f32 with each route weight times its expert's
 // output scale, `scales[ids[route]]`.
 kernel void dinf_expert_scaled_route_sum_f32(
@@ -657,8 +681,9 @@ typedef struct {
 
 void dequantize_q8_0(device const block_q8_0 *xb, short il, thread half4x4 &reg) {
     const half d = xb->d;
-    FOR_UNROLL (int i = 0; i < 16; ++i) {
-        reg[i / 4][i % 4] = xb->qs[i + 16 * il] * d;
+    device const int8_t *qs = xb->qs + 16 * il;
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        reg[i] = half4(*(device const packed_char4 *)(qs + i * 4)) * d;
     }
 }
 
@@ -962,15 +987,21 @@ typedef float dinf_input_t;
 #ifdef DINF_TILE_ROWS_256
 #define DINF_TILE_ROWS 256
 #define DINF_WEIGHT_TILE_BYTES 16384
+#ifndef DINF_MATMUL_SIMDGROUPS
 #define DINF_MATMUL_SIMDGROUPS 16
+#endif
 #elif defined(DINF_TILE_ROWS_128)
 #define DINF_TILE_ROWS 128
 #define DINF_WEIGHT_TILE_BYTES 8192
+#ifndef DINF_MATMUL_SIMDGROUPS
 #define DINF_MATMUL_SIMDGROUPS 8
+#endif
 #else
 #define DINF_TILE_ROWS 64
 #define DINF_WEIGHT_TILE_BYTES 4096
+#ifndef DINF_MATMUL_SIMDGROUPS
 #define DINF_MATMUL_SIMDGROUPS 4
+#endif
 #endif
 
 #ifdef DINF_HALF_INPUT
@@ -984,7 +1015,11 @@ typedef float dinf_input_t;
 #endif
 kernel void DINF_KERNEL_NAME(
     device const uchar *weights [[buffer(0)]],
+#ifdef DINF_INPUT_HALF
+    device const half *input [[buffer(1)]],
+#else
     device const float *input [[buffer(1)]],
+#endif
     device float *output [[buffer(2)]],
     device const uint *counts [[buffer(3)]],
     device const uint *route_map [[buffer(4)]],
@@ -1006,6 +1041,11 @@ kernel void DINF_KERNEL_NAME(
     uint3 threads [[threads_per_threadgroup]]) {
     constexpr uint tile_rows = DINF_TILE_ROWS;
     constexpr uint tile_routes = DINF_ROUTE_TILE;
+#ifdef DINF_ROUTE_CHUNKS_2
+    constexpr uint max_routes = tile_routes * 2;
+#else
+    constexpr uint max_routes = tile_routes;
+#endif
     constexpr uint tile_k = DINF_K_TILE;
     constexpr uint chunks = tile_k / 16;          // 16-value dequant chunks per row
     constexpr uint row_threads = 2;               // threads per weight row
@@ -1022,7 +1062,7 @@ kernel void DINF_KERNEL_NAME(
         route_start = tile.y;
     } else {
         expert = group.z;
-        route_start = group.x * tile_routes;
+        route_start = group.x * max_routes;
     }
     const uint expert_rows = counts[expert];
     if (route_start >= expert_rows) {
@@ -1040,7 +1080,12 @@ kernel void DINF_KERNEL_NAME(
     const uint row_start = group.y * tile_rows;
     const uint valid_rows = min(tile_rows, out_dim - row_start);
 #endif
-    const uint valid_routes = min(tile_routes, expert_rows - route_start);
+    const uint valid_routes = min(max_routes, expert_rows - route_start);
+    const uint routes0 = min(tile_routes, valid_routes);
+#ifdef DINF_ROUTE_CHUNKS_2
+    const bool has_chunk1 = valid_routes > tile_routes;
+    const uint routes1 = has_chunk1 ? (valid_routes - tile_routes) : 0u;
+#endif
 
     threadgroup half *weight_tile_data = (threadgroup half *)shared_memory;      // [rows][k]
     threadgroup half *input_tile_data = weight_tile_data + tile_rows * tile_k;   // [routes][k]
@@ -1058,6 +1103,15 @@ kernel void DINF_KERNEL_NAME(
     FOR_UNROLL (ushort i = 0; i < destination.get_capacity(); ++i) {
         destination[i] = 0.0f;
     }
+#ifdef DINF_ROUTE_CHUNKS_2
+    auto destination1 = matmul.get_destination_cooperative_tensor<
+        decltype(input_tile), decltype(weight_tile), float>();
+    if (has_chunk1) {
+        FOR_UNROLL (ushort i = 0; i < destination1.get_capacity(); ++i) {
+            destination1[i] = 0.0f;
+        }
+    }
+#endif
 
     if (tid < valid_routes) {
         const uint flat_route = route_map[expert * batch + route_start + tid];
@@ -1123,8 +1177,16 @@ kernel void DINF_KERNEL_NAME(
         for (uint v = tid; v < input_vectors; v += threads.x) {
             const uint route = v / (tile_k / 4);
             const uint k4 = (v % (tile_k / 4)) * 4;
+#ifdef DINF_INPUT_HALF
+            half4 hval = half4(0.h);
+            if (route < routes0 && k_start + k4 < in_dim) {
+                hval = half4(*(device const packed_half4 *)(
+                    input + route_input_offsets[route] + k_start + k4));
+            }
+            *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = hval;
+#else
             float4 value = 0.0f;
-            if (route < valid_routes && k_start + k4 < in_dim) {
+            if (route < routes0 && k_start + k4 < in_dim) {
                 value = *(device const packed_float4 *)(
                     input + route_input_offsets[route] + k_start + k4);
                 if (relu_squared != 0) {
@@ -1133,9 +1195,40 @@ kernel void DINF_KERNEL_NAME(
                 }
             }
             *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = half4(value);
+#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         matmul.run(input_tile, weight_tile, destination);
+#ifdef DINF_ROUTE_CHUNKS_2
+        if (has_chunk1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint v = tid; v < input_vectors; v += threads.x) {
+                const uint route = v / (tile_k / 4);
+                const uint k4 = (v % (tile_k / 4)) * 4;
+#ifdef DINF_INPUT_HALF
+                half4 hval = half4(0.h);
+                if (route < routes1 && k_start + k4 < in_dim) {
+                    hval = half4(*(device const packed_half4 *)(
+                        input + route_input_offsets[tile_routes + route] + k_start + k4));
+                }
+                *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = hval;
+#else
+                float4 value = 0.0f;
+                if (route < routes1 && k_start + k4 < in_dim) {
+                    value = *(device const packed_float4 *)(
+                        input + route_input_offsets[tile_routes + route] + k_start + k4);
+                    if (relu_squared != 0) {
+                        value = max(value, 0.0f);
+                        value *= value;
+                    }
+                }
+                *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = half4(value);
+#endif
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            matmul.run(input_tile, weight_tile, destination1);
+        }
+#endif
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1143,7 +1236,35 @@ kernel void DINF_KERNEL_NAME(
     auto result = tensor(result_data, dextents<int32_t, 2>(int(tile_rows), int(tile_routes)));
     destination.store(result);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint index = tid; index < valid_routes * valid_rows; index += threads.x) {
+#ifndef DINF_GEGLU_ROWS
+    if ((valid_rows & 3u) == 0u && (out_dim & 3u) == 0u) {
+        const uint vr4 = valid_rows >> 2;
+        const float escale = DINF_EXPERT_SCALE(expert);
+        for (uint index = tid; index < routes0 * vr4; index += threads.x) {
+            const uint route = index / vr4;
+            const uint row4 = (index - route * vr4) << 2;
+            const uint flat_route = route_map[expert * batch + route_start + route];
+            const float4 v = *(threadgroup const float4 *)(result_data + route * tile_rows + row4);
+            *(device float4 *)(output + flat_route * out_dim + row_start + row4) = v * escale;
+        }
+#ifdef DINF_ROUTE_CHUNKS_2
+        if (has_chunk1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            destination1.store(result);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint index = tid; index < routes1 * vr4; index += threads.x) {
+                const uint route = index / vr4;
+                const uint row4 = (index - route * vr4) << 2;
+                const uint flat_route = route_map[expert * batch + route_start + tile_routes + route];
+                const float4 v = *(threadgroup const float4 *)(result_data + route * tile_rows + row4);
+                *(device float4 *)(output + flat_route * out_dim + row_start + row4) = v * escale;
+            }
+        }
+#endif
+        return;
+    }
+#endif
+    for (uint index = tid; index < routes0 * valid_rows; index += threads.x) {
         const uint route = index / valid_rows;
         const uint row = index - route * valid_rows;
         const uint flat_route = route_map[expert * batch + route_start + route];
@@ -1166,17 +1287,53 @@ kernel void DINF_KERNEL_NAME(
             result_data[route * tile_rows + row] * DINF_EXPERT_SCALE(expert);
 #endif
     }
+#ifdef DINF_ROUTE_CHUNKS_2
+    if (has_chunk1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        destination1.store(result);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint index = tid; index < routes1 * valid_rows; index += threads.x) {
+            const uint route = index / valid_rows;
+            const uint row = index - route * valid_rows;
+            const uint flat_route = route_map[expert * batch + route_start + tile_routes + route];
+#ifdef DINF_GEGLU_ROWS
+            const float x = result_data[route * tile_rows + row];
+            const float up = result_data[route * tile_rows + half_rows + row];
+            float activated;
+            if (x > 5.0f) {
+                activated = x;
+            } else {
+                const float x_cube = (x * x) * x;
+                const float alpha = x + 0.044715f * x_cube;
+                const float beta = float(M_2_SQRTPI_F * M_SQRT1_2_F) * alpha;
+                activated = 0.5f * x * (1.0f + precise::tanh(beta));
+            }
+            output[flat_route * ff + gate_start + row] = activated * up;
+#else
+            output[flat_route * out_dim + row_start + row] =
+                result_data[route * tile_rows + row] * DINF_EXPERT_SCALE(expert);
+#endif
+        }
+    }
+#endif
 }
 #ifdef DINF_GATE_UP
 #define DINF_CAT2(a, b) a##b
 #define DINF_CAT(a, b) DINF_CAT2(a, b)
+#ifndef DINF_GATE_UP_K_TILE
+#define DINF_GATE_UP_K_TILE 32
+#endif
 // Fused gate and up projections for SwiGLU experts: both weight tiles share
 // one activation tile and route table; the epilogue writes
 // silu(gate) * up (same formula as dinf_silu_mul_f32) once.
 kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     device const uchar *gate_weights [[buffer(0)]],
     device const float *input [[buffer(1)]],
+#ifdef DINF_OUTPUT_HALF
+    device half *output [[buffer(2)]],
+#else
     device float *output [[buffer(2)]],
+#endif
     device const uint *counts [[buffer(3)]],
     device const uint *route_map [[buffer(4)]],
     constant uint &in_dim [[buffer(5)]],
@@ -1197,7 +1354,13 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     uint3 threads [[threads_per_threadgroup]]) {
     constexpr uint tile_rows = DINF_TILE_ROWS;
     constexpr uint tile_routes = 32;
-    constexpr uint tile_k = 32;
+#ifdef DINF_ROUTE_CHUNKS_2
+    constexpr uint max_routes = 64;
+#else
+    constexpr uint max_routes = 32;
+#endif
+    constexpr uint tile_k = DINF_GATE_UP_K_TILE;
+    constexpr uint chunks = tile_k / 16;
 
     uint expert;
     uint route_start;
@@ -1211,7 +1374,7 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
         route_start = tile.y;
     } else {
         expert = group.z;
-        route_start = group.x * tile_routes;
+        route_start = group.x * max_routes;
     }
     const uint expert_rows = counts[expert];
     if (route_start >= expert_rows) {
@@ -1219,11 +1382,16 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     }
     const uint row_start = group.y * tile_rows;
     const uint valid_rows = min(tile_rows, out_dim - row_start);
-    const uint valid_routes = min(tile_routes, expert_rows - route_start);
+    const uint valid_routes = min(max_routes, expert_rows - route_start);
+    const uint routes0 = min(tile_routes, valid_routes);
+#ifdef DINF_ROUTE_CHUNKS_2
+    const bool has_chunk1 = valid_routes > tile_routes;
+    const uint routes1 = has_chunk1 ? (valid_routes - tile_routes) : 0u;
+#endif
 
     threadgroup half *gate_tile_data = (threadgroup half *)shared_memory;      // [rows][k]
     threadgroup half *up_tile_data = gate_tile_data + tile_rows * tile_k;      // [rows][k]
-    threadgroup half *input_tile_data = up_tile_data + tile_rows * tile_k;     // [routes][k]
+    threadgroup half *input_tile_data = up_tile_data + tile_rows * tile_k;     // [32][k]
     threadgroup uint *route_input_offsets =
         (threadgroup uint *)(input_tile_data + tile_routes * tile_k);
     auto gate_tile = tensor(gate_tile_data, dextents<int32_t, 2>(int(tile_k), int(tile_rows)));
@@ -1242,6 +1410,18 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
         gate_acc[i] = 0.0f;
         up_acc[i] = 0.0f;
     }
+#ifdef DINF_ROUTE_CHUNKS_2
+    auto gate_acc1 = matmul.get_destination_cooperative_tensor<
+        decltype(input_tile), decltype(gate_tile), float>();
+    auto up_acc1 = matmul.get_destination_cooperative_tensor<
+        decltype(input_tile), decltype(up_tile), float>();
+    if (has_chunk1) {
+        FOR_UNROLL (ushort i = 0; i < gate_acc1.get_capacity(); ++i) {
+            gate_acc1[i] = 0.0f;
+            up_acc1[i] = 0.0f;
+        }
+    }
+#endif
 
     if (tid < valid_routes) {
         const uint flat_route = route_map[expert * batch + route_start + tid];
@@ -1251,16 +1431,83 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    constexpr uint input_vectors = tile_routes * tile_k / 4;
+#if (DINF_MATMUL_SIMDGROUPS * 32) == (2 * DINF_TILE_ROWS * 2)
+    // Split threadgroup cleanly in half by simdgroup: lower half loads gate,
+    // upper half loads up (2 threads/row, adjacent threads read adjacent halves of a Q8_0 block).
+    constexpr uint half_threads = tile_rows * 2;
+    constexpr uint row_threads = 2;
+    constexpr uint chunks_per_thread = chunks / row_threads;
+    const bool is_up = tid >= half_threads;
+    const uint ltid = tid - (is_up ? half_threads : 0u);
+    const uint weight_row = ltid / row_threads;
+    const uint weight_part = ltid % row_threads;
+    const uint row_offset = expert * weight_expert_bytes + (row_start + weight_row) * weight_row_bytes;
+    device const DINF_BLOCK_TYPE *w_row =
+        (device const DINF_BLOCK_TYPE *)((is_up ? up_weights : gate_weights) + row_offset);
+    threadgroup half *w_tile_data = is_up ? up_tile_data : gate_tile_data;
+    for (uint k_start = 0; k_start < in_dim; k_start += tile_k) {
+        half4x4 w_vals[chunks_per_thread];
+        FOR_UNROLL (uint c = 0; c < chunks_per_thread; ++c) {
+            const uint local = c * row_threads + weight_part;
+            if (weight_row < valid_rows && k_start + local * 16 < in_dim) {
+                const uint chunk = k_start / 16 + local;
+                DINF_DEQUANTIZE(w_row + chunk / DINF_NL, short(chunk % DINF_NL), w_vals[c]);
+            } else {
+                w_vals[c] = half4x4(0.h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (uint c = 0; c < chunks_per_thread; ++c) {
+            const uint local = c * row_threads + weight_part;
+            threadgroup half4 *w_dst =
+                (threadgroup half4 *)(w_tile_data + weight_row * tile_k + local * 16);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                w_dst[i] = w_vals[c][i];
+            }
+        }
+        for (uint v = tid; v < input_vectors; v += threads.x) {
+            const uint route = v / (tile_k / 4);
+            const uint k4 = (v % (tile_k / 4)) * 4;
+            float4 value = 0.0f;
+            if (route < routes0 && k_start + k4 < in_dim) {
+                value = *(device const packed_float4 *)(
+                    input + route_input_offsets[route] + k_start + k4);
+            }
+            *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = half4(value);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        matmul.run(input_tile, gate_tile, gate_acc);
+        matmul.run(input_tile, up_tile, up_acc);
+#ifdef DINF_ROUTE_CHUNKS_2
+        if (has_chunk1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint v = tid; v < input_vectors; v += threads.x) {
+                const uint route = v / (tile_k / 4);
+                const uint k4 = (v % (tile_k / 4)) * 4;
+                float4 value = 0.0f;
+                if (route < routes1 && k_start + k4 < in_dim) {
+                    value = *(device const packed_float4 *)(
+                        input + route_input_offsets[tile_routes + route] + k_start + k4);
+                }
+                *(threadgroup half4 *)(input_tile_data + route * tile_k + k4) = half4(value);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            matmul.run(input_tile, gate_tile, gate_acc1);
+            matmul.run(input_tile, up_tile, up_acc1);
+        }
+#endif
+    }
+#else
     const uint weight_row = tid / 2;
     const uint weight_part = tid % 2;
     const uint row_offset = expert * weight_expert_bytes + (row_start + weight_row) * weight_row_bytes;
     device const DINF_BLOCK_TYPE *gate_row = (device const DINF_BLOCK_TYPE *)(gate_weights + row_offset);
     device const DINF_BLOCK_TYPE *up_row = (device const DINF_BLOCK_TYPE *)(up_weights + row_offset);
-    constexpr uint input_vectors = tile_routes * tile_k / 4;
     for (uint k_start = 0; k_start < in_dim; k_start += tile_k) {
         half4x4 gate_values = half4x4(0.h);
         half4x4 up_values = half4x4(0.h);
-        if (weight_row < valid_rows) {
+        if (weight_row < valid_rows && k_start + weight_part * 16 < in_dim) {
             const uint chunk = k_start / 16 + weight_part;
             DINF_DEQUANTIZE(gate_row + chunk / DINF_NL, short(chunk % DINF_NL), gate_values);
             DINF_DEQUANTIZE(up_row + chunk / DINF_NL, short(chunk % DINF_NL), up_values);
@@ -1280,7 +1527,7 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
             const uint route = v / (tile_k / 4);
             const uint k4 = (v % (tile_k / 4)) * 4;
             float4 value = 0.0f;
-            if (route < valid_routes) {
+            if (route < routes0 && k_start + k4 < in_dim) {
                 value = *(device const packed_float4 *)(
                     input + route_input_offsets[route] + k_start + k4);
             }
@@ -1290,6 +1537,7 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
         matmul.run(input_tile, gate_tile, gate_acc);
         matmul.run(input_tile, up_tile, up_acc);
     }
+#endif
 
     FOR_UNROLL (ushort i = 0; i < gate_acc.get_capacity(); ++i) {
         const float g = gate_acc[i];
@@ -1300,12 +1548,74 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     auto result = tensor(result_data, dextents<int32_t, 2>(int(tile_rows), int(tile_routes)));
     gate_acc.store(result);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint index = tid; index < valid_routes * valid_rows; index += threads.x) {
+    if ((valid_rows & 3u) == 0u && (out_dim & 3u) == 0u) {
+        const uint vr4 = valid_rows >> 2;
+        for (uint index = tid; index < routes0 * vr4; index += threads.x) {
+            const uint route = index / vr4;
+            const uint row4 = (index - route * vr4) << 2;
+            const uint flat_route = route_map[expert * batch + route_start + route];
+            const float4 v = *(threadgroup const float4 *)(result_data + route * tile_rows + row4);
+#ifdef DINF_OUTPUT_HALF
+            *(device half4 *)(output + flat_route * out_dim + row_start + row4) = half4(v);
+#else
+            *(device float4 *)(output + flat_route * out_dim + row_start + row4) = v;
+#endif
+        }
+#ifdef DINF_ROUTE_CHUNKS_2
+        if (has_chunk1) {
+            FOR_UNROLL (ushort i = 0; i < gate_acc1.get_capacity(); ++i) {
+                const float g = gate_acc1[i];
+                gate_acc1[i] = (g / (1.0f + exp(-g))) * up_acc1[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            gate_acc1.store(result);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint index = tid; index < routes1 * vr4; index += threads.x) {
+                const uint route = index / vr4;
+                const uint row4 = (index - route * vr4) << 2;
+                const uint flat_route = route_map[expert * batch + route_start + tile_routes + route];
+                const float4 v = *(threadgroup const float4 *)(result_data + route * tile_rows + row4);
+#ifdef DINF_OUTPUT_HALF
+                *(device half4 *)(output + flat_route * out_dim + row_start + row4) = half4(v);
+#else
+                *(device float4 *)(output + flat_route * out_dim + row_start + row4) = v;
+#endif
+            }
+        }
+#endif
+        return;
+    }
+    for (uint index = tid; index < routes0 * valid_rows; index += threads.x) {
         const uint route = index / valid_rows;
         const uint row = index - route * valid_rows;
         const uint flat_route = route_map[expert * batch + route_start + route];
+#ifdef DINF_OUTPUT_HALF
+        output[flat_route * out_dim + row_start + row] = half(result_data[route * tile_rows + row]);
+#else
         output[flat_route * out_dim + row_start + row] = result_data[route * tile_rows + row];
+#endif
     }
+#ifdef DINF_ROUTE_CHUNKS_2
+    if (has_chunk1) {
+        FOR_UNROLL (ushort i = 0; i < gate_acc1.get_capacity(); ++i) {
+            const float g = gate_acc1[i];
+            gate_acc1[i] = (g / (1.0f + exp(-g))) * up_acc1[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gate_acc1.store(result);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint index = tid; index < routes1 * valid_rows; index += threads.x) {
+            const uint route = index / valid_rows;
+            const uint row = index - route * valid_rows;
+            const uint flat_route = route_map[expert * batch + route_start + tile_routes + route];
+#ifdef DINF_OUTPUT_HALF
+            output[flat_route * out_dim + row_start + row] = half(result_data[route * tile_rows + row]);
+#else
+            output[flat_route * out_dim + row_start + row] = result_data[route * tile_rows + row];
+#endif
+        }
+    }
+#endif
 }
 #endif
 #else
@@ -1471,7 +1781,7 @@ static EPILOGUE_PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), Comp
 static COMPACT_MOE_LIBRARIES: OnceLock<Mutex<HashMap<DeviceId, Library>>> = OnceLock::new();
 static COMPACT_MOE_PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
     OnceLock::new();
-type Metal4IndexedQ4PipelineKey = (DeviceId, GgmlDType, usize, bool, bool);
+type Metal4IndexedQ4PipelineKey = (DeviceId, GgmlDType, usize, usize, usize, usize, u8);
 type Metal4IndexedQ4PipelineCache = Mutex<HashMap<Metal4IndexedQ4PipelineKey, ComputePipeline>>;
 
 static METAL4_INDEXED_Q4_PIPELINES: OnceLock<Metal4IndexedQ4PipelineCache> = OnceLock::new();
@@ -1511,8 +1821,10 @@ fn metal4_indexed_q4_pipeline(
     device: &candle_core::MetalDevice,
     dtype: GgmlDType,
     tile_rows: usize,
+    route_chunks: usize,
+    simdgroups: usize,
 ) -> Result<ComputePipeline> {
-    metal4_indexed_pipeline(device, dtype, tile_rows, false, false)
+    metal4_indexed_pipeline(device, dtype, tile_rows, route_chunks, 64, simdgroups, 0)
 }
 
 /// Half-input expert kernel over packed `[gate | up]` rows that writes
@@ -1521,11 +1833,13 @@ fn metal4_indexed_geglu_pipeline(
     device: &candle_core::MetalDevice,
     dtype: GgmlDType,
     tile_rows: usize,
+    route_chunks: usize,
+    simdgroups: usize,
 ) -> Result<ComputePipeline> {
     if !metal4_indexed_half_input(dtype) {
         candle_core::bail!("packed GEGLU expert kernel does not support {dtype:?}")
     }
-    metal4_indexed_pipeline(device, dtype, tile_rows, false, true)
+    metal4_indexed_pipeline(device, dtype, tile_rows, route_chunks, 64, simdgroups, 2)
 }
 
 /// Fused SwiGLU gate/up variant of the half-input expert kernel.
@@ -1533,22 +1847,61 @@ fn metal4_indexed_gate_up_pipeline(
     device: &candle_core::MetalDevice,
     dtype: GgmlDType,
     tile_rows: usize,
+    route_chunks: usize,
+    k_tile: usize,
+    simdgroups: usize,
+    output_f16: bool,
 ) -> Result<ComputePipeline> {
     if !metal4_indexed_half_input(dtype) {
         candle_core::bail!("fused gate/up expert kernel does not support {dtype:?}")
     }
-    metal4_indexed_pipeline(device, dtype, tile_rows, true, false)
+    metal4_indexed_pipeline(
+        device,
+        dtype,
+        tile_rows,
+        route_chunks,
+        k_tile,
+        simdgroups,
+        if output_f16 { 3 } else { 1 },
+    )
 }
 
+/// Half-input expert kernel reading F16 activations directly (bit-identical to
+/// F32 input staged to half in the kernel).
+fn metal4_indexed_half_in_pipeline(
+    device: &candle_core::MetalDevice,
+    dtype: GgmlDType,
+    tile_rows: usize,
+    route_chunks: usize,
+    simdgroups: usize,
+) -> Result<ComputePipeline> {
+    if !metal4_indexed_half_input(dtype) {
+        candle_core::bail!("half-input expert kernel does not support {dtype:?}")
+    }
+    metal4_indexed_pipeline(device, dtype, tile_rows, route_chunks, 64, simdgroups, 4)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn metal4_indexed_pipeline(
     device: &candle_core::MetalDevice,
     dtype: GgmlDType,
     tile_rows: usize,
-    gate_up: bool,
-    geglu_rows: bool,
+    route_chunks: usize,
+    k_tile: usize,
+    simdgroups: usize,
+    variant: u8, // 0 = plain, 1 = gate_up f32, 2 = geglu_rows, 3 = gate_up f16 out, 4 = plain f16 in
 ) -> Result<ComputePipeline> {
+    let gate_up = variant == 1 || variant == 3;
     let pipelines = METAL4_INDEXED_Q4_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (device.id(), dtype, tile_rows, gate_up, geglu_rows);
+    let key = (
+        device.id(),
+        dtype,
+        tile_rows,
+        route_chunks,
+        k_tile,
+        simdgroups,
+        variant,
+    );
     if let Some(pipeline) = pipelines.lock().unwrap().get(&key) {
         return Ok(pipeline.clone());
     }
@@ -1557,54 +1910,69 @@ fn metal4_indexed_pipeline(
         128 => "#define DINF_TILE_ROWS_128 1\n",
         _ => "",
     };
+    let simdgroups_define = format!("#define DINF_MATMUL_SIMDGROUPS {simdgroups}\n");
+    let route_chunks_define = if route_chunks == 2 {
+        "#define DINF_ROUTE_CHUNKS_2 1\n"
+    } else {
+        ""
+    };
+    let gate_up_k_define = if gate_up {
+        format!("#define DINF_GATE_UP_K_TILE {k_tile}\n")
+    } else {
+        String::new()
+    };
     let route_offsets = "#define DINF_PRECOMPUTE_ROUTE_OFFSETS 1\n";
-    let gate_up_define = match (gate_up, geglu_rows) {
-        (true, _) => "#define DINF_GATE_UP 1\n",
-        (false, true) => "#define DINF_GEGLU_ROWS 1\n",
-        (false, false) => "",
+    let gate_up_define = match variant {
+        1 => "#define DINF_GATE_UP 1\n",
+        2 => "#define DINF_GEGLU_ROWS 1\n",
+        3 => "#define DINF_GATE_UP 1\n#define DINF_OUTPUT_HALF 1\n",
+        4 => "#define DINF_INPUT_HALF 1\n",
+        _ => "",
     };
     let (source, function_name) = match dtype {
         GgmlDType::F16 if cfg!(test) => (
             format!(
-                "{tile_geometry}{route_offsets}#define DINF_F16_WEIGHTS 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{tile_geometry}{route_offsets}#define DINF_F16_WEIGHTS 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_f16",
         ),
         GgmlDType::Q4_0 => (
-            format!("{tile_geometry}{route_offsets}{METAL4_INDEXED_Q4_MSL}"),
+            format!("{simdgroups_define}{tile_geometry}{route_offsets}{METAL4_INDEXED_Q4_MSL}"),
             "dinf_metal4_indexed_q4_0",
         ),
         GgmlDType::Q4_1 => (
-            format!("{tile_geometry}{route_offsets}#define DINF_Q4_1 1\n{METAL4_INDEXED_Q4_MSL}"),
+            format!(
+                "{simdgroups_define}{tile_geometry}{route_offsets}#define DINF_Q4_1 1\n{METAL4_INDEXED_Q4_MSL}"
+            ),
             "dinf_metal4_indexed_q4_1",
         ),
         GgmlDType::Q8_0 => (
             format!(
-                "{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q8_0 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{route_chunks_define}{gate_up_k_define}{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q8_0 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_q8_0",
         ),
         GgmlDType::Q5_1 => (
             format!(
-                "{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q5_1 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{route_chunks_define}{gate_up_k_define}{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q5_1 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_q5_1",
         ),
         GgmlDType::Q4K => (
             format!(
-                "{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q4_K 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{route_chunks_define}{gate_up_k_define}{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q4_K 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_q4_K",
         ),
         GgmlDType::Q5K => (
             format!(
-                "{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q5_K 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{route_chunks_define}{gate_up_k_define}{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q5_K 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_q5_K",
         ),
         GgmlDType::Q6K => (
             format!(
-                "{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q6_K 1\n{METAL4_INDEXED_Q4_MSL}"
+                "{simdgroups_define}{route_chunks_define}{gate_up_k_define}{gate_up_define}{tile_geometry}{route_offsets}#define DINF_HALF_INPUT 1\n#define DINF_Q6_K 1\n{METAL4_INDEXED_Q4_MSL}"
             ),
             "dinf_metal4_indexed_q6_K",
         ),
@@ -2058,12 +2426,18 @@ impl CustomOp2 for WeightedRouteSum {
             .with_size_for(elements, DType::F32)
             .with_label("dinf-weighted-route-sum")
             .build()?;
+        let use_vec4 = self.expert_scales.is_none()
+            && !self.ordered
+            && hidden_dim.is_multiple_of(4)
+            && routes_offset.is_multiple_of(16);
         let pipeline = epilogue_pipeline(
             device,
             if self.expert_scales.is_some() {
                 "dinf_expert_scaled_route_sum_f32"
             } else if self.ordered {
                 "dinf_ordered_weighted_route_sum_f32"
+            } else if use_vec4 {
+                "dinf_weighted_route_sum_f32_vec4"
             } else {
                 "dinf_weighted_route_sum_f32"
             },
@@ -2081,7 +2455,13 @@ impl CustomOp2 for WeightedRouteSum {
         encoder_ref.set_output_buffer(2, Some(&output), 0);
         encoder_ref.set_bytes(3, &top_k_u32);
         encoder_ref.set_bytes(4, &hidden_dim_u32);
-        encoder_ref.set_bytes(5, &elements_u32);
+        let dispatch_count = if use_vec4 { elements / 4 } else { elements };
+        let dispatch_count_u32 = if use_vec4 {
+            elements_u32 / 4
+        } else {
+            elements_u32
+        };
+        encoder_ref.set_bytes(5, &dispatch_count_u32);
         if let Some(((ids, ids_layout), (scales, scales_layout))) = &scale_guards {
             let (candle_core::Storage::Metal(ids), candle_core::Storage::Metal(scales)) =
                 (&**ids, &**scales)
@@ -2105,11 +2485,11 @@ impl CustomOp2 for WeightedRouteSum {
         }
         encoder_ref.dispatch_threads(
             objc2_metal::MTLSize {
-                width: elements,
+                width: dispatch_count,
                 height: 1,
                 depth: 1,
             },
-            candle_metal_kernels::utils::get_block_dims(elements.min(256), 1, 1),
+            candle_metal_kernels::utils::get_block_dims(dispatch_count.min(256), 1, 1),
         );
         Ok((
             MetalStorage::new(output, device.clone(), elements, DType::F32),
@@ -2575,12 +2955,57 @@ impl MetalIndexedMoeMatMul {
         compact_moe_pipeline(metal, "dinf_build_moe_route_tiles")?;
         compact_moe_pipeline(metal, compact_mm_kernel_name(dtype)?)?;
         if metal4_indexed_q4_enabled(metal, dtype) {
-            let rows = if metal4_indexed_half_input(dtype) {
-                METAL4_INDEXED_HALF_INPUT_TILE_ROWS
+            if metal4_indexed_half_input(dtype) {
+                metal4_indexed_q4_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    1,
+                    8,
+                )?;
+                metal4_indexed_q4_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    2,
+                    8,
+                )?;
+                metal4_indexed_half_in_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    1,
+                    8,
+                )?;
+                metal4_indexed_half_in_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    2,
+                    8,
+                )?;
+                metal4_indexed_gate_up_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    1,
+                    32,
+                    8,
+                    false,
+                )?;
+                metal4_indexed_gate_up_pipeline(
+                    metal,
+                    dtype,
+                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                    1,
+                    32,
+                    8,
+                    true,
+                )?;
             } else {
-                metal4_indexed_q4_tile_rows(0)
-            };
-            metal4_indexed_q4_pipeline(metal, dtype, rows)?;
+                let rows = metal4_indexed_q4_tile_rows(0);
+                metal4_indexed_q4_pipeline(metal, dtype, rows, 1, rows / 16)?;
+            }
             METAL4_INDEXED_Q4_LOGGED.get_or_init(|| {
                 tracing::info!("Metal 4 indexed Q4 MoE matmul enabled");
             });
@@ -2725,7 +3150,13 @@ impl MetalIndexedMoeMatMul {
             && metal4_indexed_half_input(self.dtype)
             && metal4_indexed_q4_enabled(device, self.dtype)
         {
-            metal4_indexed_geglu_pipeline(device, self.dtype, METAL4_INDEXED_HALF_INPUT_TILE_ROWS)?;
+            metal4_indexed_geglu_pipeline(
+                device,
+                self.dtype,
+                METAL4_INDEXED_HALF_INPUT_TILE_ROWS,
+                1,
+                8,
+            )?;
         }
         Ok(())
     }
@@ -2764,6 +3195,7 @@ impl MetalIndexedMoeMatMul {
             route_plan: true,
             relu_squared: false,
             fused_up: None,
+            output_f16: false,
             geglu_rows: true,
         };
         Ok(Some(self.weights.apply_op3_no_bwd(
@@ -2811,6 +3243,55 @@ impl MetalIndexedMoeMatMul {
             route_plan: true,
             relu_squared: false,
             fused_up: Some(up.weights.clone()),
+            output_f16: false,
+            geglu_rows: false,
+        };
+        Ok(Some(self.weights.apply_op3_no_bwd(
+            &input.contiguous()?,
+            &plan.routes.contiguous()?,
+            &op,
+        )?))
+    }
+
+    /// SwiGLU experts writing F16 outputs (`silu(gate) * up`) to feed directly
+    /// into a Metal 4 half-input down projection (bit-identical to F32 output
+    /// staged to half by down_proj, while halving intermediate bandwidth).
+    pub(super) fn forward_gate_up_silu_f16_with_route_plan(
+        &self,
+        up: &Self,
+        input: &Tensor,
+        plan: &MetalIndexedMoeRoutePlan,
+    ) -> Result<Option<Tensor>> {
+        let device = input.device().as_metal_device()?;
+        if up.dtype != self.dtype
+            || up.num_experts != self.num_experts
+            || up.out_dim != self.out_dim
+            || up.in_dim != self.in_dim
+            || !metal4_indexed_half_input(self.dtype)
+            || !metal4_indexed_q4_enabled(device, self.dtype)
+        {
+            return Ok(None);
+        }
+        self.validate_route_plan(input, plan)?;
+        let (batch, input_rows, in_dim) = input.dims3()?;
+        if in_dim != self.in_dim || input_rows == 0 {
+            candle_core::bail!("indexed MoE input geometry differs")
+        }
+        if checked_product(batch, plan.top_k, "indexed MoE route count")? > u16::MAX as usize {
+            candle_core::bail!("indexed MoE batch is too large for Metal row IDs")
+        }
+        let op = IndexedMoe {
+            dtype: self.dtype,
+            num_experts: self.num_experts,
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            prefer_mv: false,
+            native_vector: false,
+            top_k: plan.top_k,
+            route_plan: true,
+            relu_squared: false,
+            fused_up: Some(up.weights.clone()),
+            output_f16: true,
             geglu_rows: false,
         };
         Ok(Some(self.weights.apply_op3_no_bwd(
@@ -2924,6 +3405,7 @@ impl MetalIndexedMoeMatMul {
             route_plan,
             relu_squared,
             fused_up: None,
+            output_f16: false,
             geglu_rows: false,
         };
         self.weights
@@ -2944,6 +3426,9 @@ struct IndexedMoe {
     /// Up-projection weights for the fused SwiGLU gate/up kernel; `self`'s
     /// weights are the gate.
     fused_up: Option<Tensor>,
+    /// Write F16 output from fused SwiGLU gate/up for bit-identical F16 handoff
+    /// into a Metal 4 half-input down projection.
+    output_f16: bool,
     /// Weights are packed `[gate | up]` rows; write `gelu(gate) * up`, half
     /// as many columns as `out_dim`.
     geglu_rows: bool,
@@ -2975,14 +3460,18 @@ impl CustomOp3 for IndexedMoe {
         routing: &MetalStorage,
         routing_layout: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
+        let input_f16 = input.dtype() == DType::F16;
         if weights.dtype() != DType::U8
-            || input.dtype() != DType::F32
+            || (!input_f16 && input.dtype() != DType::F32)
             || routing.dtype() != DType::U32
             || !weights_layout.is_contiguous()
             || !input_layout.is_contiguous()
             || !routing_layout.is_contiguous()
         {
-            candle_core::bail!("indexed MoE requires contiguous u8/f32/u32 Metal inputs")
+            candle_core::bail!("indexed MoE requires contiguous u8/f32(or f16)/u32 Metal inputs")
+        }
+        if input_f16 && (self.fused_up.is_some() || self.geglu_rows || self.relu_squared) {
+            candle_core::bail!("F16 input is only supported for plain Metal 4 half-input MoE")
         }
         let (batch, input_rows, in_dim) = input_layout.shape().dims3()?;
         let top_k = self.top_k;
@@ -3015,10 +3504,15 @@ impl CustomOp3 for IndexedMoe {
         };
         let output_shape = Shape::from((batch, top_k, output_dim));
         let output_elements = checked_product(total_ids, output_dim, "indexed MoE output size")?;
+        let out_dtype = if self.output_f16 {
+            DType::F16
+        } else {
+            DType::F32
+        };
         let _output_elements_u32 = checked_u32(output_elements, "indexed MoE output elements")?;
         checked_product(
             output_elements,
-            DType::F32.size_in_bytes(),
+            out_dtype.size_in_bytes(),
             "indexed MoE output bytes",
         )?;
         let device = input.device();
@@ -3030,7 +3524,7 @@ impl CustomOp3 for IndexedMoe {
         }
         let output = device
             .new_buffer_builder()
-            .with_size_for(output_elements, DType::F32)
+            .with_size_for(output_elements, out_dtype)
             .with_label("dinf-indexed-moe")
             .build()?;
         let encoder = device.command_encoder()?;
@@ -3050,7 +3544,7 @@ impl CustomOp3 for IndexedMoe {
             Some(input.buffer()),
             checked_buffer_offset(
                 input_layout,
-                DType::F32.size_in_bytes(),
+                input.dtype().size_in_bytes(),
                 "indexed MoE input",
             )?,
         );
@@ -3209,14 +3703,33 @@ impl CustomOp3 for IndexedMoe {
             if self.geglu_rows && !use_metal4 {
                 candle_core::bail!("indexed MoE GEGLU fusion requires Metal 4")
             }
+            if input_f16 && (!use_metal4 || !metal4_indexed_half_input(self.dtype)) {
+                candle_core::bail!("indexed MoE F16 input requires Metal 4 half-input kernel")
+            }
             if use_metal4 {
                 let half_input = metal4_indexed_half_input(self.dtype);
-                let tile_rows = if half_input {
-                    METAL4_INDEXED_HALF_INPUT_TILE_ROWS
+                let dense_routes = half_input
+                    && !self.geglu_rows
+                    && self.fused_up.is_none()
+                    && total_ids >= self.num_experts.saturating_mul(16);
+                let (tile_rows, route_chunks, gate_up_k_tile, simdgroups): (
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) = if half_input {
+                    if self.fused_up.is_some() {
+                        (METAL4_INDEXED_HALF_INPUT_TILE_ROWS, 1, 32, 8)
+                    } else if dense_routes {
+                        (METAL4_INDEXED_HALF_INPUT_TILE_ROWS, 2, 64, 8)
+                    } else {
+                        (METAL4_INDEXED_HALF_INPUT_TILE_ROWS, 1, 64, 8)
+                    }
                 } else {
-                    metal4_indexed_q4_tile_rows(batch)
+                    let rows = metal4_indexed_q4_tile_rows(batch);
+                    (rows, 1, 32, rows / 16)
                 };
-                let route_tile: usize = 32;
+                let route_tile: usize = 32 * route_chunks;
                 let tile_capacity = self
                     .num_experts
                     .checked_add(total_ids.div_ceil(route_tile))
@@ -3257,11 +3770,39 @@ impl CustomOp3 for IndexedMoe {
                     },
                 );
                 let pipeline = if self.fused_up.is_some() {
-                    metal4_indexed_gate_up_pipeline(device, self.dtype, tile_rows)?
+                    metal4_indexed_gate_up_pipeline(
+                        device,
+                        self.dtype,
+                        tile_rows,
+                        route_chunks,
+                        gate_up_k_tile,
+                        simdgroups,
+                        self.output_f16,
+                    )?
                 } else if self.geglu_rows {
-                    metal4_indexed_geglu_pipeline(device, self.dtype, tile_rows)?
+                    metal4_indexed_geglu_pipeline(
+                        device,
+                        self.dtype,
+                        tile_rows,
+                        route_chunks,
+                        simdgroups,
+                    )?
+                } else if input_f16 {
+                    metal4_indexed_half_in_pipeline(
+                        device,
+                        self.dtype,
+                        tile_rows,
+                        route_chunks,
+                        simdgroups,
+                    )?
                 } else {
-                    metal4_indexed_q4_pipeline(device, self.dtype, tile_rows)?
+                    metal4_indexed_q4_pipeline(
+                        device,
+                        self.dtype,
+                        tile_rows,
+                        route_chunks,
+                        simdgroups,
+                    )?
                 };
                 // Keep the up weights' storage guard alive while encoding.
                 let fused_up = self.fused_up.as_ref().map(|up| up.storage_and_layout());
@@ -3293,7 +3834,7 @@ impl CustomOp3 for IndexedMoe {
                     Some(input.buffer()),
                     checked_buffer_offset(
                         input_layout,
-                        DType::F32.size_in_bytes(),
+                        input.dtype().size_in_bytes(),
                         "indexed MoE input",
                     )?,
                 );
@@ -3331,19 +3872,19 @@ impl CustomOp3 for IndexedMoe {
                     candle_core::Error::Msg("indexed MoE tile storage overflow".into())
                 })?;
                 let result_storage = checked_product(
-                    checked_product(tile_rows, route_tile, "indexed MoE result storage")?,
+                    checked_product(tile_rows, 32, "indexed MoE result storage")?,
                     DType::F32.size_in_bytes(),
                     "indexed MoE result storage",
                 )?;
                 let tile_storage = if half_input {
-                    // Weights [rows][64] and activations [32][64] in half,
-                    // plus 32 route offsets (see the DINF_HALF_INPUT kernel).
+                    // Weights [rows][k] and activations [32][k] in half,
+                    // plus route_tile (32 or 64) route offsets.
                     if self.fused_up.is_some() {
-                        // Gate and up tiles [rows][32] plus activations [32][32].
-                        (2 * tile_rows * 32 + 32 * 32) * DType::F16.size_in_bytes()
-                            + 32 * DType::U32.size_in_bytes()
+                        (2 * tile_rows * gate_up_k_tile + 32 * gate_up_k_tile)
+                            * DType::F16.size_in_bytes()
+                            + route_tile * DType::U32.size_in_bytes()
                     } else {
-                        (tile_rows * 64 + route_tile * 64) * DType::F16.size_in_bytes()
+                        (tile_rows * 64 + 32 * 64) * DType::F16.size_in_bytes()
                             + route_tile * DType::U32.size_in_bytes()
                     }
                 } else {
@@ -3361,7 +3902,7 @@ impl CustomOp3 for IndexedMoe {
                         depth: 1,
                     },
                     objc2_metal::MTLSize {
-                        width: tile_rows * 2,
+                        width: simdgroups * 32,
                         height: 1,
                         depth: 1,
                     },
@@ -3445,7 +3986,7 @@ impl CustomOp3 for IndexedMoe {
         }
 
         Ok((
-            MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+            MetalStorage::new(output, device.clone(), output_elements, out_dtype),
             output_shape,
         ))
     }

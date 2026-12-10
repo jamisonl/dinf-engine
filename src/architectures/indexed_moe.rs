@@ -455,6 +455,22 @@ impl IndexedMoeMatMul {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn forward_gate_up_silu_f16_with_metal_route_plan(
+        &self,
+        up: &Self,
+        input: &Tensor,
+        plan: &super::indexed_moe_metal::MetalIndexedMoeRoutePlan,
+    ) -> Result<Option<Tensor>> {
+        match (&self.backend, &up.backend) {
+            (IndexedMoeBackend::Metal(gate), IndexedMoeBackend::Metal(up)) => {
+                Ok(gate.forward_gate_up_silu_f16_with_route_plan(up, input, plan)?)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Ok(None),
+        }
+    }
+
     /// Use consistent Metal matrix math across short and long prompt chunks.
     pub(super) fn forward_prefill(&self, input: &Tensor, expert_ids: &Tensor) -> Result<Tensor> {
         self.forward_impl(input, expert_ids, true, false)

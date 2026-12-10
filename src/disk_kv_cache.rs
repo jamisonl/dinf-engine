@@ -46,8 +46,8 @@ use crate::architectures::qwen4_mtp::Qwen4MtpCache;
 use crate::architectures::qwen4exp::{QsaExportedTensors, Qwen4Cache, Qwen4ExportedLayer};
 use crate::architectures::speculative_draft::SpeculativeCache;
 use crate::architectures::{
-    DeltaNetCache, ImageSpanKey, KvCache, LayerCache, Mamba2Cache, PreallocatedKvCache,
-    copy_persistent_tensor,
+    DeltaNetCache, ImageSpanKey, KvCache, LayerCache, Mamba2Cache, MropePositionIds,
+    PreallocatedKvCache, copy_persistent_tensor,
 };
 use crate::prompt_cache::PromptCacheInventoryEntry;
 
@@ -946,7 +946,12 @@ fn collect(
             let qsa = match qsa_exported {
                 Some(exported) => {
                     let sliding = sliding_draft_layers.first().copied().unwrap_or(false);
-                    Some(push_qsa_exported(&mut tensors, exported, position, sliding)?)
+                    Some(push_qsa_exported(
+                        &mut tensors,
+                        exported,
+                        position,
+                        sliding,
+                    )?)
                 }
                 None => None,
             };
@@ -978,6 +983,7 @@ fn assemble(
     layout: &Layout,
     position: usize,
     tokens: &[u32],
+    mrope_positions: Option<&MropePositionIds>,
     with_draft: bool,
     mut tensors: impl Iterator<Item = Result<Tensor>>,
 ) -> Result<(Vec<Option<LayerCache>>, Option<SpeculativeCache>)> {
@@ -1061,6 +1067,7 @@ fn assemble(
                     tokens,
                     restored_layers,
                     restored_ple,
+                    mrope_positions,
                 )?)))
             }
         });
@@ -1092,7 +1099,7 @@ fn assemble(
                 .transpose()?;
             let pending_h = has_pending_h.then(|| take(tensors)).transpose()?;
             Some(SpeculativeCache::Qwen4Mtp(Box::new(
-                Qwen4MtpCache::import_tensors(position, qsa, pending_h)?,
+                Qwen4MtpCache::import_tensors(position, qsa, pending_h, mrope_positions)?,
             )))
         }
         _ => None,
@@ -1115,9 +1122,11 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+const MROPE_POSITION_SENTINEL: [u8; 4] = [0xff, 0xff, 0xff, 0xfe];
+
 /// Digests of a prompt's prefixes. The digest at `position` covers the scope,
-/// the layout, the first `position` tokens and every image starting before
-/// `position`.
+/// the layout, the first `position` tokens, every image starting before
+/// `position`, and any non-identity 3-axis M-RoPE coordinates before `position`.
 struct Chain {
     digests: HashMap<usize, String>,
 }
@@ -1129,6 +1138,7 @@ impl Chain {
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
+        mrope_positions: Option<&MropePositionIds>,
         positions: impl IntoIterator<Item = usize>,
     ) -> Self {
         let positions: BTreeSet<usize> = positions
@@ -1146,8 +1156,22 @@ impl Chain {
         let mut bytes = Vec::new();
         let mut feed = |sha: &mut Sha256, range: std::ops::Range<usize>| {
             bytes.clear();
-            for token in &tokens[range] {
+            let axes = mrope_positions
+                .filter(|pos| pos.len() >= range.end)
+                .map(MropePositionIds::axes);
+            for (idx, token) in range.clone().zip(&tokens[range]) {
                 bytes.extend_from_slice(&token.to_le_bytes());
+                if let Some([temporal, height, width]) = axes {
+                    let (t, h, w) = (temporal[idx], height[idx], width[idx]);
+                    let expected = u32::try_from(idx).ok();
+                    if expected != Some(t) || expected != Some(h) || expected != Some(w) {
+                        bytes.extend_from_slice(&MROPE_POSITION_SENTINEL);
+                        bytes.extend_from_slice(&(idx as u64).to_le_bytes());
+                        bytes.extend_from_slice(&t.to_le_bytes());
+                        bytes.extend_from_slice(&h.to_le_bytes());
+                        bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
             }
             sha.update(&bytes);
         };
@@ -1535,7 +1559,10 @@ fn decode_tensor(blob: &[u8], desc: &TensorDesc, device: &Device) -> Result<Tens
         .context("tensor shape overflow")?;
     let shape = desc.shape.as_slice();
     if elements == 0 {
-        anyhow::ensure!(bytes.is_empty(), "empty disk KV tensor has non-zero payload");
+        anyhow::ensure!(
+            bytes.is_empty(),
+            "empty disk KV tensor has non-zero payload"
+        );
         let dtype = match desc.dtype.as_str() {
             "f16" => DType::F16,
             "bf16" => DType::BF16,
@@ -1665,6 +1692,8 @@ pub(crate) struct SnapshotSource<'a> {
     pub(crate) draft: bool,
     pub(crate) tokens: &'a [u32],
     pub(crate) image_keys: &'a [ImageSpanKey],
+    pub(crate) mrope_positions: Option<&'a MropePositionIds>,
+    pub(crate) mrope_decode_delta: Option<i64>,
     pub(crate) cache: &'a [Option<LayerCache>],
     pub(crate) speculative: Option<&'a SpeculativeCache>,
     /// Per-layer (or per-Inkling2-visit) sliding-window flags; sliding layers
@@ -1687,6 +1716,8 @@ struct CheckpointMeta {
     layout: String,
     position: usize,
     has_embedded_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mrope_decode_delta: Option<i64>,
     fixed_cache_allocation_tokens: usize,
     /// Tensors that do not grow with the prompt, in stored order.
     fixed: Vec<TensorDesc>,
@@ -1998,6 +2029,20 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
     if max_bytes == 0 || position == 0 || !source.cache.iter().flatten().all(supports_layer) {
         return Ok(());
     }
+    if let Some(mrope) = source.mrope_positions {
+        anyhow::ensure!(
+            mrope.len() == position,
+            "disk KV cache M-RoPE schedule length {} != token count {position}",
+            mrope.len()
+        );
+    }
+    anyhow::ensure!(
+        !source
+            .image_keys
+            .iter()
+            .any(|key| key.start < position && position < key.start.saturating_add(key.len)),
+        "disk KV cache snapshot at {position} ends inside an image span"
+    );
     let draft = source.speculative.filter(|_| source.draft);
     let (layout, tensors) = collect(
         source.cache,
@@ -2100,6 +2145,7 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         source.scope,
         source.tokens,
         source.image_keys,
+        source.mrope_positions,
         (1..=whole_blocks)
             .map(|block| block * block_tokens)
             .chain(stored.iter().map(|checkpoint| checkpoint.position))
@@ -2155,6 +2201,9 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         match meta {
             Some(meta) => {
                 if logits.is_some() && meta.logits.is_none() {
+                    return false;
+                }
+                if meta.mrope_decode_delta != source.mrope_decode_delta {
                     return false;
                 }
                 if !prefix_tags.is_empty()
@@ -2298,6 +2347,7 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
                 layout: layout_id,
                 position,
                 has_embedded_prompt: source.has_embedded_prompt,
+                mrope_decode_delta: source.mrope_decode_delta,
                 fixed_cache_allocation_tokens: source.fixed_cache_allocation_tokens,
                 fixed: Vec::with_capacity(fixed.len()),
                 tail_tokens,
@@ -2611,6 +2661,7 @@ pub(crate) struct RestoredDiskSnapshot {
     pub(crate) logits: Option<Tensor>,
     pub(crate) reused: usize,
     pub(crate) has_embedded_prompt: bool,
+    pub(crate) mrope_decode_delta: Option<i64>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fixed_cache_allocation_tokens: usize,
 }
@@ -2934,10 +2985,11 @@ pub(crate) fn available_resume_candidates(
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
+    mrope_positions: Option<&MropePositionIds>,
     draft: bool,
     require_logits_at_end: bool,
 ) -> Vec<(usize, usize)> {
-    if tokens.is_empty() {
+    if tokens.is_empty() || mrope_positions.is_some_and(|pos| pos.len() < tokens.len()) {
         return Vec::new();
     }
     let Some(manifest) = Manifest::load(dir) else {
@@ -2971,6 +3023,7 @@ pub(crate) fn available_resume_candidates(
             scope,
             tokens,
             image_keys,
+            mrope_positions,
             (1..=tokens.len() / block_tokens)
                 .map(|block| block * block_tokens)
                 .chain(stored.iter().map(|checkpoint| checkpoint.position)),
@@ -3028,10 +3081,18 @@ pub(crate) fn available_resume_positions(
     draft: bool,
     require_logits_at_end: bool,
 ) -> Vec<usize> {
-    available_resume_candidates(dir, scope, tokens, image_keys, draft, require_logits_at_end)
-        .into_iter()
-        .map(|(pos, _)| pos)
-        .collect()
+    available_resume_candidates(
+        dir,
+        scope,
+        tokens,
+        image_keys,
+        None,
+        draft,
+        require_logits_at_end,
+    )
+    .into_iter()
+    .map(|(pos, _)| pos)
+    .collect()
 }
 
 /// Finds the stored state that covers the longest prefix of `tokens` and
@@ -3051,22 +3112,51 @@ pub(crate) fn load_best_snapshot(
         scope,
         tokens,
         image_keys,
+        None,
         draft,
+        1,
         true,
         device,
         |_, _| true,
     )
 }
 
-/// [`load_best_snapshot`] gated by `admit(reused_tokens, fixed_slots)` before
-/// any KV block bytes are read from disk or allocated on the accelerator.
+#[cfg(test)]
+pub(crate) fn load_best_snapshot_with_mrope(
+    dir: &Path,
+    scope: &str,
+    tokens: &[u32],
+    image_keys: &[ImageSpanKey],
+    mrope_positions: Option<&MropePositionIds>,
+    draft: bool,
+    device: &Device,
+) -> Result<Option<RestoredDiskSnapshot>> {
+    load_best_snapshot_admitted(
+        dir,
+        scope,
+        tokens,
+        image_keys,
+        mrope_positions,
+        draft,
+        1,
+        true,
+        device,
+        |_, _| true,
+    )
+}
+
+/// [`load_best_snapshot`] gated by `min_position` (minimum reused tokens before
+/// hashing/admitting) and `admit(reused_tokens, fixed_slots)` before any KV
+/// block bytes are read from disk or allocated on the accelerator.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_best_snapshot_admitted(
     dir: &Path,
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
+    mrope_positions: Option<&MropePositionIds>,
     draft: bool,
+    min_position: usize,
     require_logits_at_end: bool,
     device: &Device,
     admit: impl FnMut(usize, usize) -> bool,
@@ -3076,7 +3166,9 @@ pub(crate) fn load_best_snapshot_admitted(
         scope,
         tokens,
         image_keys,
+        mrope_positions,
         draft,
+        min_position,
         None,
         require_logits_at_end,
         device,
@@ -3103,6 +3195,7 @@ pub(crate) fn load_snapshot_at(
         scope,
         tokens,
         image_keys,
+        None,
         draft,
         target_position,
         require_logits_at_end,
@@ -3119,6 +3212,7 @@ pub(crate) fn load_snapshot_at_admitted(
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
+    mrope_positions: Option<&MropePositionIds>,
     draft: bool,
     target_position: usize,
     require_logits_at_end: bool,
@@ -3133,7 +3227,9 @@ pub(crate) fn load_snapshot_at_admitted(
         scope,
         tokens,
         image_keys,
+        mrope_positions,
         draft,
+        target_position,
         Some(target_position),
         require_logits_at_end,
         device,
@@ -3147,7 +3243,9 @@ fn load_snapshot_inner(
     scope: &str,
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
+    mrope_positions: Option<&MropePositionIds>,
     draft: bool,
+    min_position: usize,
     exact_position: Option<usize>,
     require_logits_at_end: bool,
     device: &Device,
@@ -3156,8 +3254,17 @@ fn load_snapshot_inner(
     use half::vec::HalfBitsVecExt;
 
     let started = Instant::now();
-    if tokens.is_empty() {
+    let min_position = min_position.max(1);
+    if tokens.len() < min_position {
         return Ok(None);
+    }
+    if let Some(mrope) = mrope_positions {
+        anyhow::ensure!(
+            mrope.len() >= tokens.len(),
+            "disk KV cache M-RoPE schedule length {} < token count {}",
+            mrope.len(),
+            tokens.len()
+        );
     }
     let Some(manifest) = Manifest::load(dir) else {
         return Ok(None);
@@ -3167,11 +3274,19 @@ fn load_snapshot_inner(
     let mut stored: Vec<StoredCheckpoint> = stored_checkpoints(&listing)
         .into_iter()
         .filter(|checkpoint| {
-            checkpoint.position > 0
+            checkpoint.position >= min_position
                 && checkpoint.position <= tokens.len()
                 && exact_position.is_none_or(|target| checkpoint.position == target)
         })
         .collect();
+    let min_block_index = min_position.div_ceil(block_tokens.max(1)).saturating_sub(1);
+    let has_block_at_or_above_min = listing
+        .iter()
+        .filter_map(|name| parse_block(name))
+        .any(|index| index >= min_block_index);
+    if stored.is_empty() && !has_block_at_or_above_min {
+        return Ok(None);
+    }
     stored.sort_by_key(|checkpoint| {
         (
             std::cmp::Reverse(checkpoint.position),
@@ -3191,12 +3306,16 @@ fn load_snapshot_inner(
             continue;
         }
         let slots = record.layout.slots();
+        if stored.is_empty() && (slots.fixed(draft) > 0 || !has_block_at_or_above_min) {
+            continue;
+        }
         let chain = Chain::new(
             &record.id,
             block_tokens,
             scope,
             tokens,
             image_keys,
+            mrope_positions,
             (1..=tokens.len() / block_tokens)
                 .map(|block| block * block_tokens)
                 .chain(stored.iter().map(|checkpoint| checkpoint.position)),
@@ -3258,7 +3377,7 @@ fn load_snapshot_inner(
             if require_logits_at_end && position >= tokens.len() {
                 position = 0;
             }
-            if position > 0 && found.as_ref().is_none_or(|(at, _)| *at < position) {
+            if position >= min_position && found.as_ref().is_none_or(|(at, _)| *at < position) {
                 found = Some((position, None));
             }
         }
@@ -3368,8 +3487,14 @@ fn load_snapshot_inner(
             device,
         ),
     });
-    let (cache, speculative_cache) =
-        assemble(&record.layout, position, tokens, draft, lazy_tensors)?;
+    let (cache, speculative_cache) = assemble(
+        &record.layout,
+        position,
+        tokens,
+        mrope_positions,
+        draft,
+        lazy_tensors,
+    )?;
     let logits = checkpoint
         .as_ref()
         .and_then(|(_, meta)| meta.logits.as_ref())
@@ -3399,15 +3524,26 @@ fn load_snapshot_inner(
         load_ms = started.elapsed().as_millis() as u64,
         "Disk KV cache hit"
     );
+    let has_embedded_prompt = checkpoint.as_ref().map_or_else(
+        || image_keys.iter().any(|key| key.start < position),
+        |(_, meta)| meta.has_embedded_prompt,
+    );
+    let mrope_decode_delta = match &checkpoint {
+        Some((_, meta)) => meta.mrope_decode_delta,
+        None => match mrope_positions {
+            Some(pos) if has_embedded_prompt || !pos.is_identity_prefix(position) => {
+                Some(pos.slice(0, position)?.decode_delta(position)?)
+            }
+            _ => None,
+        },
+    };
     Ok(Some(RestoredDiskSnapshot {
         cache,
         speculative_cache,
         logits,
         reused: position,
-        has_embedded_prompt: checkpoint.as_ref().map_or_else(
-            || image_keys.iter().any(|key| key.start < position),
-            |(_, meta)| meta.has_embedded_prompt,
-        ),
+        has_embedded_prompt,
+        mrope_decode_delta,
         fixed_cache_allocation_tokens: fixed_slots,
     }))
 }
@@ -3538,6 +3674,8 @@ mod tests {
             draft: false,
             tokens,
             image_keys: &[],
+            mrope_positions: None,
+            mrope_decode_delta: None,
             cache,
             speculative: None,
             sliding_layers: &[],
@@ -4850,7 +4988,9 @@ mod tests {
             "alice",
             &tokens,
             &[],
+            None,
             true,
+            1,
             true,
             &cpu,
             |pos, fixed| {
@@ -4871,7 +5011,9 @@ mod tests {
             "alice",
             &tokens,
             &[],
+            None,
             false,
+            1,
             true,
             &cpu,
             |pos, fixed| {
@@ -4893,7 +5035,9 @@ mod tests {
             "alice",
             &divergent,
             &[],
+            None,
             false,
+            1,
             true,
             &cpu,
             |pos, fixed| {
@@ -4904,6 +5048,289 @@ mod tests {
         .expect("block boundary restore succeeds");
         assert_eq!(admitted_block, Some((2_048, 0)));
         assert_eq!(restored_block.fixed_cache_allocation_tokens, 0);
+
+        // 4. When min_position exceeds every qualifying disk snapshot (e.g. RAM already
+        // holds an equal or fresher prefix), load_best_snapshot_admitted skips hashing and
+        // never invokes admit().
+        let mut longer_prompt = tokens.clone();
+        longer_prompt.extend(10_000..11_024);
+        let mut admit_called = false;
+        assert!(
+            load_best_snapshot_admitted(
+                dir,
+                "alice",
+                &longer_prompt,
+                &[],
+                None,
+                true,
+                tokens.len() + 512,
+                true,
+                &cpu,
+                |_, _| {
+                    admit_called = true;
+                    true
+                },
+            )?
+            .is_none()
+        );
+        assert!(!admit_called);
+        assert!(
+            load_best_snapshot_admitted(
+                dir,
+                "alice",
+                &divergent,
+                &[],
+                None,
+                false,
+                2_049,
+                true,
+                &cpu,
+                |_, _| {
+                    admit_called = true;
+                    true
+                },
+            )?
+            .is_none()
+        );
+        assert!(!admit_called);
+        Ok(())
+    }
+
+    #[test]
+    fn mrope_coordinates_bind_post_image_checkpoints_while_reusing_v4_text_prefixes() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..3_200).collect();
+
+        // 1. Pre-image pure-text v4 checkpoint saved without M-RoPE (`mrope_positions = None`).
+        let pre_image_len = 2_048usize;
+        let pre_cache = attention(pre_image_len);
+        save_snapshot(
+            dir,
+            GIB,
+            source(
+                "alice",
+                &tokens[..pre_image_len],
+                &pre_cache,
+                None,
+                CheckpointKind::Grid,
+            ),
+        )?;
+        wait_for_writes();
+        assert_eq!(block_files(dir), 2);
+
+        // Build an M-RoPE schedule: identity on [0..2100), 2x2 image at [2100..2104), shifted text after.
+        let total = 3_000usize;
+        let mut t = Vec::with_capacity(total);
+        let mut h = Vec::with_capacity(total);
+        let mut w = Vec::with_capacity(total);
+        for i in 0..2_100u32 {
+            t.push(i);
+            h.push(i);
+            w.push(i);
+        }
+        // 2x2 grid at base 2100.
+        t.extend_from_slice(&[2_100, 2_100, 2_100, 2_100]);
+        h.extend_from_slice(&[2_100, 2_100, 2_101, 2_101]);
+        w.extend_from_slice(&[2_100, 2_101, 2_100, 2_101]);
+        for offset in 0..(total - 2_104) as u32 {
+            let coord = 2_102 + offset;
+            t.push(coord);
+            h.push(coord);
+            w.push(coord);
+        }
+        let mrope = MropePositionIds::new(t.clone(), h.clone(), w.clone())?;
+        let images = [ImageSpanKey {
+            start: 2_100,
+            len: 4,
+            digest: [0x5Au8; 32],
+        }];
+
+        // An M-RoPE prompt starting with the same identity prefix hits the v4 pre-image checkpoint.
+        let pre_hit = load_best_snapshot_with_mrope(
+            dir,
+            "alice",
+            &tokens[..total],
+            &images,
+            Some(&mrope),
+            false,
+            &cpu,
+        )?
+        .expect("M-RoPE prompt must hit existing v4 pre-image checkpoint");
+        assert_eq!(pre_hit.reused, 2_048);
+        assert!(!pre_hit.has_embedded_prompt);
+        assert_eq!(pre_hit.mrope_decode_delta, None);
+
+        // 2. Save post-image M-RoPE turn checkpoint: pre-image blocks (0, 1) are reused, not rewritten!
+        let logits = Tensor::from_vec(vec![0.25f32, 0.75], (1, 2), &cpu)?;
+        let post_cache = attention(total);
+        let delta = mrope.decode_delta(total)?;
+        assert_eq!(delta, -2);
+        save_snapshot(
+            dir,
+            GIB,
+            SnapshotSource {
+                image_keys: &images,
+                mrope_positions: Some(&mrope),
+                mrope_decode_delta: Some(delta),
+                has_embedded_prompt: true,
+                ..source(
+                    "alice",
+                    &tokens[..total],
+                    &post_cache,
+                    Some(&logits),
+                    CheckpointKind::Turn,
+                )
+            },
+        )?;
+        wait_for_writes();
+        // Pure-attention writes block 2 (covering 2048..3072? 3000 has 2 whole blocks of 1024 -> wait: 2048..3000 is tail!).
+        // Check exact hit restores logits, embedded flag, and decode delta.
+        let exact = load_best_snapshot_with_mrope(
+            dir,
+            "alice",
+            &tokens[..total],
+            &images,
+            Some(&mrope),
+            false,
+            &cpu,
+        )?
+        .expect("M-RoPE turn checkpoint must restore");
+        assert_eq!(exact.reused, total);
+        assert!(exact.has_embedded_prompt);
+        assert_eq!(exact.mrope_decode_delta, Some(-2));
+        assert_eq!(row_values(&exact.logits.unwrap()), vec![0.25f32, 0.75]);
+
+        // Longer prompt (extension after turn end) also restores the 3000-token checkpoint.
+        let mut ext_t = t.clone();
+        let mut ext_h = h.clone();
+        let mut ext_w = w.clone();
+        for p in 3_000..3_200 {
+            let coord = (i64::from(p) + delta) as u32;
+            ext_t.push(coord);
+            ext_h.push(coord);
+            ext_w.push(coord);
+        }
+        let ext_mrope = MropePositionIds::new(ext_t, ext_h, ext_w)?;
+        let longer = load_best_snapshot_with_mrope(
+            dir,
+            "alice",
+            &tokens,
+            &images,
+            Some(&ext_mrope),
+            false,
+            &cpu,
+        )?
+        .expect("longer prompt extends M-RoPE checkpoint");
+        assert_eq!(longer.reused, total);
+        assert_eq!(longer.mrope_decode_delta, Some(-2));
+
+        // Mismatched M-RoPE grid coordinates (identical tokens & image digest) must NOT match past image;
+        // falls back strictly before image (2048).
+        let mut alt_w = w.clone();
+        alt_w[2_101] = 999;
+        let bad_mrope = MropePositionIds::new(t, h, alt_w)?;
+        let cut_mrope = load_best_snapshot_with_mrope(
+            dir,
+            "alice",
+            &tokens[..total],
+            &images,
+            Some(&bad_mrope),
+            false,
+            &cpu,
+        )?
+        .expect("mismatched M-RoPE falls back to pre-image checkpoint");
+        assert_eq!(cut_mrope.reused, 2_048);
+        assert!(!cut_mrope.has_embedded_prompt);
+        assert_eq!(cut_mrope.mrope_decode_delta, None);
+
+        // Plain 1D query (`mrope_positions = None`) must NOT reuse the post-image M-RoPE checkpoint.
+        let cut_plain = load_best_snapshot_with_mrope(
+            dir,
+            "alice",
+            &tokens[..total],
+            &images,
+            None,
+            false,
+            &cpu,
+        )?
+        .expect("plain 1D query falls back before image");
+        assert_eq!(cut_plain.reused, 2_048);
+        assert_eq!(cut_plain.mrope_decode_delta, None);
+
+        // Backward-compat JSON test: old v4 CheckpointMeta without `mrope_decode_delta` deserializes as None
+        // and omits it on re-serialization.
+        let legacy_json = r#"{"version":4,"layout":"0123456789abcdef0123456789abcdef","position":2048,
+            "has_embedded_prompt":false,"fixed_cache_allocation_tokens":0,"fixed":[],
+            "tail_tokens":0,"tail_offset":0,"logits":null,"bin_bytes":0,"bin_crc32":0,
+            "saved_at_unix_secs":1795673954}"#;
+        let legacy_meta: CheckpointMeta = serde_json::from_str(legacy_json)?;
+        assert_eq!(legacy_meta.mrope_decode_delta, None);
+        let wire = serde_json::to_value(&legacy_meta)?;
+        assert!(wire.get("mrope_decode_delta").is_none());
+
+        // Block-only pure-attention restore past image derives `mrope_decode_delta` from schedule.
+        let cut_tokens_len = 3_200usize;
+        let full_block_cache = attention(3_200);
+        let mut full_t = Vec::with_capacity(cut_tokens_len);
+        let mut full_h = Vec::with_capacity(cut_tokens_len);
+        let mut full_w = Vec::with_capacity(cut_tokens_len);
+        for i in 0..100u32 {
+            full_t.push(i);
+            full_h.push(i);
+            full_w.push(i);
+        }
+        full_t.extend_from_slice(&[100, 100, 100, 100]);
+        full_h.extend_from_slice(&[100, 100, 101, 101]);
+        full_w.extend_from_slice(&[100, 101, 100, 101]);
+        for offset in 0..(cut_tokens_len - 104) as u32 {
+            let c = 102 + offset;
+            full_t.push(c);
+            full_h.push(c);
+            full_w.push(c);
+        }
+        let block_dir = tempfile::tempdir()?;
+        let block_mrope = MropePositionIds::new(full_t, full_h, full_w)?;
+        let block_img = [ImageSpanKey {
+            start: 100,
+            len: 4,
+            digest: [0x77u8; 32],
+        }];
+        save_snapshot(
+            block_dir.path(),
+            GIB,
+            SnapshotSource {
+                image_keys: &block_img,
+                mrope_positions: Some(&block_mrope),
+                mrope_decode_delta: Some(block_mrope.decode_delta(cut_tokens_len)?),
+                has_embedded_prompt: true,
+                ..source(
+                    "alice",
+                    &tokens[..cut_tokens_len],
+                    &full_block_cache,
+                    None,
+                    CheckpointKind::Grid,
+                )
+            },
+        )?;
+        wait_for_writes();
+        let mut divergent = tokens.clone();
+        divergent[3_100] = 9_999_999;
+        let block_hit = load_best_snapshot_with_mrope(
+            block_dir.path(),
+            "alice",
+            &divergent,
+            &block_img,
+            Some(&block_mrope),
+            false,
+            &cpu,
+        )?
+        .expect("block-only post-image M-RoPE restore succeeds");
+        assert_eq!(block_hit.reused, 3_072);
+        assert!(block_hit.has_embedded_prompt);
+        assert_eq!(block_hit.mrope_decode_delta, Some(-2));
         Ok(())
     }
 }

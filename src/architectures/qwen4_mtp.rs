@@ -20,10 +20,12 @@ use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
 
 use super::dspark::{DraftProposal, DraftSampling};
+#[cfg(target_os = "macos")]
+use super::qwen4exp::HcCombineTarget;
 use super::qwen4exp::{
-    HcMixModule, ImRopeConfig, QsaAttentionBlock, QsaExportedTensors, QsaLayerCache, Qwen4Linear,
-    Qwen4MoeFfn, grouped_rms_norm, hc_combine, hc_combine_and_norm, load_f32_tensor, load_qmatmul,
-    resolve_axis_positions, rms_norm_f32,
+    BlockOrHcOut, HcMixModule, ImRopeConfig, QsaAttentionBlock, QsaExportedTensors, QsaLayerCache,
+    Qwen4Linear, Qwen4MoeFfn, grouped_rms_norm, hc_combine, hc_combine_and_norm, load_f32_tensor,
+    load_qmatmul, resolve_axis_positions, rms_norm_f32,
 };
 use super::{ModelArchitecture, MropePositionIds, copy_persistent_tensor};
 use crate::gguf_loader::parse_gguf_metadata;
@@ -182,6 +184,7 @@ impl Qwen4MtpCache {
         position: usize,
         qsa: Option<QsaExportedTensors>,
         pending_h: Option<Tensor>,
+        mrope_positions: Option<&MropePositionIds>,
     ) -> Result<Self> {
         let qsa = match qsa {
             Some(exported) => {
@@ -191,6 +194,7 @@ impl Qwen4MtpCache {
                     exported.kv.1,
                     exported.idx_pooled_k,
                     exported.idx_tail_k,
+                    mrope_positions,
                 )?;
                 let expected = position.saturating_sub(1);
                 anyhow::ensure!(
@@ -202,14 +206,21 @@ impl Qwen4MtpCache {
             }
             None => None,
         };
-        let pending_h = pending_h
-            .as_ref()
-            .map(copy_persistent_tensor)
-            .transpose()?;
+        let pending_h = pending_h.as_ref().map(copy_persistent_tensor).transpose()?;
         let pending_pos = if position > 0 {
-            let p = u32::try_from(position - 1)
-                .context("Qwen4 MTP disk restore position exceeds u32")?;
-            Some([p, p, p])
+            if let Some(mrope) = mrope_positions {
+                anyhow::ensure!(
+                    mrope.len() >= position,
+                    "Qwen4 MTP disk restore M-RoPE schedule length {} < position {position}",
+                    mrope.len()
+                );
+                let [t, h, w] = mrope.axes();
+                Some([t[position - 1], h[position - 1], w[position - 1]])
+            } else {
+                let p = u32::try_from(position - 1)
+                    .context("Qwen4 MTP disk restore position exceeds u32")?;
+                Some([p, p, p])
+            }
         } else {
             None
         };
@@ -455,16 +466,36 @@ impl Qwen4MtpDraft {
             axis_positions.len()
         );
 
-        let h_3d = h.reshape((t, self.hc_count, self.hidden_dim))?;
-        let h_norm = grouped_rms_norm(&h_3d, &self.hnorm, self.eps)?; // [T, hc, hidden]
-        let e_norm = rms_norm_f32(tok_embd, &self.enorm, self.eps)?
-            .unsqueeze(1)?
-            .broadcast_as((t, self.hc_count, self.hidden_dim))?
-            .contiguous()?; // [T, hc, hidden]
-
-        // [e_norm ; h_norm] per HC stream -> eh_proj -> [T, hc, hidden]
-        let eh_cat = Tensor::cat(&[&e_norm, &h_norm], 2)?
-            .reshape((t * self.hc_count, 2 * self.hidden_dim))?;
+        #[cfg(target_os = "macos")]
+        let eh_cat = if tok_embd.device().is_metal() && self.hidden_dim.is_multiple_of(4) {
+            super::qwen4_metal::mtp_eh_norm_cat_f32(
+                tok_embd,
+                &self.enorm,
+                h,
+                &self.hnorm,
+                self.eps as f32,
+            )?
+        } else {
+            let h_3d = h.reshape((t, self.hc_count, self.hidden_dim))?;
+            let h_norm = grouped_rms_norm(&h_3d, &self.hnorm, self.eps)?; // [T, hc, hidden]
+            let e_norm = rms_norm_f32(tok_embd, &self.enorm, self.eps)?
+                .unsqueeze(1)?
+                .broadcast_as((t, self.hc_count, self.hidden_dim))?
+                .contiguous()?; // [T, hc, hidden]
+            Tensor::cat(&[&e_norm, &h_norm], 2)?
+                .reshape((t * self.hc_count, 2 * self.hidden_dim))?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let eh_cat = {
+            let h_3d = h.reshape((t, self.hc_count, self.hidden_dim))?;
+            let h_norm = grouped_rms_norm(&h_3d, &self.hnorm, self.eps)?; // [T, hc, hidden]
+            let e_norm = rms_norm_f32(tok_embd, &self.enorm, self.eps)?
+                .unsqueeze(1)?
+                .broadcast_as((t, self.hc_count, self.hidden_dim))?
+                .contiguous()?; // [T, hc, hidden]
+            Tensor::cat(&[&e_norm, &h_norm], 2)?
+                .reshape((t * self.hc_count, 2 * self.hidden_dim))?
+        };
         let res_hc = self
             .eh_proj
             .forward(&eh_cat)?
@@ -472,25 +503,255 @@ impl Qwen4MtpDraft {
 
         let (attn_in, attn_inj) = self.hc_attn.forward(&res_hc)?;
         let attn_inj = attn_inj.context("MTP missing HC attention inject weights")?;
-        let attn_out = self
-            .attn
-            .forward(&attn_in, qsa_cache, axis_positions, None, None, false)?;
-        let (res_after_attn, ffn_xn) =
-            hc_combine_and_norm(&res_hc, &attn_out, &attn_inj, &self.hc_ffn)?;
-
-        let (ffn_in, ffn_inj) = self.hc_ffn.forward_normed(&ffn_xn)?;
-        let ffn_inj = ffn_inj.context("MTP missing HC FFN inject weights")?;
-        let ffn_out = self.ffn.forward_for_hc(&ffn_in)?;
-        let (res_hc, head) = if compute_head {
-            let (res_final, head_xn) =
-                hc_combine_and_norm(&res_after_attn, &ffn_out, &ffn_inj, &self.hc_head)?;
-            let (mixed, _) = self.hc_head.forward_normed(&head_xn)?;
-            (res_final, Some(mixed))
+        #[cfg(target_os = "macos")]
+        let attn_hc_target = if attn_in.device().is_metal() {
+            Some(HcCombineTarget {
+                residual: &res_hc,
+                inject: &attn_inj,
+                want_part_sq: self.hc_ffn.can_fuse_from_part_sq(t),
+            })
         } else {
-            (hc_combine(&res_after_attn, &ffn_out, &ffn_inj)?, None)
+            None
+        };
+        let (res_after_attn, ffn_in, ffn_inj) = match self.attn.forward_hc(
+            &attn_in,
+            qsa_cache,
+            axis_positions,
+            None,
+            None,
+            false,
+            #[cfg(target_os = "macos")]
+            attn_hc_target,
+        )? {
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(new_res, Some(psq)) => {
+                if let Some((mixed, inj)) = self.hc_ffn.try_forward_from_part_sq(&new_res, &psq)? {
+                    (new_res, mixed, inj)
+                } else {
+                    let (mixed, inj) = self.hc_ffn.forward(&new_res)?;
+                    (new_res, mixed, inj)
+                }
+            }
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(new_res, None) => {
+                let (mixed, inj) = self.hc_ffn.forward(&new_res)?;
+                (new_res, mixed, inj)
+            }
+            BlockOrHcOut::Dense(attn_out) => {
+                let (res_after_attn, ffn_xn) =
+                    hc_combine_and_norm(&res_hc, &attn_out, &attn_inj, &self.hc_ffn)?;
+                let (mixed, inj) = self.hc_ffn.forward_normed(&ffn_xn)?;
+                (res_after_attn, mixed, inj)
+            }
+        };
+        let ffn_inj = ffn_inj.context("MTP missing HC FFN inject weights")?;
+        #[cfg(target_os = "macos")]
+        let ffn_hc_target = if ffn_in.device().is_metal() {
+            Some(HcCombineTarget {
+                residual: &res_after_attn,
+                inject: &ffn_inj,
+                want_part_sq: compute_head && self.hc_head.can_fuse_from_part_sq(t),
+            })
+        } else {
+            None
+        };
+        let (res_hc, head) = match self.ffn.forward_for_hc_combine(
+            &ffn_in,
+            #[cfg(target_os = "macos")]
+            ffn_hc_target,
+        )? {
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(res_final, Some(psq)) if compute_head => {
+                let mixed = if let Some((m, _)) =
+                    self.hc_head.try_forward_from_part_sq(&res_final, &psq)?
+                {
+                    m
+                } else {
+                    self.hc_head.forward(&res_final)?.0
+                };
+                (res_final, Some(mixed))
+            }
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(res_final, _) => {
+                if compute_head {
+                    let (mixed, _) = self.hc_head.forward(&res_final)?;
+                    (res_final, Some(mixed))
+                } else {
+                    (res_final, None)
+                }
+            }
+            BlockOrHcOut::Dense(ffn_out) => {
+                if compute_head {
+                    let (res_final, head_xn) =
+                        hc_combine_and_norm(&res_after_attn, &ffn_out, &ffn_inj, &self.hc_head)?;
+                    let (mixed, _) = self.hc_head.forward_normed(&head_xn)?;
+                    (res_final, Some(mixed))
+                } else {
+                    (hc_combine(&res_after_attn, &ffn_out, &ffn_inj)?, None)
+                }
+            }
         };
 
         let next_h = res_hc.reshape((t, self.hc_count * self.hidden_dim))?;
+        Ok((next_h, head))
+    }
+
+    /// Run the single MTP QSA+MoE block across `B` active lanes in one shared pass
+    /// (one row per lane), sharing `eh_proj`, `hc_*`, QSA projections, and MoE FFN.
+    fn run_block_batch(
+        &self,
+        lane_caches: &mut [&mut Option<QsaLayerCache>],
+        tok_embd: &Tensor, // [B, hidden]
+        h: &Tensor,        // [B, hc * hidden]
+        lane_axes: &[[u32; 3]],
+        compute_head: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let b = lane_caches.len();
+        anyhow::ensure!(
+            b > 0
+                && tok_embd.dims2()? == (b, self.hidden_dim)
+                && h.dims2()? == (b, self.hc_count * self.hidden_dim)
+                && lane_axes.len() == b,
+            "Qwen4 MTP batched input shape mismatch: b={b}, embd={:?}, h={:?}, positions={}",
+            tok_embd.dims(),
+            h.dims(),
+            lane_axes.len()
+        );
+
+        #[cfg(target_os = "macos")]
+        let eh_cat = if tok_embd.device().is_metal() && self.hidden_dim.is_multiple_of(4) {
+            super::qwen4_metal::mtp_eh_norm_cat_f32(
+                tok_embd,
+                &self.enorm,
+                h,
+                &self.hnorm,
+                self.eps as f32,
+            )?
+        } else {
+            let h_3d = h.reshape((b, self.hc_count, self.hidden_dim))?;
+            let h_norm = grouped_rms_norm(&h_3d, &self.hnorm, self.eps)?;
+            let e_norm = rms_norm_f32(tok_embd, &self.enorm, self.eps)?
+                .unsqueeze(1)?
+                .broadcast_as((b, self.hc_count, self.hidden_dim))?
+                .contiguous()?;
+            Tensor::cat(&[&e_norm, &h_norm], 2)?
+                .reshape((b * self.hc_count, 2 * self.hidden_dim))?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let eh_cat = {
+            let h_3d = h.reshape((b, self.hc_count, self.hidden_dim))?;
+            let h_norm = grouped_rms_norm(&h_3d, &self.hnorm, self.eps)?;
+            let e_norm = rms_norm_f32(tok_embd, &self.enorm, self.eps)?
+                .unsqueeze(1)?
+                .broadcast_as((b, self.hc_count, self.hidden_dim))?
+                .contiguous()?;
+            Tensor::cat(&[&e_norm, &h_norm], 2)?
+                .reshape((b * self.hc_count, 2 * self.hidden_dim))?
+        };
+        let res_hc = self
+            .eh_proj
+            .forward(&eh_cat)?
+            .reshape((b, self.hc_count, self.hidden_dim))?;
+
+        let (attn_in, attn_inj) = self.hc_attn.forward(&res_hc)?;
+        let attn_inj = attn_inj.context("MTP missing HC attention inject weights")?;
+        let (all_cos, all_sin) = self
+            .attn
+            .rope
+            .cos_sin_for_axes(lane_axes, tok_embd.device())?;
+        let lane_rows = vec![1usize; b];
+        let lane_pos_slices: Vec<&[[u32; 3]]> =
+            lane_axes.iter().map(std::slice::from_ref).collect();
+        #[cfg(target_os = "macos")]
+        let attn_hc_target = if attn_in.device().is_metal() {
+            Some(HcCombineTarget {
+                residual: &res_hc,
+                inject: &attn_inj,
+                want_part_sq: self.hc_ffn.can_fuse_from_part_sq(b),
+            })
+        } else {
+            None
+        };
+        let (res_after_attn, ffn_in, ffn_inj) = match self.attn.forward_batch_hc(
+            &attn_in,
+            &lane_rows,
+            lane_caches,
+            &lane_pos_slices,
+            (&all_cos, &all_sin),
+            false,
+            #[cfg(target_os = "macos")]
+            attn_hc_target,
+        )? {
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(new_res, Some(psq)) => {
+                if let Some((mixed, inj)) = self.hc_ffn.try_forward_from_part_sq(&new_res, &psq)? {
+                    (new_res, mixed, inj)
+                } else {
+                    let (mixed, inj) = self.hc_ffn.forward(&new_res)?;
+                    (new_res, mixed, inj)
+                }
+            }
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(new_res, None) => {
+                let (mixed, inj) = self.hc_ffn.forward(&new_res)?;
+                (new_res, mixed, inj)
+            }
+            BlockOrHcOut::Dense(attn_out) => {
+                let (res_after_attn, ffn_xn) =
+                    hc_combine_and_norm(&res_hc, &attn_out, &attn_inj, &self.hc_ffn)?;
+                let (mixed, inj) = self.hc_ffn.forward_normed(&ffn_xn)?;
+                (res_after_attn, mixed, inj)
+            }
+        };
+        let ffn_inj = ffn_inj.context("MTP missing HC FFN inject weights")?;
+        #[cfg(target_os = "macos")]
+        let ffn_hc_target = if ffn_in.device().is_metal() {
+            Some(HcCombineTarget {
+                residual: &res_after_attn,
+                inject: &ffn_inj,
+                want_part_sq: compute_head && self.hc_head.can_fuse_from_part_sq(b),
+            })
+        } else {
+            None
+        };
+        let (res_hc, head) = match self.ffn.forward_for_hc_combine(
+            &ffn_in,
+            #[cfg(target_os = "macos")]
+            ffn_hc_target,
+        )? {
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(res_final, Some(psq)) if compute_head => {
+                let mixed = if let Some((m, _)) =
+                    self.hc_head.try_forward_from_part_sq(&res_final, &psq)?
+                {
+                    m
+                } else {
+                    self.hc_head.forward(&res_final)?.0
+                };
+                (res_final, Some(mixed))
+            }
+            #[cfg(target_os = "macos")]
+            BlockOrHcOut::Combined(res_final, _) => {
+                if compute_head {
+                    let (mixed, _) = self.hc_head.forward(&res_final)?;
+                    (res_final, Some(mixed))
+                } else {
+                    (res_final, None)
+                }
+            }
+            BlockOrHcOut::Dense(ffn_out) => {
+                if compute_head {
+                    let (res_final, head_xn) =
+                        hc_combine_and_norm(&res_after_attn, &ffn_out, &ffn_inj, &self.hc_head)?;
+                    let (mixed, _) = self.hc_head.forward_normed(&head_xn)?;
+                    (res_final, Some(mixed))
+                } else {
+                    (hc_combine(&res_after_attn, &ffn_out, &ffn_inj)?, None)
+                }
+            }
+        };
+
+        let next_h = res_hc.reshape((b, self.hc_count * self.hidden_dim))?;
         Ok((next_h, head))
     }
 
@@ -532,7 +793,13 @@ impl Qwen4MtpDraft {
             if t > 1 {
                 let e_in = e.narrow(0, 1, t - 1)?.contiguous()?;
                 let h_in = h.narrow(0, 0, t - 1)?.contiguous()?;
-                self.run_block(&mut cache.qsa, &e_in, &h_in, &axis_positions[..t - 1], false)?;
+                self.run_block(
+                    &mut cache.qsa,
+                    &e_in,
+                    &h_in,
+                    &axis_positions[..t - 1],
+                    false,
+                )?;
             }
         } else {
             let prev_pos = cache.pending_pos.unwrap_or_else(|| {
@@ -586,6 +853,100 @@ impl Qwen4MtpDraft {
         Ok(())
     }
 
+    /// Advance multiple aligned MTP caches by one committed decode row each in a
+    /// single batched 1-layer pass (no `lm_head`), keeping every lane's draft
+    /// cache synchronized while running pure tensor-batched target decode.
+    pub(crate) fn inject_single_step_batch(
+        &self,
+        caches: &mut [&mut Qwen4MtpCache],
+        features: &[&[Tensor]],
+        start_positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<()> {
+        let n_lanes = caches.len();
+        if n_lanes == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            features.len() == n_lanes
+                && start_positions.len() == n_lanes
+                && mrope_deltas.len() == n_lanes,
+            "Qwen4 MTP batched single-step inject lane count mismatch"
+        );
+        if n_lanes == 1 {
+            let pos = mrope_deltas[0]
+                .map(|delta| MropePositionIds::text_with_delta(start_positions[0], delta, 1))
+                .transpose()?;
+            return self.inject_with_anchor(
+                caches[0],
+                features[0],
+                start_positions[0],
+                None,
+                pos.as_ref(),
+            );
+        }
+
+        let mut prev_hs: Vec<Tensor> = Vec::with_capacity(n_lanes);
+        let mut es: Vec<Tensor> = Vec::with_capacity(n_lanes);
+        let mut prev_axes: Vec<[u32; 3]> = Vec::with_capacity(n_lanes);
+        let mut cur_axes: Vec<[u32; 3]> = Vec::with_capacity(n_lanes);
+
+        for i in 0..n_lanes {
+            let start_pos = start_positions[i];
+            anyhow::ensure!(
+                start_pos > 0 && start_pos == caches[i].target_position,
+                "Qwen4 MTP batched inject lane {i} position {start_pos} misaligned with cache {}",
+                caches[i].target_position
+            );
+            anyhow::ensure!(
+                features[i].len() == 2
+                    && features[i][0].dim(0)? == 1
+                    && features[i][1].dim(0)? == 1,
+                "Qwen4 MTP batched inject lane {i} expects single-row [res_hc, inp_embd]"
+            );
+            let prev_h = caches[i]
+                .pending_h
+                .as_ref()
+                .with_context(|| format!("Qwen4 MTP lane {i} missing pending hidden state"))?
+                .clone();
+            let prev_pos = caches[i].pending_pos.unwrap_or_else(|| {
+                let p = (start_pos - 1) as u32;
+                [p, p, p]
+            });
+            let cur_pos = match mrope_deltas[i] {
+                Some(delta) => {
+                    let pos = MropePositionIds::text_with_delta(start_pos, delta, 1)?;
+                    resolve_axis_positions(start_pos, 1, Some(&pos))?[0]
+                }
+                None => {
+                    let p = u32::try_from(start_pos)
+                        .map_err(|_| anyhow::anyhow!("token position exceeds u32"))?;
+                    [p, p, p]
+                }
+            };
+            if let Ok(mut slot) = caches[i].step0_reuse.lock() {
+                *slot = None;
+            }
+            prev_hs.push(prev_h);
+            es.push(features[i][1].contiguous()?);
+            prev_axes.push(prev_pos);
+            cur_axes.push(cur_pos);
+        }
+
+        let h_cat = Tensor::cat(&prev_hs, 0)?;
+        let e_cat = Tensor::cat(&es, 0)?;
+        let mut qsa_caches: Vec<&mut Option<QsaLayerCache>> =
+            caches.iter_mut().map(|c| &mut c.qsa).collect();
+        self.run_block_batch(&mut qsa_caches, &e_cat, &h_cat, &prev_axes, false)?;
+
+        for i in 0..n_lanes {
+            caches[i].pending_h = Some(features[i][0].contiguous()?);
+            caches[i].pending_pos = Some(cur_axes[i]);
+            caches[i].target_position = start_positions[i] + 1;
+        }
+        Ok(())
+    }
+
     /// Autoregressively propose up to `block_size - 1` tokens after `anchor`,
     /// dynamically trimming uncertain follow-on steps on Metal using exact
     /// top-1 softmax confidence so uncertain tokens verify cheaply (`T=2`)
@@ -611,7 +972,10 @@ impl Qwen4MtpDraft {
             cache.target_position
         );
         let n_draft = block_size - 1;
-        let cache_was_unique = cache.qsa.as_ref().is_none_or(QsaLayerCache::is_unique_owner);
+        let cache_was_unique = cache
+            .qsa
+            .as_ref()
+            .is_none_or(QsaLayerCache::is_unique_owner);
         let mut working_qsa = cache.qsa.as_ref().map(QsaLayerCache::checkpoint);
         let mut step0_end: Option<usize> = None;
         let mut cur_h = cache
@@ -697,9 +1061,8 @@ impl Qwen4MtpDraft {
                     }
                 }
                 let head_mixed = head_mixed.expect("compute_head=true");
-                let logits = shared
-                    .output
-                    .forward(&head_mixed)?
+                let logits = target
+                    .speculative_output_head(&head_mixed)?
                     .to_dtype(DType::F32)?
                     .squeeze(0)?;
 
@@ -770,6 +1133,236 @@ impl Qwen4MtpDraft {
             tokens: proposed,
             distributions: None,
         })
+    }
+
+    /// Batched autoregressive drafting across `B` independent sessions, sharing
+    /// the MTP layer and target `lm_head` across all still-active lanes on each
+    /// draft step while preserving per-lane adaptive confidence trimming and
+    /// step-0 QSA state reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_batch_with_sampling(
+        &self,
+        caches: &[&Qwen4MtpCache],
+        anchors: &[u32],
+        start_positions: &[usize],
+        block_size: usize,
+        target: &dyn ModelArchitecture,
+        samplings: &[Option<DraftSampling>],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<Vec<DraftProposal>> {
+        let n_lanes = caches.len();
+        anyhow::ensure!(
+            n_lanes > 0
+                && anchors.len() == n_lanes
+                && start_positions.len() == n_lanes
+                && samplings.len() == n_lanes
+                && mrope_deltas.len() == n_lanes,
+            "Qwen4 MTP draft batch lane count mismatch"
+        );
+        if n_lanes == 1 {
+            return Ok(vec![self.draft_with_sampling(
+                caches[0],
+                anchors[0],
+                start_positions[0],
+                block_size,
+                target,
+                samplings[0].as_ref(),
+                mrope_deltas[0],
+            )?]);
+        }
+        anyhow::ensure!(
+            block_size >= 2,
+            "Qwen4 MTP draft requires block_size >= 2, got {block_size}"
+        );
+        let n_draft = block_size - 1;
+
+        let mut cache_was_unique = Vec::with_capacity(n_lanes);
+        let mut working_qsa: Vec<Option<QsaLayerCache>> = Vec::with_capacity(n_lanes);
+        let mut step0_ends: Vec<Option<usize>> = vec![None; n_lanes];
+        let mut cur_hs: Vec<Tensor> = Vec::with_capacity(n_lanes);
+        let mut step0_positions: Vec<[u32; 3]> = Vec::with_capacity(n_lanes);
+
+        let lane_step_axis = |cache: &Qwen4MtpCache,
+                              start_pos: usize,
+                              delta: i64,
+                              step: usize|
+         -> Result<[u32; 3]> {
+            if step == 0
+                && let Some(pos) = cache.pending_pos
+            {
+                return Ok(pos);
+            }
+            let logical = start_pos
+                .checked_add(step)
+                .and_then(|v| v.checked_sub(1))
+                .context("Qwen4 MTP draft position underflow/overflow")?;
+            let shifted = i64::try_from(logical)
+                .map_err(|_| anyhow::anyhow!("Qwen4 MTP position exceeds i64"))?
+                .checked_add(delta)
+                .context("Qwen4 MTP M-RoPE position overflow")?;
+            anyhow::ensure!(shifted >= 0, "Qwen4 MTP M-RoPE position became negative");
+            let p = u32::try_from(shifted)
+                .map_err(|_| anyhow::anyhow!("Qwen4 MTP M-RoPE position exceeds u32"))?;
+            Ok([p, p, p])
+        };
+
+        for i in 0..n_lanes {
+            let cache = caches[i];
+            let start_pos = start_positions[i];
+            anyhow::ensure!(
+                start_pos == cache.target_position && start_pos > 0,
+                "Qwen4 MTP draft lane {i} position {start_pos} misaligned with cache position {}",
+                cache.target_position
+            );
+            cache_was_unique.push(
+                cache
+                    .qsa
+                    .as_ref()
+                    .is_none_or(QsaLayerCache::is_unique_owner),
+            );
+            working_qsa.push(cache.qsa.as_ref().map(QsaLayerCache::checkpoint));
+            let cur_h = cache
+                .pending_h
+                .as_ref()
+                .with_context(|| format!("Qwen4 MTP draft lane {i} missing pending hidden state"))?
+                .clone();
+            cur_hs.push(cur_h);
+            step0_positions.push(lane_step_axis(
+                cache,
+                start_pos,
+                mrope_deltas[i].unwrap_or(0),
+                0,
+            )?);
+        }
+
+        #[cfg(target_os = "macos")]
+        let metal_conf_trim = cur_hs[0].device().is_metal() && n_draft > 1;
+        #[cfg(not(target_os = "macos"))]
+        let metal_conf_trim = false;
+        let _ = metal_conf_trim;
+
+        let mut cur_toks: Vec<u32> = anchors.to_vec();
+        let mut proposed: Vec<Vec<u32>> =
+            (0..n_lanes).map(|_| Vec::with_capacity(n_draft)).collect();
+        let mut cum_probs: Vec<f32> = vec![1.0f32; n_lanes];
+        let mut active: Vec<usize> = (0..n_lanes).collect();
+
+        for step in 0..n_draft {
+            if active.is_empty() {
+                break;
+            }
+            let active_toks: Vec<u32> = active.iter().map(|&i| cur_toks[i]).collect();
+            let active_axes: Vec<[u32; 3]> = active
+                .iter()
+                .map(|&i| {
+                    if step == 0 {
+                        Ok(step0_positions[i])
+                    } else {
+                        lane_step_axis(
+                            caches[i],
+                            start_positions[i],
+                            mrope_deltas[i].unwrap_or(0),
+                            step,
+                        )
+                    }
+                })
+                .collect::<Result<_>>()?;
+
+            let (next_h_all, head_mixed_all) = if active.len() == 1 {
+                let i = active[0];
+                let emb = target.speculative_embed_normed(&active_toks)?;
+                self.run_block(&mut working_qsa[i], &emb, &cur_hs[i], &active_axes, true)?
+            } else {
+                let emb = target.speculative_embed_normed(&active_toks)?;
+                let h_refs: Vec<&Tensor> = active.iter().map(|&i| &cur_hs[i]).collect();
+                let h_cat = Tensor::cat(&h_refs, 0)?;
+                // Borrow only the active working_qsa slots mutably in active order.
+                let mut active_qsa: Vec<&mut Option<QsaLayerCache>> =
+                    Vec::with_capacity(active.len());
+                let mut active_pos = 0usize;
+                for (slot_idx, slot) in working_qsa.iter_mut().enumerate() {
+                    if active_pos < active.len() && active[active_pos] == slot_idx {
+                        active_qsa.push(slot);
+                        active_pos += 1;
+                    }
+                }
+                self.run_block_batch(&mut active_qsa, &emb, &h_cat, &active_axes, true)?
+            };
+
+            if step == 0 {
+                for &i in &active {
+                    step0_ends[i] = working_qsa[i].as_ref().map(QsaLayerCache::kv_end);
+                    if let Ok(mut slot) = caches[i].step0_reuse.lock() {
+                        *slot = Some(MtpStep0Reuse {
+                            start_pos: start_positions[i],
+                            anchor: anchors[i],
+                            step0_pos: step0_positions[i],
+                            qsa: working_qsa[i].as_ref().map(QsaLayerCache::checkpoint),
+                        });
+                    }
+                }
+            }
+
+            let head_mixed_all = head_mixed_all.expect("compute_head=true");
+            let logits_all = target
+                .speculative_output_head(&head_mixed_all)?
+                .to_dtype(DType::F32)?;
+
+            let mut next_active = Vec::with_capacity(active.len());
+            #[cfg(target_os = "macos")]
+            let batch_argmax_probs = if metal_conf_trim {
+                Some(super::qwen4_metal::argmax_prob_batch_f32(&logits_all)?)
+            } else {
+                None
+            };
+            for (k, &i) in active.iter().enumerate() {
+                #[cfg(target_os = "macos")]
+                if let Some(ref results) = batch_argmax_probs {
+                    const CONTINUE_THRESHOLD: f32 = 0.62;
+                    const KEEP_THRESHOLD: f32 = 0.45;
+                    let (next_tok, prob) = results[k];
+                    cum_probs[i] *= prob;
+                    if step == 0 || cum_probs[i] >= KEEP_THRESHOLD {
+                        proposed[i].push(next_tok);
+                        if cum_probs[i] >= CONTINUE_THRESHOLD {
+                            cur_toks[i] = next_tok;
+                            cur_hs[i] = next_h_all.narrow(0, k, 1)?.contiguous()?;
+                            next_active.push(i);
+                        }
+                    }
+                    continue;
+                }
+                let row_logits = logits_all.get(k)?;
+                let next_tok = argmax_token(&row_logits)?;
+                proposed[i].push(next_tok);
+                cur_toks[i] = next_tok;
+                cur_hs[i] = next_h_all.narrow(0, k, 1)?.contiguous()?;
+                next_active.push(i);
+            }
+            active = next_active;
+        }
+
+        // Release ephemeral draft steps 1..n_draft before capping COW protection
+        // on each lane's `step0_reuse` cache.
+        drop(working_qsa);
+        for i in 0..n_lanes {
+            if cache_was_unique[i]
+                && let Some(end) = step0_ends[i]
+                && let Ok(slot) = caches[i].step0_reuse.lock()
+                && let Some(reuse) = slot.as_ref()
+                && let Some(qsa) = reuse.qsa.as_ref()
+            {
+                qsa.reset_protected_end_if_only(2, end);
+            }
+        }
+
+        Ok(proposed
+            .into_iter()
+            .map(|tokens| DraftProposal {
+                tokens,
+                distributions: None,
+            })
+            .collect())
     }
 }
 

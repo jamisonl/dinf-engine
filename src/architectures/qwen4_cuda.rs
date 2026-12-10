@@ -2880,7 +2880,13 @@ pub(super) fn qmatvec5_dp4a(
     w2: Option<&QTensor>,
     w3: Option<&QTensor>,
     w4: Option<&QTensor>,
-) -> Result<(Tensor, Tensor, Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+) -> Result<(
+    Tensor,
+    Tensor,
+    Option<Tensor>,
+    Option<Tensor>,
+    Option<Tensor>,
+)> {
     let device = device_of(x)?;
     let (tokens, cols) = x.dims2()?;
     let stride = row_stride(x, "qmatvec5 input")? as i64;
@@ -2977,7 +2983,11 @@ pub(super) fn qmatvec5_dp4a(
         Some(o) => b.arg(o),
         None => b.arg(&null),
     };
-    b.arg(&r4_i).arg(&fmt4).arg(&rb4).arg(&tokens_i).arg(&cols_i);
+    b.arg(&r4_i)
+        .arg(&fmt4)
+        .arg(&rb4)
+        .arg(&tokens_i)
+        .arg(&cols_i);
     // SAFETY: shapes and byte lengths were checked; inputs are held.
     unsafe { b.launch(grid(tokens * tiles, 1, 128)?) }.w()?;
     Ok((
@@ -3106,7 +3116,13 @@ pub(super) fn qmatvec4(
     let d0 = w0.shape().dims();
     let d1 = w1.shape().dims();
     let d2 = w2.shape().dims();
-    if d0.len() != 2 || d1.len() != 2 || d2.len() != 2 || d0[1] != cols || d1[1] != cols || d2[1] != cols {
+    if d0.len() != 2
+        || d1.len() != 2
+        || d2.len() != 2
+        || d0[1] != cols
+        || d1[1] != cols
+        || d2[1] != cols
+    {
         candle_core::bail!("Qwen4 qmatvec4 geometry differs")
     }
     let (r0, r1, r2) = (d0[0], d1[0], d2[0]);
@@ -3301,7 +3317,10 @@ fn bf16_matvec_launch(
             (0i32, tokens * split)
         } else {
             let rows_per_block: usize = if tokens * rows >= 512 { 2 } else { 1 };
-            (rows_per_block as i32, tokens * rows.div_ceil(rows_per_block))
+            (
+                rows_per_block as i32,
+                tokens * rows.div_ceil(rows_per_block),
+            )
         };
         let mut builder = f.bf16_matvec_wide.builder();
         builder
@@ -3359,7 +3378,11 @@ pub(super) fn hc_down(
 }
 
 /// [`hc_down`]'s epilogue over an already computed product `raw` `[tokens, rows]`.
-pub(super) fn hc_down_post(raw: &Tensor, rank: usize, scale: f32) -> Result<(Tensor, Option<Tensor>)> {
+pub(super) fn hc_down_post(
+    raw: &Tensor,
+    rank: usize,
+    scale: f32,
+) -> Result<(Tensor, Option<Tensor>)> {
     let device = device_of(raw)?;
     let raw = dense(raw, "HC down product")?;
     let (tokens, rows) = raw.dims2()?;
@@ -3848,7 +3871,14 @@ pub(super) fn moe_down_slots(
             if logit_tokens != tokens || shared.logit_column >= columns {
                 candle_core::bail!("Qwen4 shared gate geometry differs")
             }
-            Some((shared_act, shared.down, shared_quant, logits, shared.logit_column, columns))
+            Some((
+                shared_act,
+                shared.down,
+                shared_quant,
+                logits,
+                shared.logit_column,
+                columns,
+            ))
         }
         None => None,
     };
@@ -4991,7 +5021,9 @@ pub(super) fn qsa_prep_1(
                 *idx_dim,
             )
         }
-        None => (0i32, null, null, null, null, null, null, 0, 0, 0, 0, null, null, 0, 0usize),
+        None => (
+            0i32, null, null, null, null, null, null, 0, 0, 0, 0, null, null, 0, 0usize,
+        ),
     };
 
     let mut q_out = output(&device, q_heads * head_dim)?;
@@ -5187,7 +5219,12 @@ mod tests {
     }
 
     /// A quantized tensor on `device` and its dequantized values.
-    fn quantized(shape: &[usize], dtype: GgmlDType, seed: u64, device: &Device) -> (QTensor, Tensor) {
+    fn quantized(
+        shape: &[usize],
+        dtype: GgmlDType,
+        seed: u64,
+        device: &Device,
+    ) -> (QTensor, Tensor) {
         let weight = random(shape, seed, 0.5);
         let packed = QTensor::quantize(&weight, dtype).unwrap();
         let reference = packed.dequantize(&Device::Cpu).unwrap();
@@ -5284,7 +5321,8 @@ mod tests {
             let (got_lo, got_inject) = hc_down(&on(&xn_flat)?, &on(&down)?, rank, scale)?;
             assert!(max_difference(&expected_lo, &got_lo) < 1e-4);
             assert!(max_difference(&expected_inject, &got_inject.unwrap()) < 1e-4);
-            let (post_lo, post_inject) = hc_down_post(&on(&(raw.clone() / scale as f64)?)?, rank, scale)?;
+            let (post_lo, post_inject) =
+                hc_down_post(&on(&(raw.clone() / scale as f64)?)?, rank, scale)?;
             assert!(max_difference(&expected_lo, &post_lo) < 1e-5);
             assert!(max_difference(&expected_inject, &post_inject.unwrap()) < 1e-5);
 
@@ -5329,13 +5367,15 @@ mod tests {
             let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = row.iter().map(|v| (v - peak).exp()).collect();
             let sum: f32 = exps.iter().sum();
-            let mut order: Vec<(usize, f32)> =
-                exps.iter().map(|e| e / sum).enumerate().collect();
+            let mut order: Vec<(usize, f32)> = exps.iter().map(|e| e / sum).enumerate().collect();
             order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             order.truncate(top_k);
             let total: f32 = order.iter().map(|(_, p)| *p).sum();
             for (slot, (expert, p)) in order.iter().enumerate() {
-                assert_eq!(ids[token][slot] as usize, *expert, "token {token} slot {slot}");
+                assert_eq!(
+                    ids[token][slot] as usize, *expert,
+                    "token {token} slot {slot}"
+                );
                 let error = (weights[token][slot] - p / total).abs();
                 assert!(error < 1e-5, "token {token} slot {slot}: {error}");
             }
@@ -5384,10 +5424,8 @@ mod tests {
                         acc = (acc + (y * weight_values[t * top_k + k] as f64)?)?;
                         expected_act.push(act);
                     }
-                    let sh_act = silu_mul(
-                        &xt.matmul(&sh_gate_ref.t()?)?,
-                        &xt.matmul(&sh_up_ref.t()?)?,
-                    )?;
+                    let sh_act =
+                        silu_mul(&xt.matmul(&sh_gate_ref.t()?)?, &xt.matmul(&sh_up_ref.t()?)?)?;
                     let sh_out = sh_act.matmul(&sh_down_ref.t()?)?;
                     let logit = sigmoid(&logits.narrow(0, t, 1)?.narrow(1, 2, 1)?);
                     expected_out.push((acc + sh_out.broadcast_mul(&logit)?)?);
@@ -5439,7 +5477,9 @@ mod tests {
             let z = wide.narrow(1, 7, heads * dim)?;
             let norm = random(&[dim], 53, 1.0);
             let var = (&y * &y)?.mean_keepdim(D::Minus1)?;
-            let expected = (y.broadcast_div(&(var + eps as f64)?.sqrt()?)?.broadcast_mul(&norm)?
+            let expected = (y
+                .broadcast_div(&(var + eps as f64)?.sqrt()?)?
+                .broadcast_mul(&norm)?
                 * sigmoid(&z.contiguous()?.reshape((tokens, heads, dim))?))?
             .reshape((tokens, heads * dim))?;
             let got = dn_gate(
@@ -5472,7 +5512,12 @@ mod tests {
                 &sin,
             )?;
             let expected = Tensor::cat(
-                &[&rotated, &normed.narrow(3, 2 * half, head_dim - 2 * half)?.contiguous()?],
+                &[
+                    &rotated,
+                    &normed
+                        .narrow(3, 2 * half, head_dim - 2 * half)?
+                        .contiguous()?,
+                ],
                 3,
             )?;
             let got = norm_rope(
@@ -5519,67 +5564,69 @@ mod tests {
             (3, 40, 256, 201),
             (11, 40, 256, 201),
         ] {
-        let kv_start = 3usize;
-        let pools = (first_rank + queries) / kpool;
-        let scale = 1.0 / (dim as f32).sqrt();
-        let q = random(&[1, heads, queries, dim], 61, 1.0);
-        let k = random(&[1, kv_heads, capacity, dim], 62, 1.0).to_dtype(DType::F16)?;
-        let v = random(&[1, kv_heads, capacity, dim], 63, 1.0).to_dtype(DType::F16)?;
-        // Non-negative scores with repeated values, so ties decide some picks.
-        let score_values: Vec<f32> = values(queries * pools, 64, 1.0)
-            .into_iter()
-            .map(|value| (value.abs() * 6.0).floor() / 6.0)
-            .collect();
-        let scores = Tensor::from_vec(score_values.clone(), (queries, pools), &Device::Cpu)?;
-        let got = qsa_sparse(
-            &q.to_device(&gpu)?,
-            &scores.to_device(&gpu)?,
-            &k.to_device(&gpu)?,
-            &v.to_device(&gpu)?,
-            kv_start,
-            first_rank,
-            kpool,
-            n_top,
-            scale,
-        )?;
-        let k32 = k.to_dtype(DType::F32)?;
-        let v32 = v.to_dtype(DType::F32)?;
-        let mut expected = Vec::new();
-        for query in 0..queries {
-            let rank = first_rank + query;
-            let visible = (rank + 1) / kpool;
-            let row = &score_values[query * pools..query * pools + visible];
-            let mut order: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
-            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let mut rows: Vec<u32> = order[..n_top]
-                .iter()
-                .flat_map(|(pool, _)| (0..kpool).map(move |i| (pool * kpool + i) as u32))
+            let kv_start = 3usize;
+            let pools = (first_rank + queries) / kpool;
+            let scale = 1.0 / (dim as f32).sqrt();
+            let q = random(&[1, heads, queries, dim], 61, 1.0);
+            let k = random(&[1, kv_heads, capacity, dim], 62, 1.0).to_dtype(DType::F16)?;
+            let v = random(&[1, kv_heads, capacity, dim], 63, 1.0).to_dtype(DType::F16)?;
+            // Non-negative scores with repeated values, so ties decide some picks.
+            let score_values: Vec<f32> = values(queries * pools, 64, 1.0)
+                .into_iter()
+                .map(|value| (value.abs() * 6.0).floor() / 6.0)
                 .collect();
-            rows.extend((visible * kpool..=rank).map(|row| row as u32));
-            rows.sort_unstable();
-            let index = Tensor::new(
-                rows.iter().map(|row| row + kv_start as u32).collect::<Vec<_>>(),
-                &Device::Cpu,
+            let scores = Tensor::from_vec(score_values.clone(), (queries, pools), &Device::Cpu)?;
+            let got = qsa_sparse(
+                &q.to_device(&gpu)?,
+                &scores.to_device(&gpu)?,
+                &k.to_device(&gpu)?,
+                &v.to_device(&gpu)?,
+                kv_start,
+                first_rank,
+                kpool,
+                n_top,
+                scale,
             )?;
-            let keys = k32.index_select(&index, 2)?;
-            let vals = v32.index_select(&index, 2)?;
-            let repeat = heads / kv_heads;
-            let expand = |t: &Tensor| -> candle_core::Result<Tensor> {
-                t.unsqueeze(2)?
-                    .expand((1, kv_heads, repeat, rows.len(), dim))?
-                    .reshape((1, heads, rows.len(), dim))?
-                    .contiguous()
-            };
-            let qi = q.narrow(2, query, 1)?;
-            let weights = candle_nn::ops::softmax_last_dim(
-                &(qi.matmul(&expand(&keys)?.transpose(2, 3)?)? * scale as f64)?,
-            )?;
-            expected.push(weights.matmul(&expand(&vals)?)?);
-        }
-        let expected = Tensor::cat(&expected, 2)?;
-        assert_eq!(got.dims(), expected.dims());
-        let error = max_difference(&expected, &got);
-        assert!(error < 2e-4, "sparse attention, {queries} queries: {error}");
+            let k32 = k.to_dtype(DType::F32)?;
+            let v32 = v.to_dtype(DType::F32)?;
+            let mut expected = Vec::new();
+            for query in 0..queries {
+                let rank = first_rank + query;
+                let visible = (rank + 1) / kpool;
+                let row = &score_values[query * pools..query * pools + visible];
+                let mut order: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+                order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut rows: Vec<u32> = order[..n_top]
+                    .iter()
+                    .flat_map(|(pool, _)| (0..kpool).map(move |i| (pool * kpool + i) as u32))
+                    .collect();
+                rows.extend((visible * kpool..=rank).map(|row| row as u32));
+                rows.sort_unstable();
+                let index = Tensor::new(
+                    rows.iter()
+                        .map(|row| row + kv_start as u32)
+                        .collect::<Vec<_>>(),
+                    &Device::Cpu,
+                )?;
+                let keys = k32.index_select(&index, 2)?;
+                let vals = v32.index_select(&index, 2)?;
+                let repeat = heads / kv_heads;
+                let expand = |t: &Tensor| -> candle_core::Result<Tensor> {
+                    t.unsqueeze(2)?
+                        .expand((1, kv_heads, repeat, rows.len(), dim))?
+                        .reshape((1, heads, rows.len(), dim))?
+                        .contiguous()
+                };
+                let qi = q.narrow(2, query, 1)?;
+                let weights = candle_nn::ops::softmax_last_dim(
+                    &(qi.matmul(&expand(&keys)?.transpose(2, 3)?)? * scale as f64)?,
+                )?;
+                expected.push(weights.matmul(&expand(&vals)?)?);
+            }
+            let expected = Tensor::cat(&expected, 2)?;
+            assert_eq!(got.dims(), expected.dims());
+            let error = max_difference(&expected, &got);
+            assert!(error < 2e-4, "sparse attention, {queries} queries: {error}");
         }
 
         // Indexer scores against relu, head sum and scale on the host.
@@ -5730,15 +5777,34 @@ mod tests {
         let sgn = (s.gt(0.0f32)?.to_dtype(DType::F32)? - s.lt(0.0f32)?.to_dtype(DType::F32)?)?;
         let gate = sigmoid(&(&sgn * &mag)?);
         let gated = val.unsqueeze(1)?.broadcast_mul(&gate)?;
-        let x_ct = gnorm(&gated, &nc_w)?.reshape((1, hc * hidden))?.transpose(0, 1)?.contiguous()?;
+        let x_ct = gnorm(&gated, &nc_w)?
+            .reshape((1, hc * hidden))?
+            .transpose(0, 1)?
+            .contiguous()?;
         let padded = Tensor::cat(&[&ple_cs0, &x_ct], 1)?;
         let cs_exp = padded.narrow(1, 1, 9)?.contiguous()?;
-        let mut acc = (padded.narrow(1, 0, 1)?.broadcast_mul(&ple_cw.narrow(1, 0, 1)?)?)
-            .add(&padded.narrow(1, 3, 1)?.broadcast_mul(&ple_cw.narrow(1, 1, 1)?)?)?;
+        let mut acc = (padded
+            .narrow(1, 0, 1)?
+            .broadcast_mul(&ple_cw.narrow(1, 0, 1)?)?)
+        .add(
+            &padded
+                .narrow(1, 3, 1)?
+                .broadcast_mul(&ple_cw.narrow(1, 1, 1)?)?,
+        )?;
         acc = acc
-            .add(&padded.narrow(1, 6, 1)?.broadcast_mul(&ple_cw.narrow(1, 2, 1)?)?)?
-            .add(&padded.narrow(1, 9, 1)?.broadcast_mul(&ple_cw.narrow(1, 3, 1)?)?)?;
-        let conv_out = (&acc * sigmoid(&acc))?.transpose(0, 1)?.reshape((1, hc, hidden))?;
+            .add(
+                &padded
+                    .narrow(1, 6, 1)?
+                    .broadcast_mul(&ple_cw.narrow(1, 2, 1)?)?,
+            )?
+            .add(
+                &padded
+                    .narrow(1, 9, 1)?
+                    .broadcast_mul(&ple_cw.narrow(1, 3, 1)?)?,
+            )?;
+        let conv_out = (&acc * sigmoid(&acc))?
+            .transpose(0, 1)?
+            .reshape((1, hc, hidden))?;
         let ple_exp = ((&res_hc + &gated)? + &conv_out)?;
         let ple_cs_gpu = on(&ple_cs0)?;
         let ple_got = ple_post_1(
@@ -5786,14 +5852,16 @@ mod tests {
             .broadcast_div(&(var + eps as f64)?.sqrt()?)?
             .broadcast_mul(&k_norm.unsqueeze(0)?)?
             .reshape((1, 1, 1, idx_dim))?;
-        let rot = candle_nn::rotary_emb::rope(&normed.narrow(3, 0, 2 * half)?.contiguous()?, &cos, &sin)?;
+        let rot =
+            candle_nn::rotary_emb::rope(&normed.narrow(3, 0, 2 * half)?.contiguous()?, &cos, &sin)?;
         let pool_exp = Tensor::cat(&[&rot, &normed.narrow(3, 2 * half, idx_dim - 2 * half)?], 3)?
             .reshape((1, idx_dim))?
             .to_dtype(DType::F16)?
             .to_dtype(DType::F32)?;
         assert!(max_difference(&pool_exp, &pooled_buf.narrow(0, 1, 1)?) < 2e-3);
 
-        let (heads, kv_heads, dim, queries, first_rank, kv_start) = (8usize, 2usize, 64usize, 3usize, 140usize, 5usize);
+        let (heads, kv_heads, dim, queries, first_rank, kv_start) =
+            (8usize, 2usize, 64usize, 3usize, 140usize, 5usize);
         let scale = 1.0 / (dim as f32).sqrt();
         let q = random(&[1, heads, queries, dim], 121, 1.0);
         let k = random(&[1, kv_heads, 200, dim], 122, 1.0).to_dtype(DType::F16)?;
@@ -5802,13 +5870,23 @@ mod tests {
         let mut exp_q = Vec::new();
         for qi in 0..queries {
             let len = first_rank + qi + 1;
-            let ks = k.narrow(2, kv_start, len)?.to_dtype(DType::F32)?
-                .unsqueeze(2)?.expand((1, kv_heads, heads / kv_heads, len, dim))?
-                .reshape((1, heads, len, dim))?.contiguous()?;
-            let vs = v.narrow(2, kv_start, len)?.to_dtype(DType::F32)?
-                .unsqueeze(2)?.expand((1, kv_heads, heads / kv_heads, len, dim))?
-                .reshape((1, heads, len, dim))?.contiguous()?;
-            let w = candle_nn::ops::softmax_last_dim(&(q.narrow(2, qi, 1)?.matmul(&ks.transpose(2, 3)?)? * scale as f64)?)?;
+            let ks = k
+                .narrow(2, kv_start, len)?
+                .to_dtype(DType::F32)?
+                .unsqueeze(2)?
+                .expand((1, kv_heads, heads / kv_heads, len, dim))?
+                .reshape((1, heads, len, dim))?
+                .contiguous()?;
+            let vs = v
+                .narrow(2, kv_start, len)?
+                .to_dtype(DType::F32)?
+                .unsqueeze(2)?
+                .expand((1, kv_heads, heads / kv_heads, len, dim))?
+                .reshape((1, heads, len, dim))?
+                .contiguous()?;
+            let w = candle_nn::ops::softmax_last_dim(
+                &(q.narrow(2, qi, 1)?.matmul(&ks.transpose(2, 3)?)? * scale as f64)?,
+            )?;
             exp_q.push(w.matmul(&vs)?);
         }
         assert!(max_difference(&Tensor::cat(&exp_q, 2)?, &got_dense) < 2e-4);
@@ -5829,11 +5907,17 @@ mod tests {
                 let x_slice = on(&wide)?.narrow(1, 16, cols)?;
                 let exp0 = x_cpu.matmul(&r0.t()?)?;
                 let got0 = qmatvec_dp4a(&x_slice, &w0)?;
-                assert!(max_difference(&exp0, &got0) < 4e-2, "{dtype:?} dp4a qmatvec");
+                assert!(
+                    max_difference(&exp0, &got0) < 4e-2,
+                    "{dtype:?} dp4a qmatvec"
+                );
 
                 let (got_q, got_ba) = qmatvec_ba_dp4a(&x_slice, &w0, &on(&ba)?)?;
                 let exp_ba = x_cpu.matmul(&ba.to_dtype(DType::F32)?.t()?)?;
-                assert!(max_difference(&exp0, &got_q) < 4e-2, "{dtype:?} dp4a qmatvec_ba");
+                assert!(
+                    max_difference(&exp0, &got_q) < 4e-2,
+                    "{dtype:?} dp4a qmatvec_ba"
+                );
                 assert!(max_difference(&exp_ba, &got_ba) < 2e-3);
 
                 let (g0, g1, g2, g3, g4) =
@@ -5883,8 +5967,14 @@ mod tests {
                     logit_column: 4,
                 }),
             )?;
-            let (act_dp, sh_dp) =
-                moe_gate_up_with_shared_dp4a(&x_gpu, Some(&ids), &gate, &up, Some((&sg, &su)), ffn)?;
+            let (act_dp, sh_dp) = moe_gate_up_with_shared_dp4a(
+                &x_gpu,
+                Some(&ids),
+                &gate,
+                &up,
+                Some((&sg, &su)),
+                ffn,
+            )?;
             assert!(
                 max_difference(&act_ref.to_device(&Device::Cpu)?, &act_dp) < 1.5e-2,
                 "{up_dt:?} dp4a moe_gate_up"
@@ -5910,7 +6000,10 @@ mod tests {
                 }),
             )?;
             let diff = max_difference(&out_ref.to_device(&Device::Cpu)?, &out_dp);
-            assert!(diff < 2.5e-2, "{up_dt:?}/{dn_dt:?} dp4a moe_down_mix: {diff}");
+            assert!(
+                diff < 2.5e-2,
+                "{up_dt:?}/{dn_dt:?} dp4a moe_down_mix: {diff}"
+            );
         }
         Ok(())
     }

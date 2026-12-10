@@ -164,9 +164,295 @@ fn argmax_groups(vocab: usize) -> usize {
 
 struct GreedyArgmaxFinite;
 
+const TOPK_RADIX_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr uint TOPK_HIST_BINS = 2048u;
+constant constexpr uint TOPK_MAX_CANDIDATES = 2048u;
+constant constexpr uint TOPK_META_STRIDE = 6u;
+
+inline uint dinf_f32_to_order_u32(float val) {
+  const uint u = as_type<uint>(val == 0.0f ? 0.0f : val);
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+kernel void dinf_topk_zero_u32(
+    device uint *hist1         [[buffer(0)]],
+    device uint *hist2         [[buffer(1)]],
+    device uint *meta          [[buffer(2)]],
+    constant uint &batch       [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+  const uint hist_total = batch * TOPK_HIST_BINS;
+  if (tid < hist_total) {
+    hist1[tid] = 0u;
+    hist2[tid] = 0u;
+  }
+  const uint meta_total = batch * TOPK_META_STRIDE;
+  if (tid < meta_total) {
+    const uint field = tid % TOPK_META_STRIDE;
+    meta[tid] = (field == 1u || field == 4u) ? 0xffffffffu : 0u;
+  }
+}
+
+kernel void dinf_topk_hist1_f32(
+    device const float *logits [[buffer(0)]],
+    device atomic_uint *hist1  [[buffer(1)]],
+    device atomic_uint *meta   [[buffer(2)]],
+    constant uint &vocab       [[buffer(3)]],
+    constant uint &chunk       [[buffer(4)]],
+    uint group                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint simd_lane             [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint local_hist[TOPK_HIST_BINS];
+  for (uint i = tid; i < TOPK_HIST_BINS; i += 256u) {
+    atomic_store_explicit(&local_hist[i], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint begin = group * chunk;
+  const uint end = min(vocab, begin + chunk);
+  uint invalid = 0u;
+  for (uint token = begin + tid; token < end; token += 256u) {
+    const float val = logits[token];
+    if (!isfinite(val)) {
+      invalid = 1u;
+      continue;
+    }
+    const uint key = dinf_f32_to_order_u32(val);
+    atomic_fetch_add_explicit(&local_hist[key >> 21], 1u, memory_order_relaxed);
+  }
+  invalid = simd_max(invalid);
+  if (simd_lane == 0u && invalid != 0u) {
+    atomic_store_explicit(&meta[0], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < TOPK_HIST_BINS; i += 256u) {
+    const uint c = atomic_load_explicit(&local_hist[i], memory_order_relaxed);
+    if (c != 0u) {
+      atomic_fetch_add_explicit(&hist1[i], c, memory_order_relaxed);
+    }
+  }
+}
+
+kernel void dinf_topk_select1_u32(
+    device const uint *hist1   [[buffer(0)]],
+    device const uint *ks      [[buffer(1)]],
+    device uint *meta          [[buffer(2)]],
+    uint lane_idx              [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint simd_lane             [[thread_index_in_simdgroup]],
+    uint simd_id               [[simdgroup_index_in_threadgroup]]) {
+  device uint *m = meta + lane_idx * TOPK_META_STRIDE;
+  if (m[0] != 0u) {
+    return;
+  }
+  device const uint *h = hist1 + lane_idx * TOPK_HIST_BINS;
+  const uint lane_k = ks[lane_idx];
+  const uint rev_base = tid * 8u;
+  uint c[8];
+  uint sum8 = 0u;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint bin = (TOPK_HIST_BINS - 1u) - (rev_base + j);
+    c[j] = h[bin];
+    sum8 += c[j];
+  }
+  const uint sg_incl = simd_prefix_inclusive_sum(sum8);
+  const uint sg_excl = sg_incl - sum8;
+  threadgroup uint sg_totals[8];
+  if (simd_lane == 31u) {
+    sg_totals[simd_id] = sg_incl;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint sg_off = 0u;
+  for (uint s = 0u; s < simd_id; ++s) {
+    sg_off += sg_totals[s];
+  }
+  uint running = sg_off + sg_excl;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint prev = running;
+    running += c[j];
+    if (prev < lane_k && running >= lane_k) {
+      const uint t_bin1 = (TOPK_HIST_BINS - 1u) - (rev_base + j);
+      if (running <= TOPK_MAX_CANDIDATES) {
+        m[1] = t_bin1 << 11;
+        m[2] = running;
+        m[4] = 0xffffffffu;
+      } else {
+        m[1] = 0xffffffffu;
+        m[2] = prev;
+        m[4] = t_bin1;
+        m[5] = lane_k - prev;
+      }
+    }
+  }
+}
+
+kernel void dinf_topk_hist2_f32(
+    device const float *logits [[buffer(0)]],
+    device atomic_uint *hist2  [[buffer(1)]],
+    device const uint *meta    [[buffer(2)]],
+    constant uint &vocab       [[buffer(3)]],
+    constant uint &chunk       [[buffer(4)]],
+    uint group                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]) {
+  const uint b1 = meta[4];
+  if (b1 == 0xffffffffu) {
+    return;
+  }
+  threadgroup atomic_uint local_hist[TOPK_HIST_BINS];
+  for (uint i = tid; i < TOPK_HIST_BINS; i += 256u) {
+    atomic_store_explicit(&local_hist[i], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint begin = group * chunk;
+  const uint end = min(vocab, begin + chunk);
+  for (uint token = begin + tid; token < end; token += 256u) {
+    const float val = logits[token];
+    const uint key = dinf_f32_to_order_u32(val);
+    if ((key >> 21) == b1) {
+      atomic_fetch_add_explicit(&local_hist[(key >> 10) & 2047u], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < TOPK_HIST_BINS; i += 256u) {
+    const uint c = atomic_load_explicit(&local_hist[i], memory_order_relaxed);
+    if (c != 0u) {
+      atomic_fetch_add_explicit(&hist2[i], c, memory_order_relaxed);
+    }
+  }
+}
+
+kernel void dinf_topk_select2_u32(
+    device const uint *hist2   [[buffer(0)]],
+    device uint *meta          [[buffer(1)]],
+    uint lane_idx              [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint simd_lane             [[thread_index_in_simdgroup]],
+    uint simd_id               [[simdgroup_index_in_threadgroup]]) {
+  device uint *m = meta + lane_idx * TOPK_META_STRIDE;
+  const uint b1 = m[4];
+  if (b1 == 0xffffffffu) {
+    return;
+  }
+  device const uint *h = hist2 + lane_idx * TOPK_HIST_BINS;
+  const uint rem_k = m[5];
+  const uint strict_above = m[2];
+  const uint rev_base = tid * 8u;
+  uint c[8];
+  uint sum8 = 0u;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint bin = (TOPK_HIST_BINS - 1u) - (rev_base + j);
+    c[j] = h[bin];
+    sum8 += c[j];
+  }
+  const uint sg_incl = simd_prefix_inclusive_sum(sum8);
+  const uint sg_excl = sg_incl - sum8;
+  threadgroup uint sg_totals[8];
+  if (simd_lane == 31u) {
+    sg_totals[simd_id] = sg_incl;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint sg_off = 0u;
+  for (uint s = 0u; s < simd_id; ++s) {
+    sg_off += sg_totals[s];
+  }
+  uint running = sg_off + sg_excl;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint prev = running;
+    running += c[j];
+    if (prev < rem_k && running >= rem_k) {
+      const uint t_bin2 = (TOPK_HIST_BINS - 1u) - (rev_base + j);
+      const uint total = strict_above + running;
+      m[1] = (total <= TOPK_MAX_CANDIDATES) ? ((b1 << 11) | t_bin2) : 0xffffffffu;
+      m[2] = total;
+    }
+  }
+}
+
+kernel void dinf_topk_gather_f32(
+    device const float *logits [[buffer(0)]],
+    device atomic_uint *meta   [[buffer(1)]],
+    device uint *out_pairs     [[buffer(2)]],
+    constant uint &vocab       [[buffer(3)]],
+    constant uint &chunk       [[buffer(4)]],
+    uint group                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]) {
+  const uint prefix22 = atomic_load_explicit(&meta[1], memory_order_relaxed);
+  if (prefix22 == 0xffffffffu) {
+    return;
+  }
+  const uint begin = group * chunk;
+  const uint end = min(vocab, begin + chunk);
+  for (uint token = begin + tid; token < end; token += 256u) {
+    const float val = logits[token];
+    const uint key = dinf_f32_to_order_u32(val);
+    if ((key >> 10) >= prefix22) {
+      const uint slot = atomic_fetch_add_explicit(&meta[3], 1u, memory_order_relaxed);
+      if (slot < TOPK_MAX_CANDIDATES) {
+        out_pairs[slot * 2u] = token;
+        out_pairs[slot * 2u + 1u] = as_type<uint>(val);
+      }
+    }
+  }
+}
+"#;
+
+#[derive(Clone)]
+struct TopKPipelines {
+    zero: ComputePipeline,
+    hist1: ComputePipeline,
+    select1: ComputePipeline,
+    hist2: ComputePipeline,
+    select2: ComputePipeline,
+    gather: ComputePipeline,
+}
+
+static TOPK_PIPELINES: OnceLock<Mutex<HashMap<DeviceId, TopKPipelines>>> = OnceLock::new();
+
+fn topk_pipelines(device: &candle_core::MetalDevice) -> Result<TopKPipelines> {
+    let cache = TOPK_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(pls) = cache.lock().unwrap().get(&device.id()).cloned() {
+        return Ok(pls);
+    }
+    let library = device
+        .metal_device()
+        .new_library_with_source(TOPK_RADIX_MSL, None)
+        .map_err(candle_core::Error::wrap)?;
+    let build = |name: &str| -> Result<ComputePipeline> {
+        let function = library
+            .get_function(name, None)
+            .map_err(candle_core::Error::wrap)?;
+        device
+            .metal_device()
+            .new_compute_pipeline_state_with_function(&function)
+            .map_err(candle_core::Error::wrap)
+    };
+    let pls = TopKPipelines {
+        zero: build("dinf_topk_zero_u32")?,
+        hist1: build("dinf_topk_hist1_f32")?,
+        select1: build("dinf_topk_select1_u32")?,
+        hist2: build("dinf_topk_hist2_f32")?,
+        select2: build("dinf_topk_select2_u32")?,
+        gather: build("dinf_topk_gather_f32")?,
+    };
+    cache.lock().unwrap().insert(device.id(), pls.clone());
+    Ok(pls)
+}
+
+const TOPK_HIST_BINS: usize = 2048;
+const TOPK_MAX_CANDIDATES: usize = 2048;
+const TOPK_META_STRIDE: usize = 6;
+const TOPK_GROUPS: usize = 32;
+
 pub(crate) fn precompile(device: &candle_core::Device) -> anyhow::Result<()> {
     if device.is_metal() {
-        pipelines(device.as_metal_device()?)?;
+        let metal = device.as_metal_device()?;
+        pipelines(metal)?;
+        let _ = topk_pipelines(metal);
     }
     Ok(())
 }
@@ -309,6 +595,234 @@ pub(crate) fn try_greedy_argmax_batch(logits: &[Tensor]) -> anyhow::Result<Optio
     Ok(Some(tokens))
 }
 
+/// Extract exact sorted top-`k` `(token_id, logit)` candidates for one or more
+/// Metal F32 logits views in a single GPU synchronization without copying the
+/// full vocabularies to host memory.
+///
+/// Validates finiteness across the complete vocabulary for every lane. Returns
+/// `Ok(None)` if inputs are unsupported, or `Ok(Some(per_lane))` where each
+/// `Some(candidates)` is bit-identical to CPU `streaming_top_k` and `None`
+/// signals rare threshold-bin overflow (`> 2048` tied/near-tied candidates)
+/// requiring scalar fallback for that lane only.
+/// Per-lane top-k candidate lists from [`try_top_k_batch`]; `None` marks a lane
+/// whose threshold radix bin overflowed `TOPK_MAX_CANDIDATES` and needs scalar fallback.
+pub(crate) type TopKBatchRows = Vec<Option<Vec<(usize, f32)>>>;
+
+pub(crate) fn try_top_k_batch(
+    logits: &[Tensor],
+    ks: &[usize],
+) -> anyhow::Result<Option<TopKBatchRows>> {
+    let batch = logits.len();
+    if batch == 0 || batch != ks.len() {
+        return Ok(None);
+    }
+    let first_dev = logits[0].device();
+    if !first_dev.is_metal() {
+        return Ok(None);
+    }
+    let mut spans = Vec::with_capacity(batch);
+    let mut k_u32s = Vec::with_capacity(batch);
+    let width = DType::F32.size_in_bytes();
+    for (tensor, &k) in logits.iter().zip(ks) {
+        let vocab = tensor.elem_count();
+        if tensor.dtype() != DType::F32
+            || !tensor.is_contiguous()
+            || !first_dev.same_device(tensor.device())
+            || vocab == 0
+            || vocab > u32::MAX as usize - 255
+            || k == 0
+            || k > TOPK_MAX_CANDIDATES
+        {
+            return Ok(None);
+        }
+        let (storage, layout) = tensor.storage_and_layout();
+        let candle_core::Storage::Metal(metal) = &*storage else {
+            return Ok(None);
+        };
+        let Some(offset) = layout.start_offset().checked_mul(width) else {
+            return Ok(None);
+        };
+        let Some(bytes) = vocab.checked_mul(width) else {
+            return Ok(None);
+        };
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > metal.buffer().length())
+        {
+            return Ok(None);
+        }
+        spans.push((metal.buffer().clone(), offset, vocab));
+        k_u32s.push(k.min(vocab) as u32);
+    }
+
+    let device = first_dev.as_metal_device()?;
+    let Ok(pls) = topk_pipelines(device) else {
+        return Ok(None);
+    };
+    if [
+        pls.zero.max_total_threads_per_threadgroup(),
+        pls.hist1.max_total_threads_per_threadgroup(),
+        pls.select1.max_total_threads_per_threadgroup(),
+        pls.hist2.max_total_threads_per_threadgroup(),
+        pls.select2.max_total_threads_per_threadgroup(),
+        pls.gather.max_total_threads_per_threadgroup(),
+    ]
+    .into_iter()
+    .any(|m| m < 256)
+    {
+        return Ok(None);
+    }
+
+    let u32_bytes = DType::U32.size_in_bytes();
+    let hist1_buf = crate::architectures::inkling2_metal::alloc_scratch_buffer(
+        device,
+        batch * TOPK_HIST_BINS * u32_bytes,
+    )?;
+    let hist2_buf = crate::architectures::inkling2_metal::alloc_scratch_buffer(
+        device,
+        batch * TOPK_HIST_BINS * u32_bytes,
+    )?;
+    let ks_buf = device
+        .new_buffer_builder()
+        .with_size(batch * u32_bytes)
+        .with_label("dinf-topk-ks")
+        .build()?;
+    let meta_bytes = batch * TOPK_META_STRIDE * u32_bytes;
+    let meta_buf = device
+        .new_buffer_builder()
+        .with_size(meta_bytes)
+        .with_label("dinf-topk-meta")
+        .build()?;
+    let pairs_per_lane = TOPK_MAX_CANDIDATES * 2;
+    let out_bytes = batch * pairs_per_lane * u32_bytes;
+    let out_buf = device
+        .new_buffer_builder()
+        .with_size(out_bytes)
+        .with_label("dinf-topk-pairs")
+        .build()?;
+    if ks_buf.contents().is_null() || meta_buf.contents().is_null() || out_buf.contents().is_null()
+    {
+        return Ok(None);
+    }
+    // SAFETY: `ks_buf` is freshly allocated shared memory of at least `batch * 4` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(k_u32s.as_ptr(), ks_buf.contents().cast::<u32>(), batch);
+    }
+
+    {
+        let encoder = device.command_encoder()?;
+        encoder.set_label("dinf-topk-radix-batch");
+        let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        let size = |width| objc2_metal::MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+
+        let zero_total = (batch * TOPK_HIST_BINS).max(batch * TOPK_META_STRIDE);
+        enc.set_compute_pipeline_state(&pls.zero);
+        enc.set_output_buffer(0, Some(&hist1_buf), 0);
+        enc.set_output_buffer(1, Some(&hist2_buf), 0);
+        enc.set_output_buffer(2, Some(&meta_buf), 0);
+        enc.set_bytes(3, &(batch as u32));
+        enc.dispatch_thread_groups(size(zero_total.div_ceil(256)), size(256));
+
+        enc.set_compute_pipeline_state(&pls.hist1);
+        for (lane, (buf, off, vocab)) in spans.iter().enumerate() {
+            let groups = vocab.div_ceil(2048).clamp(1, TOPK_GROUPS);
+            let chunk = vocab.div_ceil(groups);
+            enc.set_input_buffer(0, Some(buf), *off);
+            enc.set_output_buffer(1, Some(&hist1_buf), lane * TOPK_HIST_BINS * u32_bytes);
+            enc.set_output_buffer(2, Some(&meta_buf), lane * TOPK_META_STRIDE * u32_bytes);
+            enc.set_bytes(3, &(*vocab as u32));
+            enc.set_bytes(4, &(chunk as u32));
+            enc.dispatch_thread_groups(size(groups), size(256));
+        }
+
+        enc.set_compute_pipeline_state(&pls.select1);
+        enc.set_input_buffer(0, Some(&hist1_buf), 0);
+        enc.set_input_buffer(1, Some(&ks_buf), 0);
+        enc.set_output_buffer(2, Some(&meta_buf), 0);
+        enc.dispatch_thread_groups(size(batch), size(256));
+
+        enc.set_compute_pipeline_state(&pls.hist2);
+        for (lane, (buf, off, vocab)) in spans.iter().enumerate() {
+            let groups = vocab.div_ceil(2048).clamp(1, TOPK_GROUPS);
+            let chunk = vocab.div_ceil(groups);
+            enc.set_input_buffer(0, Some(buf), *off);
+            enc.set_output_buffer(1, Some(&hist2_buf), lane * TOPK_HIST_BINS * u32_bytes);
+            enc.set_input_buffer(2, Some(&meta_buf), lane * TOPK_META_STRIDE * u32_bytes);
+            enc.set_bytes(3, &(*vocab as u32));
+            enc.set_bytes(4, &(chunk as u32));
+            enc.dispatch_thread_groups(size(groups), size(256));
+        }
+
+        enc.set_compute_pipeline_state(&pls.select2);
+        enc.set_input_buffer(0, Some(&hist2_buf), 0);
+        enc.set_output_buffer(1, Some(&meta_buf), 0);
+        enc.dispatch_thread_groups(size(batch), size(256));
+
+        enc.set_compute_pipeline_state(&pls.gather);
+        for (lane, (buf, off, vocab)) in spans.iter().enumerate() {
+            let groups = vocab.div_ceil(2048).clamp(1, TOPK_GROUPS);
+            let chunk = vocab.div_ceil(groups);
+            enc.set_input_buffer(0, Some(buf), *off);
+            enc.set_output_buffer(1, Some(&meta_buf), lane * TOPK_META_STRIDE * u32_bytes);
+            enc.set_output_buffer(2, Some(&out_buf), lane * pairs_per_lane * u32_bytes);
+            enc.set_bytes(3, &(*vocab as u32));
+            enc.set_bytes(4, &(chunk as u32));
+            enc.dispatch_thread_groups(size(groups), size(256));
+        }
+    }
+
+    device.flush_and_wait_current()?;
+
+    // SAFETY: GPU finished writing `meta_buf` and `out_buf`; both are shared host-visible
+    // buffers owned exclusively by this call for at least `batch * TOPK_META_STRIDE` and `batch * pairs_per_lane` u32s.
+    let meta = unsafe {
+        std::slice::from_raw_parts(meta_buf.contents().cast::<u32>(), batch * TOPK_META_STRIDE)
+    };
+    let pairs = unsafe {
+        std::slice::from_raw_parts(out_buf.contents().cast::<u32>(), batch * pairs_per_lane)
+    };
+
+    let rank = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    };
+
+    let mut out = Vec::with_capacity(batch);
+    for (lane, &k) in k_u32s.iter().enumerate() {
+        let mbase = lane * TOPK_META_STRIDE;
+        let invalid = meta[mbase];
+        anyhow::ensure!(invalid == 0, "logits must be finite");
+        let prefix22 = meta[mbase + 1];
+        let expected = meta[mbase + 2] as usize;
+        let gathered = meta[mbase + 3] as usize;
+        let k = k as usize;
+        if prefix22 == u32::MAX
+            || gathered != expected
+            || gathered < k
+            || gathered > TOPK_MAX_CANDIDATES
+        {
+            out.push(None);
+            continue;
+        }
+        let base = lane * pairs_per_lane;
+        let mut cands = Vec::with_capacity(gathered);
+        for i in 0..gathered {
+            let id = pairs[base + i * 2] as usize;
+            let val = f32::from_bits(pairs[base + i * 2 + 1]);
+            cands.push((id, val));
+        }
+        cands.sort_unstable_by(rank);
+        cands.truncate(k);
+        out.push(Some(cands));
+    }
+    Ok(Some(out))
+}
+
 /// The values of an F32 Metal tensor in a host-visible buffer.
 pub(crate) struct HostF32 {
     staging: std::sync::Arc<candle_metal_kernels::metal::Buffer>,
@@ -377,7 +891,79 @@ pub(crate) fn read_f32(tensor: &Tensor) -> anyhow::Result<Option<HostF32>> {
 mod tests {
     use candle_core::{DType, Tensor};
 
-    use super::{greedy_argmax, try_greedy_argmax_batch};
+    use super::{greedy_argmax, try_greedy_argmax_batch, try_top_k_batch};
+
+    #[test]
+    fn metal_radix_top_k_batch_matches_cpu_reference_and_ties() -> anyhow::Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let vocab = 248_320usize;
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut rows = Vec::new();
+        let mut tensors = Vec::new();
+        for lane in 0..4usize {
+            let mut vals: Vec<f32> = (0..vocab)
+                .map(|i| {
+                    let r = ((next() % 100_000) as f32) / 5000.0 - 10.0;
+                    if lane == 1 && i < 120 {
+                        // Tied values near the top and negative/positive zero.
+                        if i % 3 == 0 { 18.5 } else { -0.0 }
+                    } else if lane == 2 {
+                        // All-negative spiky logits.
+                        -50.0 - r.abs() * 2.0
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            if lane == 2 {
+                vals[123_456] = -1.25;
+                vals[42] = -1.25;
+                vals[248_319] = -0.5;
+            }
+            tensors.push(Tensor::from_vec(vals.clone(), vocab, &device)?);
+            rows.push(vals);
+        }
+        let ks = [40usize, 40, 12, 1];
+        let got =
+            try_top_k_batch(&tensors, &ks)?.expect("Metal radix top-k batch must run on Metal");
+        for (lane, (&k, actual)) in ks.iter().zip(got.iter()).enumerate() {
+            let actual = actual
+                .as_ref()
+                .expect("non-degenerate vocab must not overflow candidate cap");
+            let mut expected: Vec<(usize, f32)> = rows[lane].iter().copied().enumerate().collect();
+            expected.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            expected.truncate(k);
+            assert_eq!(actual.len(), expected.len(), "lane {lane} k={k}");
+            for (i, (&(aid, av), &(eid, ev))) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(aid, eid, "lane {lane} rank {i} id mismatch");
+                assert_eq!(av, ev, "lane {lane} rank {i} value mismatch");
+            }
+        }
+
+        // Non-finite logits must be rejected.
+        let mut bad = vec![0.0f32; 8192];
+        bad[7777] = f32::NAN;
+        let bad_t = Tensor::from_vec(bad, 8192, &device)?;
+        assert!(try_top_k_batch(&[bad_t], &[40]).is_err());
+
+        // Degenerate all-equal logits (> 2048 tied in threshold bin) must cleanly return None.
+        let flat = Tensor::from_vec(vec![1.0f32; 8192], 8192, &device)?;
+        let flat_res = try_top_k_batch(&[flat], &[40])?.expect("Metal ran");
+        assert!(flat_res[0].is_none());
+        Ok(())
+    }
 
     #[test]
     fn fused_greedy_argmax_matches_large_vocabulary_reference() -> anyhow::Result<()> {

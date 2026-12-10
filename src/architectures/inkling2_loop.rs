@@ -862,7 +862,7 @@ impl MessageGate {
             }
         }
         let joined = super::inkling2_metal::rms_pair(&x, &message, self.eps as f32)?;
-        let use_f16_mv = tokens == 1 && hidden >= 256;
+        let use_f16_mv = (1..=8).contains(&tokens) && hidden >= 256;
         let down_w = if use_f16_mv {
             self.down_f16.as_ref().unwrap_or(&self.down)
         } else {
@@ -1173,22 +1173,28 @@ impl Projection {
         // Single-token BF16/Q4_0/Q8_0 projections of the same width run in one dispatch.
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         {
-            let single_bf16 = pairs
+            let many_bf16 = pairs
                 .iter()
                 .map(|(projection, x)| match projection {
                     Self::Bf16(weight)
-                        if x.rank() == 2 && x.device().is_metal() && x.dim(0).ok() == Some(1) =>
+                        if x.rank() == 2
+                            && x.device().is_metal()
+                            && x.dim(0).is_ok_and(|r| {
+                                (1..=kernels::BF16_MATVEC_MAX_ROWS).contains(&r)
+                            }) =>
                     {
                         Some((*x, weight))
                     }
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>();
-            if let Some(weights) = single_bf16
+            if let Some(weights) = many_bf16
                 && (2..=3).contains(&weights.len())
-                && weights
-                    .iter()
-                    .all(|(_, w)| w.dim(1).ok() == weights[0].1.dim(1).ok())
+                && weights.iter().all(|(x, w)| {
+                    w.dim(1).ok() == weights[0].1.dim(1).ok()
+                        && x.dim(0).ok() == weights[0].0.dim(0).ok()
+                })
+                && (rms.is_none() || weights[0].0.dim(0).ok() == Some(1))
             {
                 return kernels::bf16_matvec_many_rms(&weights, rms);
             }
@@ -2781,7 +2787,7 @@ impl Inkling2LoopStage {
             } else {
                 (Some(x_h), rows_times_transposed(x, &layer.router)?)
             }
-        } else if tokens == 1
+        } else if (1..=8).contains(&tokens)
             && hidden >= 256
             && let Some(router_h) = &layer.router_f16
             && let Some(l) = metal::try_f32_matvec_t_rows(x, router_h)?
@@ -3541,6 +3547,1288 @@ impl Inkling2LoopStage {
         }
     }
 
+    /// Batched MoE output before `moe_post_conv`: either already summed
+    /// `[tokens, hidden]` or un-summed `(routed [tokens, top_k, hidden], weights [tokens, top_k])`
+    /// so Metal's `post_conv_batch` can fuse the route-weighted sum + post_conv + residual.
+    #[allow(clippy::type_complexity)]
+    fn moe_batch_output(
+        &self,
+        layer: &Layer,
+        x: &Tensor,
+    ) -> Result<(Option<(Tensor, Tensor)>, Option<Tensor>, Vec<Tensor>)> {
+        #[cfg(target_os = "macos")]
+        {
+            use super::inkling2_metal as metal;
+            let dims = &self.dims;
+            let (tokens, hidden) = x.dims2()?;
+            let on_gpu = match &layer.experts {
+                Experts::Indexed(_) => true,
+                Experts::Raw(banks) => {
+                    banks.gate_up.runs_on(&self.device) && banks.down.runs_on(&self.device)
+                }
+                Experts::PerExpert { .. } => false,
+            };
+            if fused_layers(&self.device)
+                && on_gpu
+                && tokens * dims.active_experts <= MAX_ROUTE_ROWS
+            {
+                let (x_f16, logits) = if tokens > POST_CONV_ROUTE_SUM_MAX_TOKENS
+                    && let Some(router_h) = &layer.router_f16
+                {
+                    let x_h = x.to_dtype(DType::F16)?.contiguous()?;
+                    if let Some(l) =
+                        super::inkling2_tensor_metal::try_f16_rows_times_transposed_f32(
+                            &x_h, router_h,
+                        )?
+                    {
+                        (Some(x_h), l)
+                    } else {
+                        (Some(x_h), rows_times_transposed(x, &layer.router)?)
+                    }
+                } else if (1..=8).contains(&tokens)
+                    && hidden >= 256
+                    && let Some(router_h) = &layer.router_f16
+                    && let Some(l) = metal::try_f32_matvec_t_rows(x, router_h)?
+                {
+                    (None, l)
+                } else {
+                    (None, rows_times_transposed(x, &layer.router)?)
+                };
+                let (ids, weights) = metal::sigmoid_route(
+                    &logits,
+                    &layer.router_bias,
+                    dims.active_experts,
+                    dims.expert_scale as f32,
+                )?;
+                if tokens > POST_CONV_ROUTE_SUM_MAX_TOKENS
+                    && let Experts::Raw(banks) = &layer.experts
+                    && let Some(summed) = banks.gate_up.prompt_moe_with_half(
+                        &banks.down,
+                        x,
+                        x_f16.as_ref(),
+                        &ids,
+                        &weights,
+                        dims.situ_beta as f32,
+                        dims.situ_linear_beta as f32,
+                    )?
+                {
+                    return Ok((None, Some(summed), Vec::new()));
+                }
+                let input = x.reshape((tokens, 1, hidden))?;
+                let activate = |gate_up: &Tensor| -> Result<Tensor> {
+                    Ok(metal::situ(
+                        &gate_up.contiguous()?,
+                        dims.situ_beta as f32,
+                        dims.situ_linear_beta as f32,
+                    )?)
+                };
+                let (routed, held) = match &layer.experts {
+                    Experts::Indexed(experts) => {
+                        let gate_up = experts
+                            .gate_up
+                            .forward_metal_sanitized(&input, &ids, false)?;
+                        let activated = activate(&gate_up)?;
+                        let routed = experts
+                            .down
+                            .forward_metal_sanitized(&activated, &ids, false)?;
+                        (routed, vec![gate_up, activated])
+                    }
+                    Experts::Raw(banks) => {
+                        let mut held = Vec::new();
+                        let plan = banks.gate_up.group_routes(&ids)?;
+                        let activated = match banks.gate_up.forward_situ_with_rms(
+                            &input,
+                            &ids,
+                            plan.as_ref(),
+                            dims.situ_beta as f32,
+                            dims.situ_linear_beta as f32,
+                            None,
+                        )? {
+                            Some(activated) => activated,
+                            None => {
+                                let gate_up =
+                                    banks
+                                        .gate_up
+                                        .forward_with_plan(&input, &ids, plan.as_ref())?;
+                                let activated = activate(&gate_up)?;
+                                held.push(gate_up);
+                                activated
+                            }
+                        };
+                        let routed =
+                            banks
+                                .down
+                                .forward_with_plan(&activated, &ids, plan.as_ref())?;
+                        held.push(activated);
+                        (routed, held)
+                    }
+                    Experts::PerExpert { .. } => unreachable!("GPU banks were matched above"),
+                };
+                if tokens <= POST_CONV_ROUTE_SUM_MAX_TOKENS {
+                    return Ok((Some((routed, weights)), None, held));
+                }
+                let summed = super::indexed_moe::weighted_route_sum(&routed, &weights)?;
+                return Ok((None, Some(summed), held));
+            }
+        }
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        {
+            let dims = &self.dims;
+            let (tokens, hidden) = x.dims2()?;
+            let on_gpu = match &layer.experts {
+                Experts::Indexed(_) => true,
+                Experts::Raw(banks) => {
+                    banks.gate_up.runs_on(&self.device) && banks.down.runs_on(&self.device)
+                }
+                Experts::PerExpert { .. } => false,
+            };
+            if fused_layers(&self.device)
+                && on_gpu
+                && tokens * dims.active_experts <= MAX_ROUTE_ROWS
+            {
+                let (ids, weights) = cuda::route(
+                    x,
+                    &layer.router,
+                    &layer.router_bias,
+                    dims.active_experts,
+                    dims.expert_scale as f32,
+                )?;
+                let input = x.reshape((tokens, 1, hidden))?;
+                let activate = |gate_up: &Tensor| -> Result<Tensor> {
+                    Ok(cuda::situ(
+                        &gate_up.contiguous()?,
+                        dims.situ_beta as f32,
+                        dims.situ_linear_beta as f32,
+                    )?)
+                };
+                let routed = match &layer.experts {
+                    Experts::Raw(banks) => {
+                        let beta = dims.situ_beta as f32;
+                        let linear_beta = dims.situ_linear_beta as f32;
+                        if let Some(activated) =
+                            banks
+                                .gate_up
+                                .forward_situ(&input, &ids, beta, linear_beta)?
+                        {
+                            banks.down.forward(&activated, &ids)?
+                        } else {
+                            let gate_up = banks.gate_up.forward(&input, &ids)?;
+                            match banks.down.forward_after_situ(
+                                &gate_up,
+                                &ids,
+                                beta,
+                                linear_beta,
+                            )? {
+                                Some(routed) => routed,
+                                None => banks.down.forward(&activate(&gate_up)?, &ids)?,
+                            }
+                        }
+                    }
+                    Experts::Indexed(experts) => {
+                        let gate_up = experts.gate_up.forward(&input, &ids)?;
+                        experts.down.forward(&activate(&gate_up)?, &ids)?
+                    }
+                    Experts::PerExpert { .. } => unreachable!("GPU banks were matched above"),
+                };
+                let summed = route_sum(&routed, &weights)?;
+                return Ok((None, Some(summed), Vec::new()));
+            }
+        }
+        Ok((None, Some(self.moe(layer, x)?), Vec::new()))
+    }
+
+    /// Execute one decode token for `B` independently cached sessions, batching
+    /// embeddings, depth-mixes, loop gates, Q/K/V/O linear projections, MoE
+    /// routing/experts, and the output head into `[B, ...]` tensors while
+    /// keeping per-lane conv states and KV caches strictly isolated.
+    fn forward_decode_batch_inner(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+        features: &[usize],
+    ) -> Result<Vec<(Tensor, Vec<Tensor>)>> {
+        let batch = tokens.len();
+        anyhow::ensure!(
+            caches.len() == batch && positions.len() == batch,
+            "Inkling 2 decode batch length mismatch: tokens={batch}, caches={}, positions={}",
+            caches.len(),
+            positions.len()
+        );
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if batch == 1 {
+            let (output, captures) = self.forward_with_layer_inputs(
+                StageInput::Tokens(tokens.to_vec()),
+                caches[0],
+                1,
+                positions[0],
+                features,
+                false,
+            )?;
+            let StageOutput::Logits(logits) = output else {
+                anyhow::bail!("Inkling 2 decode batch expected logits output");
+            };
+            return Ok(vec![(logits, captures)]);
+        }
+
+        anyhow::ensure!(
+            tokens
+                .iter()
+                .all(|&token| (token as usize) < self.vocab_size),
+            "Inkling 2 token ID is outside the vocabulary"
+        );
+        let visits = self.schedule.len();
+        anyhow::ensure!(
+            features.iter().all(|&id| id <= visits),
+            "Inkling 2 draft features name visits past {visits}"
+        );
+
+        let mut states = Vec::with_capacity(batch);
+        for (lane, (cache_slice, &pos)) in caches.iter().zip(positions.iter()).enumerate() {
+            let slot = cache_slice
+                .first()
+                .context("Inkling 2 needs one cache slot")?;
+            let state = match slot.as_ref() {
+                None => Inkling2Cache::new(visits),
+                Some(LayerCache::Inkling2(existing)) => existing.checkpoint()?,
+                Some(_) => anyhow::bail!("Inkling 2 cache slot holds another model's state"),
+            };
+            anyhow::ensure!(
+                state.position == pos,
+                "Inkling 2 batch lane {lane} cache holds {} tokens but decode starts at {pos}",
+                state.position
+            );
+            states.push(state);
+        }
+
+        let dims = &self.dims;
+        let (heads, kv_heads, head_dim) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let (q_dim, kv_dim, rel_width) =
+            (heads * head_dim, kv_heads * head_dim, heads * dims.rel_dim);
+        let eps = dims.rms_eps;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let (sliding_token_scales, full_token_scales) = (
+            vec![1.0f32; batch],
+            positions
+                .iter()
+                .map(|&pos| {
+                    if (pos + 1) as f64 <= dims.log_floor {
+                        1.0f32
+                    } else {
+                        let ratio = ((pos + 1) as f64 / dims.log_floor).max(1.0);
+                        (1.0 + dims.log_alpha * ratio.ln()) as f32
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut lane_positions: Option<Vec<ChunkPositions>> = None;
+
+        let inner = features
+            .iter()
+            .copied()
+            .filter(|&id| id < visits)
+            .collect::<Vec<_>>();
+        let mut captured_inner: Vec<Tensor> = Vec::with_capacity(inner.len());
+
+        let mut hidden = self.embed_tokens(tokens)?;
+        let mut blocks = Blocks::default();
+        let mut prelude: Option<(Tensor, Blocks)> = None;
+        let mut previous: Option<(Tensor, Blocks)> = None;
+        let mut current_pass = 0;
+
+        for (index, visit_spec) in self.schedule.iter().enumerate() {
+            let layer = &self.layers[visit_spec.layer];
+            if inner.contains(&index) {
+                captured_inner.push(hidden.clone());
+            }
+            if visit_spec.layer == self.loop_start {
+                if visit_spec.pass == 0 {
+                    prelude = Some((hidden.clone(), blocks.clone()));
+                } else {
+                    let (prelude_hidden, prelude_blocks) = prelude
+                        .as_ref()
+                        .context("Inkling 2 loop has no prelude state")?;
+                    let finished = blocks.tail(prelude_blocks.len() + 1);
+                    previous = Some((hidden.clone(), finished));
+                    hidden = prelude_hidden.clone();
+                    blocks = prelude_blocks.clone();
+                }
+                current_pass = visit_spec.pass;
+            }
+
+            let looped_prev = if current_pass > 0 {
+                match (previous.as_ref(), &layer.looped) {
+                    (Some(prev), Some(looped)) => Some((looped, prev)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            // 1. Batched attention input depth-mix + loop gates + RMS norm -> [B, H] x 3.
+            let ([q_in, k_in, v_in], messages_state): ([Tensor; 3], Option<(Tensor, bool)>) = {
+                #[cfg(any(target_os = "macos", feature = "cuda"))]
+                let use_fused_mix = fused_layers(&self.device)
+                    && (matches!(layer.input, AttentionInput::Direct)
+                        || (1..=kernels::DEPTH_MIX_MAX_BLOCKS).contains(&blocks.len()));
+                #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                let use_fused_mix = false;
+
+                if use_fused_mix {
+                    #[cfg(any(target_os = "macos", feature = "cuda"))]
+                    {
+                        let eps_f32 = eps as f32;
+                        let mix_eps = RESIDUAL_NORM_EPS as f32;
+                        match (&layer.input, looped_prev) {
+                            (AttentionInput::Direct, None) => {
+                                let AttentionNorms::Sliding(weight) = &layer.norms else {
+                                    anyhow::bail!("Inkling 2 direct input needs a shared norm")
+                                };
+                                let normed = rms_norm(&hidden, weight, eps)?;
+                                ([normed.clone(), normed.clone(), normed], None)
+                            }
+                            (AttentionInput::Direct, Some(_)) => {
+                                anyhow::bail!("Inkling 2 direct input cannot take loop messages")
+                            }
+                            (
+                                AttentionInput::Shared(query) | AttentionInput::Separate(query),
+                                None,
+                            ) => {
+                                let normed = kernels::depth_mix_one(
+                                    &blocks.items,
+                                    &hidden,
+                                    query,
+                                    mix_eps,
+                                    Some((&layer.norm_rows, eps_f32)),
+                                    true,
+                                )?;
+                                let trio = if normed.dim(0)? == 1 {
+                                    let normed = normed.get(0)?;
+                                    [normed.clone(), normed.clone(), normed]
+                                } else {
+                                    [normed.get(0)?, normed.get(1)?, normed.get(2)?]
+                                };
+                                (trio, None)
+                            }
+                            (
+                                AttentionInput::Shared(query) | AttentionInput::Separate(query),
+                                Some((looped, (last_hidden, last_blocks))),
+                            ) => {
+                                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                                {
+                                    if (1..=kernels::DEPTH_MIX_MAX_BLOCKS)
+                                        .contains(&last_blocks.len())
+                                    {
+                                        let messages = kernels::depth_mix_one(
+                                            &last_blocks.items,
+                                            last_hidden,
+                                            &looped.message_query,
+                                            mix_eps,
+                                            None,
+                                            true,
+                                        )?;
+                                        let mixed = kernels::depth_mix_one(
+                                            &blocks.items,
+                                            &hidden,
+                                            query,
+                                            mix_eps,
+                                            None,
+                                            false,
+                                        )?;
+                                        let normed = kernels::message_gates_group_major(
+                                            &mixed,
+                                            &messages.narrow(0, 0, 3)?,
+                                            &looped.qkv_down,
+                                            &looped.qkv_forget_gain,
+                                            looped.qkv_down_f16.as_ref(),
+                                            looped.qkv_forget_gain_f16.as_ref(),
+                                            eps_f32,
+                                            &layer.norm_rows,
+                                        )?;
+                                        (
+                                            [normed.get(0)?, normed.get(1)?, normed.get(2)?],
+                                            Some((messages, true)),
+                                        )
+                                    } else {
+                                        let messages =
+                                            last_blocks.mix(last_hidden, &looped.message_query)?;
+                                        let mixed = kernels::depth_mix_one(
+                                            &blocks.items,
+                                            &hidden,
+                                            query,
+                                            mix_eps,
+                                            None,
+                                            false,
+                                        )?;
+                                        let normed = kernels::message_gates(
+                                            &mixed,
+                                            &messages.narrow(1, 0, 3)?.contiguous()?,
+                                            &looped.qkv_down,
+                                            &looped.qkv_forget_gain,
+                                            looped.qkv_down_f16.as_ref(),
+                                            looped.qkv_forget_gain_f16.as_ref(),
+                                            eps_f32,
+                                            &layer.norm_rows,
+                                        )?;
+                                        (
+                                            [normed.get(0)?, normed.get(1)?, normed.get(2)?],
+                                            Some((messages, false)),
+                                        )
+                                    }
+                                }
+                                #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                                {
+                                    let messages =
+                                        last_blocks.mix(last_hidden, &looped.message_query)?;
+                                    let mixed = kernels::depth_mix_one(
+                                        &blocks.items,
+                                        &hidden,
+                                        query,
+                                        mix_eps,
+                                        None,
+                                        false,
+                                    )?;
+                                    let normed = kernels::message_gates(
+                                        &mixed,
+                                        &messages.narrow(1, 0, 3)?.contiguous()?,
+                                        &looped.qkv_down,
+                                        &looped.qkv_forget_gain,
+                                        eps_f32,
+                                        &layer.norm_rows,
+                                    )?;
+                                    (
+                                        [normed.get(0)?, normed.get(1)?, normed.get(2)?],
+                                        Some((messages, false)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                    unreachable!()
+                } else {
+                    let mixed = match &layer.input {
+                        AttentionInput::Direct => None,
+                        AttentionInput::Shared(query) | AttentionInput::Separate(query) => {
+                            Some(blocks.mix(&hidden, query)?)
+                        }
+                    };
+                    let messages = match looped_prev {
+                        Some((looped, (last_hidden, last_blocks))) => {
+                            Some(last_blocks.mix(last_hidden, &looped.message_query)?)
+                        }
+                        None => None,
+                    };
+                    let [mut q_in, mut k_in, mut v_in] = match (&layer.input, &mixed) {
+                        (AttentionInput::Separate(_), Some(mixed)) => [
+                            mixed.i((.., 0))?.contiguous()?,
+                            mixed.i((.., 1))?.contiguous()?,
+                            mixed.i((.., 2))?.contiguous()?,
+                        ],
+                        (_, Some(mixed)) => {
+                            let mixed = mixed.i((.., 0))?.contiguous()?;
+                            [mixed.clone(), mixed.clone(), mixed]
+                        }
+                        (_, None) => [hidden.clone(), hidden.clone(), hidden.clone()],
+                    };
+                    if let (Some((looped, _)), Some(msgs)) = (looped_prev, messages.as_ref()) {
+                        q_in = looped.gates[0].forward(&q_in, &msgs.i((.., 0))?.contiguous()?)?;
+                        k_in = looped.gates[1].forward(&k_in, &msgs.i((.., 1))?.contiguous()?)?;
+                        v_in = looped.gates[2].forward(&v_in, &msgs.i((.., 2))?.contiguous()?)?;
+                    }
+                    let trio = match &layer.norms {
+                        AttentionNorms::Sliding(weight) if looped_prev.is_some() => [
+                            rms_norm(&q_in, weight, eps)?,
+                            rms_norm(&k_in, weight, eps)?,
+                            rms_norm(&v_in, weight, eps)?,
+                        ],
+                        AttentionNorms::Sliding(weight) => {
+                            let normed = rms_norm(&q_in, weight, eps)?;
+                            [normed.clone(), normed.clone(), normed]
+                        }
+                        AttentionNorms::Full { q, k, v } => [
+                            rms_norm(&q_in, q, eps)?,
+                            rms_norm(&k_in, k, eps)?,
+                            rms_norm(&v_in, v, eps)?,
+                        ],
+                    };
+                    (trio, messages.map(|m| (m, false)))
+                }
+            };
+
+            // 2. Batched Q/K/V linear projections across all B lanes.
+            let shared_kv = layer.sliding && looped_prev.is_none();
+            let taps_width = kv_heads * layer.k_conv.width();
+            let pairs = match &layer.key_value {
+                KeyValueProjections::Sliding { kv, .. } if shared_kv => {
+                    vec![(&layer.query_side, &q_in), (kv, &k_in)]
+                }
+                KeyValueProjections::Sliding {
+                    separate: Some((k, v)),
+                    ..
+                }
+                | KeyValueProjections::Full { k, v } => {
+                    vec![(&layer.query_side, &q_in), (k, &k_in), (v, &v_in)]
+                }
+                KeyValueProjections::Sliding { separate: None, .. } => {
+                    anyhow::bail!(
+                        "Inkling 2 sliding layer has no separate key and value projections"
+                    )
+                }
+            };
+            let mut projected = Projection::forward_many_rms(&pairs, None)?.into_iter();
+            let mut next_proj = || projected.next().context("Inkling 2 projection is missing");
+            let query_side_all = next_proj()?;
+            let (k_lin_all, v_lin_all, taps_all) = match &layer.key_value {
+                KeyValueProjections::Sliding { .. } if shared_kv => {
+                    let both = next_proj()?;
+                    (
+                        both.narrow(1, 0, kv_dim)?,
+                        both.narrow(1, kv_dim, kv_dim)?,
+                        None,
+                    )
+                }
+                KeyValueProjections::Sliding { .. } => (next_proj()?, next_proj()?, None),
+                KeyValueProjections::Full { .. } => {
+                    let (k, v) = (next_proj()?, next_proj()?);
+                    (
+                        k.narrow(1, 0, kv_dim)?,
+                        v.narrow(1, 0, kv_dim)?,
+                        Some((
+                            k.narrow(1, kv_dim, taps_width)?,
+                            v.narrow(1, kv_dim, taps_width)?,
+                        )),
+                    )
+                }
+            };
+
+            // 3. Batched Metal QKV prep + attention + output gate across all B lanes
+            // (falling back to per-lane execution for CPU/CUDA or non-standard head dims).
+            let gated_all = {
+                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                let use_batched_attn = {
+                    if fused_layers(&self.device)
+                        && matches!(head_dim, 64 | 128 | 256)
+                        && dims.rel_dim <= 32
+                    {
+                        for state in &mut states {
+                            let lv = &mut state.visits[index];
+                            if lv.kv.is_none() {
+                                lv.kv = Some(KvCache::PreallocatedF16(
+                                    super::PreallocatedKvCache::empty_f16(
+                                        kv_heads,
+                                        head_dim,
+                                        1,
+                                        &self.device,
+                                    )?,
+                                ));
+                            }
+                        }
+                        states.iter().all(|s| {
+                            matches!(s.visits[index].kv, Some(KvCache::PreallocatedF16(_)))
+                        })
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                let use_batched_attn = false;
+
+                if use_batched_attn {
+                    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                    {
+                        let query_columns = kernels::QuerySide {
+                            q: 0,
+                            rel: 2 * q_dim,
+                            sink: 2 * q_dim + rel_width,
+                        };
+                        let token_scales = if layer.sliding {
+                            &sliding_token_scales
+                        } else {
+                            &full_token_scales
+                        };
+                        let mut reserved = Vec::with_capacity(batch);
+                        for state in &mut states {
+                            let Some(KvCache::PreallocatedF16(cache)) =
+                                state.visits[index].kv.as_mut()
+                            else {
+                                unreachable!("checked PreallocatedF16 above");
+                            };
+                            reserved.push(cache.reserve(1)?);
+                        }
+                        let pasts: Vec<Option<(&Tensor, &Tensor)>> = states
+                            .iter()
+                            .map(
+                                |s| match (&s.visits[index].conv[0], &s.visits[index].conv[1]) {
+                                    (Some(k), Some(v)) => Some((k, v)),
+                                    _ => None,
+                                },
+                            )
+                            .collect();
+                        let cache_refs: Vec<(&Tensor, &Tensor, usize)> =
+                            reserved.iter().map(|(k, v, row)| (k, v, *row)).collect();
+                        let (q_all, bias_all, kv_states) = kernels::qkv_prep_batch(
+                            &query_side_all,
+                            &query_columns,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            &layer.q_scale,
+                            &layer.relative_scale,
+                            token_scales,
+                            &layer.relative_basis,
+                            dims.qk_clip as f32,
+                            dims.rel_clip as f32,
+                            1.0 / (head_dim as f32).sqrt(),
+                            positions,
+                            &k_lin_all,
+                            &v_lin_all,
+                            &pasts,
+                            &layer.k_conv.weight,
+                            &layer.v_conv.weight,
+                            taps_all.as_ref().map(|(k, v)| (k, v)),
+                            dims.qk_clip as f32,
+                            dims.rms_eps as f32,
+                            &cache_refs,
+                        )?;
+                        drop(reserved);
+                        let mut active_kv = Vec::with_capacity(batch);
+                        for (lane, (k_state, v_state)) in kv_states.into_iter().enumerate() {
+                            let lv = &mut states[lane].visits[index];
+                            lv.conv[0] = Some(k_state);
+                            lv.conv[1] = Some(v_state);
+                            let Some(KvCache::PreallocatedF16(cache)) = lv.kv.as_mut() else {
+                                unreachable!("checked PreallocatedF16 above");
+                            };
+                            cache.commit(1)?;
+                            active_kv.push(cache.active_f16()?);
+                        }
+                        let active_refs: Vec<(&Tensor, &Tensor)> =
+                            active_kv.iter().map(|(k, v)| (k, v)).collect();
+                        let gate_logits_all = query_side_all.narrow(1, q_dim, q_dim)?;
+                        let gated = kernels::attention_batch_gated(
+                            &q_all,
+                            &bias_all,
+                            &gate_logits_all,
+                            &active_refs,
+                            head_dim,
+                            layer.relative_extent,
+                            layer.sliding.then_some(dims.window),
+                            positions,
+                        )?;
+                        drop(active_kv);
+                        if layer.sliding {
+                            for state in &mut states {
+                                state.visits[index].evict_to(dims.window - 1)?;
+                            }
+                        }
+                        gated
+                    }
+                    #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                    unreachable!()
+                } else {
+                    let lane_positions = match lane_positions.as_mut() {
+                        Some(lp) => lp,
+                        None => {
+                            let created = positions
+                                .iter()
+                                .map(|&pos| ChunkPositions::new(pos, 1, 1, dims, &self.device))
+                                .collect::<Result<Vec<_>>>()?;
+                            lane_positions.insert(created)
+                        }
+                    };
+                    let mut gated_rows = Vec::with_capacity(batch);
+                    for lane in 0..batch {
+                        let query_side = query_side_all.narrow(0, lane, 1)?.contiguous()?;
+                        let k_lin = k_lin_all.narrow(0, lane, 1)?.contiguous()?;
+                        let v_lin = v_lin_all.narrow(0, lane, 1)?.contiguous()?;
+                        let gate_logits = query_side.narrow(1, q_dim, q_dim)?;
+                        let taps = match &taps_all {
+                            Some((kt, vt)) => Some((
+                                kt.narrow(0, lane, 1)?.contiguous()?,
+                                vt.narrow(0, lane, 1)?.contiguous()?,
+                            )),
+                            None => None,
+                        };
+                        let lane_visit = &mut states[lane].visits[index];
+                        let lane_pos = &mut lane_positions[lane];
+                        let log_scale = if layer.sliding {
+                            None
+                        } else {
+                            lane_pos.log_scale.as_ref()
+                        };
+
+                        #[cfg(any(target_os = "macos", feature = "cuda"))]
+                        let use_fused_attn = fused_layers(&self.device);
+                        #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                        let use_fused_attn = false;
+
+                        let gated_lane = if use_fused_attn {
+                            #[cfg(any(target_os = "macos", feature = "cuda"))]
+                            {
+                                let query_columns = kernels::QuerySide {
+                                    q: 0,
+                                    rel: 2 * q_dim,
+                                    sink: 2 * q_dim + rel_width,
+                                };
+                                let past = match (&lane_visit.conv[0], &lane_visit.conv[1]) {
+                                    (Some(k), Some(v)) => Some((k.clone(), v.clone())),
+                                    _ => None,
+                                };
+                                #[cfg(target_os = "macos")]
+                                if lane_visit.kv.is_none() {
+                                    lane_visit.kv = Some(KvCache::PreallocatedF16(
+                                        super::PreallocatedKvCache::empty_f16(
+                                            kv_heads,
+                                            head_dim,
+                                            1,
+                                            &self.device,
+                                        )?,
+                                    ));
+                                }
+                                #[cfg(target_os = "macos")]
+                                let (q, bias, k_all, v_all) = if head_dim <= 256
+                                    && dims.rel_dim <= 32
+                                    && let Some(KvCache::PreallocatedF16(cache)) =
+                                        lane_visit.kv.as_mut()
+                                {
+                                    let (k_cache, v_cache, row) = cache.reserve(1)?;
+                                    let (q, bias, k_state, v_state) = kernels::qkv_prep_1(
+                                        &query_side,
+                                        &query_columns,
+                                        heads,
+                                        kv_heads,
+                                        head_dim,
+                                        &layer.q_scale,
+                                        &layer.relative_scale,
+                                        log_scale,
+                                        &layer.relative_basis,
+                                        dims.qk_clip as f32,
+                                        dims.rel_clip as f32,
+                                        1.0 / (head_dim as f32).sqrt(),
+                                        lane_pos.start,
+                                        &k_lin,
+                                        &v_lin,
+                                        past.as_ref().map(|(k, v)| (k, v)),
+                                        &layer.k_conv.weight,
+                                        &layer.v_conv.weight,
+                                        taps.as_ref().map(|(k, v)| (k, v)),
+                                        dims.qk_clip as f32,
+                                        dims.rms_eps as f32,
+                                        &k_cache,
+                                        &v_cache,
+                                        row,
+                                    )?;
+                                    cache.commit(1)?;
+                                    let (k_all, v_all) = cache.active_f16()?;
+                                    lane_visit.conv[0] = Some(k_state);
+                                    lane_visit.conv[1] = Some(v_state);
+                                    (q, bias, k_all, v_all)
+                                } else {
+                                    let (q, bias) = kernels::query_prep_from(
+                                        &query_side,
+                                        &query_columns,
+                                        heads,
+                                        head_dim,
+                                        &layer.q_scale,
+                                        &layer.relative_scale,
+                                        log_scale,
+                                        &layer.relative_basis,
+                                        dims.qk_clip as f32,
+                                        dims.rel_clip as f32,
+                                        1.0 / (head_dim as f32).sqrt(),
+                                        lane_pos.start,
+                                    )?;
+                                    let finish = |output: kernels::KvOutput<'_>| {
+                                        kernels::kv_finish(
+                                            &k_lin,
+                                            &v_lin,
+                                            past.as_ref().map(|(k, v)| (k, v)),
+                                            &layer.k_conv.weight,
+                                            &layer.v_conv.weight,
+                                            taps.as_ref().map(|(k, v)| (k, v)),
+                                            kv_heads,
+                                            dims.qk_clip as f32,
+                                            dims.rms_eps as f32,
+                                            output,
+                                        )
+                                    };
+                                    let (finished, k_all, v_all) = match lane_visit.kv.as_mut() {
+                                        Some(KvCache::PreallocatedF16(cache)) => {
+                                            let (k_cache, v_cache, row) = cache.reserve(1)?;
+                                            let finished = finish(kernels::KvOutput::Cache {
+                                                k: &k_cache,
+                                                v: &v_cache,
+                                                row,
+                                            })?;
+                                            cache.commit(1)?;
+                                            let (k_all, v_all) = cache.active_f16()?;
+                                            (finished, k_all, v_all)
+                                        }
+                                        _ => {
+                                            let mut finished = finish(kernels::KvOutput::Fresh)?;
+                                            let (k, v) =
+                                                finished.k.take().zip(finished.v.take()).context(
+                                                    "Inkling 2 key/value output is missing",
+                                                )?;
+                                            let (k_all, v_all) = kv_cache_update_native(
+                                                &mut lane_visit.kv,
+                                                k,
+                                                v,
+                                                None,
+                                            )?;
+                                            (finished, k_all, v_all)
+                                        }
+                                    };
+                                    lane_visit.conv[0] = Some(finished.k_state);
+                                    lane_visit.conv[1] = Some(finished.v_state);
+                                    (q, bias, k_all, v_all)
+                                };
+                                #[cfg(not(target_os = "macos"))]
+                                let (q, bias, k_all, v_all) = {
+                                    let (q, bias) = kernels::query_prep(
+                                        &query_side,
+                                        &query_columns,
+                                        heads,
+                                        head_dim,
+                                        &layer.q_scale,
+                                        &layer.relative_scale,
+                                        log_scale,
+                                        &layer.relative_basis,
+                                        dims.qk_clip as f32,
+                                        dims.rel_clip as f32,
+                                        1.0 / (head_dim as f32).sqrt(),
+                                    )?;
+                                    let finish = |output: kernels::KvOutput<'_>| {
+                                        kernels::kv_finish(
+                                            &k_lin,
+                                            &v_lin,
+                                            past.as_ref().map(|(k, v)| (k, v)),
+                                            &layer.k_conv.weight,
+                                            &layer.v_conv.weight,
+                                            taps.as_ref().map(|(k, v)| (k, v)),
+                                            kv_heads,
+                                            dims.qk_clip as f32,
+                                            dims.rms_eps as f32,
+                                            output,
+                                        )
+                                    };
+                                    let (finished, k_all, v_all) = match lane_visit.kv.as_mut() {
+                                        Some(KvCache::PreallocatedF16(cache)) => {
+                                            let (k_cache, v_cache, row) = cache.reserve(1)?;
+                                            let finished = finish(kernels::KvOutput::Cache {
+                                                k: &k_cache,
+                                                v: &v_cache,
+                                                row,
+                                            })?;
+                                            cache.commit(1)?;
+                                            let (k_all, v_all) = cache.active_f16()?;
+                                            (finished, k_all, v_all)
+                                        }
+                                        _ => {
+                                            let mut finished = finish(kernels::KvOutput::Fresh)?;
+                                            let (k, v) =
+                                                finished.k.take().zip(finished.v.take()).context(
+                                                    "Inkling 2 key/value output is missing",
+                                                )?;
+                                            let (k_all, v_all) = kv_cache_update_native(
+                                                &mut lane_visit.kv,
+                                                k,
+                                                v,
+                                                None,
+                                            )?;
+                                            (finished, k_all, v_all)
+                                        }
+                                    };
+                                    lane_visit.conv[0] = Some(finished.k_state);
+                                    lane_visit.conv[1] = Some(finished.v_state);
+                                    (q, bias, k_all, v_all)
+                                };
+                                let keys = k_all.dim(2)?;
+                                match self.fused_attention(
+                                    layer,
+                                    &q,
+                                    &bias,
+                                    &k_all,
+                                    &v_all,
+                                    &gate_logits,
+                                    1,
+                                    keys,
+                                    lane_pos,
+                                )? {
+                                    Some(gated) => gated,
+                                    None => {
+                                        #[cfg(target_os = "macos")]
+                                        let (q, bias) = if lane_pos.start < layer.relative_extent {
+                                            kernels::query_prep(
+                                                &query_side,
+                                                &query_columns,
+                                                heads,
+                                                head_dim,
+                                                &layer.q_scale,
+                                                &layer.relative_scale,
+                                                log_scale,
+                                                &layer.relative_basis,
+                                                dims.qk_clip as f32,
+                                                dims.rel_clip as f32,
+                                                1.0 / (head_dim as f32).sqrt(),
+                                            )?
+                                        } else {
+                                            (q, bias)
+                                        };
+                                        let extent = layer.relative_extent;
+                                        let table = bias.narrow(2, 0, extent + 1)?.contiguous()?;
+                                        let sinks = bias
+                                            .narrow(2, extent + 1, 1)?
+                                            .squeeze(2)?
+                                            .contiguous()?;
+                                        let attended = self.plain_attention(
+                                            layer, &q, &table, &sinks, &k_all, &v_all, 1, keys,
+                                            lane_pos,
+                                        )?;
+                                        (attended * candle_nn::ops::sigmoid(&gate_logits)?)?
+                                    }
+                                }
+                            }
+                            #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                            unreachable!()
+                        } else {
+                            let sinks = query_side
+                                .narrow(1, 2 * q_dim + rel_width, heads)?
+                                .contiguous()?;
+                            let q = scaled_clip(
+                                &query_side.narrow(1, 0, q_dim)?,
+                                heads,
+                                Some(&layer.q_scale),
+                                log_scale,
+                                dims.qk_clip,
+                                1.0 / (head_dim as f64).sqrt(),
+                            )?;
+                            let relative = scaled_clip(
+                                &query_side.narrow(1, 2 * q_dim, rel_width)?,
+                                heads,
+                                Some(&layer.relative_scale),
+                                log_scale,
+                                dims.rel_clip,
+                                1.0,
+                            )?;
+                            let k = short_conv(
+                                &k_lin,
+                                &layer.k_conv,
+                                taps.as_ref().map(|(kt, _)| (kt, kv_heads)),
+                                &mut lane_visit.conv[0],
+                            )?;
+                            let v = short_conv(
+                                &v_lin,
+                                &layer.v_conv,
+                                taps.as_ref().map(|(_, vt)| (vt, kv_heads)),
+                                &mut lane_visit.conv[1],
+                            )?;
+                            let k = scaled_clip(&k, kv_heads, None, None, dims.qk_clip, 1.0)?;
+                            let v = rms_unweighted(&v.reshape((1, kv_heads, head_dim))?, eps)?;
+                            let (k_all, v_all) = kv_cache_update_native(
+                                &mut lane_visit.kv,
+                                k.transpose(0, 1)?.unsqueeze(0)?.contiguous()?,
+                                v.transpose(0, 1)?.unsqueeze(0)?.contiguous()?,
+                                None,
+                            )?;
+                            let keys = k_all.dim(2)?;
+                            let table = relative
+                                .reshape((heads, dims.rel_dim))?
+                                .matmul(&layer.relative_basis)?
+                                .reshape((1, heads, layer.relative_extent + 1))?;
+                            let attended = self.plain_attention(
+                                layer, &q, &table, &sinks, &k_all, &v_all, 1, keys, lane_pos,
+                            )?;
+                            (attended * candle_nn::ops::sigmoid(&gate_logits)?)?
+                        };
+                        if layer.sliding {
+                            lane_visit.evict_to(dims.window - 1)?;
+                        }
+                        gated_rows.push(gated_lane);
+                    }
+                    Tensor::cat(&gated_rows, 0)?
+                }
+            };
+
+            // 4. Batched attention output projection + post_conv + optional residual across all B lanes.
+            let attn_proj_all = layer.output.forward(&gated_all)?;
+            let residual = {
+                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                let use_batched_pc = fused_layers(&self.device);
+                #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                let use_batched_pc = false;
+
+                if use_batched_pc {
+                    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                    {
+                        let pasts: Vec<Option<&Tensor>> = states
+                            .iter()
+                            .map(|s| s.visits[index].conv[2].as_ref())
+                            .collect();
+                        let res_arg = if layer.closes_block {
+                            blocks.push(hidden.clone());
+                            None
+                        } else {
+                            Some(&hidden)
+                        };
+                        let (out, new_states) = kernels::post_conv_batch(
+                            kernels::PostInput::Rows(&attn_proj_all),
+                            &pasts,
+                            &layer.attention_post_conv.weight,
+                            res_arg,
+                        )?;
+                        for (lane, st) in new_states.into_iter().enumerate() {
+                            states[lane].visits[index].conv[2] = Some(st);
+                        }
+                        out
+                    }
+                    #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                    unreachable!()
+                } else {
+                    let mut attn_out_rows = Vec::with_capacity(batch);
+                    for (lane, state) in states.iter_mut().enumerate().take(batch) {
+                        let row = attn_proj_all.narrow(0, lane, 1)?.contiguous()?;
+                        let lane_visit = &mut state.visits[index];
+                        let out = {
+                            #[cfg(any(target_os = "macos", feature = "cuda"))]
+                            if fused_layers(&self.device) {
+                                let (o, state) = kernels::post_conv(
+                                    kernels::PostInput::Rows(&row),
+                                    lane_visit.conv[2].as_ref(),
+                                    &layer.attention_post_conv.weight,
+                                    None,
+                                )?;
+                                lane_visit.conv[2] = Some(state);
+                                o
+                            } else {
+                                short_conv(
+                                    &row,
+                                    &layer.attention_post_conv,
+                                    None,
+                                    &mut lane_visit.conv[2],
+                                )?
+                            }
+                            #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                            short_conv(
+                                &row,
+                                &layer.attention_post_conv,
+                                None,
+                                &mut lane_visit.conv[2],
+                            )?
+                        };
+                        attn_out_rows.push(out);
+                    }
+                    let attn_out_all = Tensor::cat(&attn_out_rows, 0)?;
+                    if layer.closes_block {
+                        blocks.push(hidden.clone());
+                        attn_out_all
+                    } else {
+                        (&hidden + &attn_out_all)?
+                    }
+                }
+            };
+
+            // 5. Batched MoE input depth-mix + loop gate 3 + RMS norm -> [B, H].
+            let moe_in = {
+                #[cfg(any(target_os = "macos", feature = "cuda"))]
+                let use_fused_moe_in = fused_layers(&self.device)
+                    && (1..=kernels::DEPTH_MIX_MAX_BLOCKS).contains(&blocks.len());
+                #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                let use_fused_moe_in = false;
+
+                if use_fused_moe_in {
+                    #[cfg(any(target_os = "macos", feature = "cuda"))]
+                    {
+                        let eps_f32 = eps as f32;
+                        let mix_eps = RESIDUAL_NORM_EPS as f32;
+                        let moe_norm = layer.moe_norm.reshape((1, ()))?;
+                        match (looped_prev, &messages_state) {
+                            (None, _) => kernels::depth_mix_one(
+                                &blocks.items,
+                                &residual,
+                                &layer.moe_input_query,
+                                mix_eps,
+                                Some((&moe_norm, eps_f32)),
+                                false,
+                            )?
+                            .squeeze(1)?,
+                            (Some((looped, _)), Some((messages, msg_group_major))) => {
+                                let moe_msg = if *msg_group_major {
+                                    messages.get(3)?
+                                } else {
+                                    messages.i((.., 3))?.contiguous()?
+                                };
+                                let mixed = kernels::depth_mix_one(
+                                    &blocks.items,
+                                    &residual,
+                                    &layer.moe_input_query,
+                                    mix_eps,
+                                    None,
+                                    false,
+                                )?
+                                .squeeze(1)?;
+                                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                                {
+                                    looped.gates[3]
+                                        .forward_normed(&mixed, &moe_msg, &moe_norm, eps_f32)?
+                                }
+                                #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                                {
+                                    looped.gates[3]
+                                        .forward_normed(&mixed, &moe_msg, &moe_norm, eps_f32)?
+                                }
+                            }
+                            (Some(_), None) => anyhow::bail!("Inkling 2 loop messages missing"),
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                    unreachable!()
+                } else {
+                    let mut m_in = blocks
+                        .mix(&residual, &layer.moe_input_query)?
+                        .i((.., 0))?
+                        .contiguous()?;
+                    if let (Some((looped, _)), Some((msgs, msg_group_major))) =
+                        (looped_prev, &messages_state)
+                    {
+                        let moe_msg = if *msg_group_major {
+                            msgs.get(3)?
+                        } else {
+                            msgs.i((.., 3))?.contiguous()?
+                        };
+                        m_in = looped.gates[3].forward(&m_in, &moe_msg)?;
+                    }
+                    rms_norm(&m_in, &layer.moe_norm, eps)?
+                }
+            };
+
+            // 6. Batched MoE across all B lanes, then batched moe_post_conv (+ route sum) + residual.
+            let (moe_routed, moe_summed, _held_activations) =
+                self.moe_batch_output(layer, &moe_in)?;
+            hidden = {
+                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                let use_batched_pc = fused_layers(&self.device);
+                #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                let use_batched_pc = false;
+
+                if use_batched_pc {
+                    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                    {
+                        let pasts: Vec<Option<&Tensor>> = states
+                            .iter()
+                            .map(|s| s.visits[index].conv[3].as_ref())
+                            .collect();
+                        let (out, new_states) = match (&moe_routed, &moe_summed) {
+                            (Some((routed, weights)), _) => kernels::post_conv_batch(
+                                kernels::PostInput::Routes { routed, weights },
+                                &pasts,
+                                &layer.moe_post_conv.weight,
+                                Some(&residual),
+                            )?,
+                            (_, Some(summed)) => kernels::post_conv_batch(
+                                kernels::PostInput::Rows(summed),
+                                &pasts,
+                                &layer.moe_post_conv.weight,
+                                Some(&residual),
+                            )?,
+                            (None, None) => {
+                                unreachable!("MoE batch produced neither routed nor summed")
+                            }
+                        };
+                        for (lane, st) in new_states.into_iter().enumerate() {
+                            states[lane].visits[index].conv[3] = Some(st);
+                        }
+                        out
+                    }
+                    #[cfg(not(all(target_os = "macos", not(feature = "cuda"))))]
+                    unreachable!()
+                } else {
+                    let routed_all = match moe_summed {
+                        Some(s) => s,
+                        None => unreachable!("non-Metal path always returns summed MoE"),
+                    };
+                    let mut moe_out_rows = Vec::with_capacity(batch);
+                    for (lane, state) in states.iter_mut().enumerate().take(batch) {
+                        let row = routed_all.narrow(0, lane, 1)?.contiguous()?;
+                        let lane_visit = &mut state.visits[index];
+                        let out = {
+                            #[cfg(any(target_os = "macos", feature = "cuda"))]
+                            if fused_layers(&self.device) {
+                                let res_row = residual.narrow(0, lane, 1)?.contiguous()?;
+                                let (o, state) = kernels::post_conv(
+                                    kernels::PostInput::Rows(&row),
+                                    lane_visit.conv[3].as_ref(),
+                                    &layer.moe_post_conv.weight,
+                                    Some(&res_row),
+                                )?;
+                                lane_visit.conv[3] = Some(state);
+                                o
+                            } else {
+                                let o = short_conv(
+                                    &row,
+                                    &layer.moe_post_conv,
+                                    None,
+                                    &mut lane_visit.conv[3],
+                                )?;
+                                (&residual.narrow(0, lane, 1)? + &o)?
+                            }
+                            #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+                            {
+                                let o = short_conv(
+                                    &row,
+                                    &layer.moe_post_conv,
+                                    None,
+                                    &mut lane_visit.conv[3],
+                                )?;
+                                (&residual.narrow(0, lane, 1)? + &o)?
+                            }
+                        };
+                        moe_out_rows.push(out);
+                    }
+                    Tensor::cat(&moe_out_rows, 0)?
+                }
+            };
+        }
+
+        // Commit updated caches for all lanes.
+        for (lane, state) in states.into_iter().enumerate() {
+            let mut state = state;
+            state.position += 1;
+            let slot = caches[lane]
+                .first_mut()
+                .context("Inkling 2 needs one cache slot")?;
+            *slot = Some(LayerCache::Inkling2(Box::new(state)));
+        }
+
+        // 7. Batched final depth-mix + output head -> [B, vocab_size].
+        let final_normed = blocks.mix_normed(&hidden, &self.final_query, &self.output_norm, eps)?;
+        let all_logits = self.head_logits(&final_normed)?;
+
+        let mut results = Vec::with_capacity(batch);
+        for lane in 0..batch {
+            let logits = all_logits.narrow(0, lane, 1)?.squeeze(0)?.contiguous()?;
+            let mut lane_captures = Vec::with_capacity(features.len());
+            let mut inner_iter = captured_inner.iter();
+            for &id in features {
+                let feat = if id == visits {
+                    final_normed.narrow(0, lane, 1)?.contiguous()?
+                } else {
+                    inner_iter
+                        .next()
+                        .context("Inkling 2 batch feature missing")?
+                        .narrow(0, lane, 1)?
+                        .contiguous()?
+                };
+                lane_captures.push(feat);
+            }
+            results.push((logits, lane_captures));
+        }
+        Ok(results)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_inner(
         &self,
@@ -3831,6 +5119,45 @@ impl ModelArchitecture for Inkling2LoopStage {
     ) -> Result<StageOutput> {
         self.forward_inner(input, cache, seq_len, start_pos, false, &[], false)
             .map(|(output, _)| output)
+    }
+
+    fn supports_decode_batch(&self) -> bool {
+        true
+    }
+
+    fn decode_batch_uses_packed_cache(&self) -> bool {
+        false
+    }
+
+    fn forward_decode_batch(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        _batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+    ) -> Result<Vec<Tensor>> {
+        let outputs = self.forward_decode_batch_inner(tokens, caches, positions, &[])?;
+        Ok(outputs.into_iter().map(|(logits, _)| logits).collect())
+    }
+
+    fn forward_decode_batch_with_captures(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        _batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+    ) -> Result<Vec<(Tensor, Vec<Tensor>)>> {
+        anyhow::ensure!(
+            mrope_deltas.len() == tokens.len(),
+            "Inkling 2 decode batch M-RoPE delta count mismatch"
+        );
+        anyhow::ensure!(
+            mrope_deltas.iter().all(Option::is_none),
+            "Inkling 2 does not use M-RoPE deltas"
+        );
+        self.forward_decode_batch_inner(tokens, caches, positions, layer_ids)
     }
 
     fn rolling_evicted_kv_mask(&self) -> Vec<bool> {
@@ -6696,6 +8023,215 @@ pub(crate) mod tests {
             &positions,
         )?;
         assert!(fused_out.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_batch_matches_scalar_decode_across_divergent_positions() -> Result<()> {
+        let mut devices = vec![Device::Cpu];
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+        for device in devices {
+            let stage = tiny_stage_with(&device, 128, 2, 1, 64)?;
+            assert!(stage.supports_decode_batch());
+            assert!(!stage.decode_batch_uses_packed_cache());
+
+            let prompts: [&[u32]; 3] = [&[1, 5, 9], &[2, 4, 6, 8, 10, 12, 14], &[3, 7, 11, 15, 19]];
+            let decode_steps: [[u32; 3]; 4] = [[4, 13, 2], [8, 1, 7], [15, 9, 11], [6, 3, 5]];
+            let feature_ids = vec![0usize, stage.schedule.len()];
+
+            let mut scalar_caches: Vec<Vec<Option<LayerCache>>> =
+                (0..3).map(|_| vec![None]).collect();
+            let mut batch_caches: Vec<Vec<Option<LayerCache>>> =
+                (0..3).map(|_| vec![None]).collect();
+            let mut positions = Vec::with_capacity(3);
+
+            // Prefill each lane to a different length.
+            for (lane, &prompt) in prompts.iter().enumerate() {
+                let _ = stage.forward(
+                    StageInput::Tokens(prompt.to_vec()),
+                    &mut scalar_caches[lane],
+                    prompt.len(),
+                    0,
+                )?;
+                let _ = stage.forward(
+                    StageInput::Tokens(prompt.to_vec()),
+                    &mut batch_caches[lane],
+                    prompt.len(),
+                    0,
+                )?;
+                positions.push(prompt.len());
+            }
+
+            let mut shared_batch_cache: Vec<Option<LayerCache>> = Vec::new();
+            for step in &decode_steps {
+                let mut expected_logits = Vec::with_capacity(3);
+                let mut expected_features = Vec::with_capacity(3);
+                for lane in 0..3 {
+                    let (out, feats) = stage.forward_with_layer_inputs(
+                        StageInput::Tokens(vec![step[lane]]),
+                        &mut scalar_caches[lane],
+                        1,
+                        positions[lane],
+                        &feature_ids,
+                        false,
+                    )?;
+                    let StageOutput::Logits(logits) = out else {
+                        anyhow::bail!("expected scalar logits");
+                    };
+                    expected_logits.push(logits.to_vec1::<f32>()?);
+                    expected_features.push(
+                        feats
+                            .into_iter()
+                            .map(|t| t.flatten_all()?.to_vec1::<f32>().map_err(Into::into))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                }
+
+                let mut cache_refs: Vec<&mut [Option<LayerCache>]> =
+                    batch_caches.iter_mut().map(|c| c.as_mut_slice()).collect();
+                let batch_out = stage.forward_decode_batch_with_captures(
+                    step,
+                    &mut cache_refs,
+                    &mut shared_batch_cache,
+                    &positions,
+                    &[None, None, None],
+                    &feature_ids,
+                )?;
+                assert_eq!(batch_out.len(), 3);
+
+                for lane in 0..3 {
+                    let got = batch_out[lane].0.to_vec1::<f32>()?;
+                    let max_diff = got
+                        .iter()
+                        .zip(&expected_logits[lane])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 5e-3,
+                        "device={device:?} lane={lane} pos={} logit max_diff={max_diff}",
+                        positions[lane]
+                    );
+                    let got_argmax = got
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i);
+                    let exp_argmax = expected_logits[lane]
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i);
+                    assert_eq!(got_argmax, exp_argmax);
+
+                    assert_eq!(batch_out[lane].1.len(), expected_features[lane].len());
+                    for (fi, (got_f, exp_f)) in batch_out[lane]
+                        .1
+                        .iter()
+                        .zip(&expected_features[lane])
+                        .enumerate()
+                    {
+                        let got_v = got_f.flatten_all()?.to_vec1::<f32>()?;
+                        let f_diff = got_v
+                            .iter()
+                            .zip(exp_f)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            f_diff < 5e-3,
+                            "device={device:?} lane={lane} feat={fi} max_diff={f_diff}"
+                        );
+                    }
+                    positions[lane] += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify B=6 batched decode parity (exercising Metal B>=4 GQA=3 batched
+    /// attention, B>=5 simdgroup MMA BF16 kernels, multi-chunk kv_prep_batch,
+    /// batched post_conv, and grouped MoE slots) against scalar B=1 decode.
+    #[test]
+    fn decode_batch_six_lanes_matches_scalar_decode() -> Result<()> {
+        let mut devices = vec![Device::Cpu];
+        if let Some(metal) = crate::test_metal_device() {
+            devices.push(metal);
+        }
+        for device in devices {
+            let stage = tiny_stage_with(&device, 128, 3, 1, 128)?;
+            let prompts: [&[u32]; 6] = [
+                &[1, 3],
+                &[2, 5, 7, 1],
+                &[4, 2, 6, 3, 5, 0],
+                &[6, 1, 4],
+                &[3, 7, 2, 5, 1],
+                &[0, 4, 2, 6],
+            ];
+            let mut scalar_caches: Vec<Vec<Option<LayerCache>>> =
+                (0..6).map(|_| vec![None]).collect();
+            let mut batch_caches: Vec<Vec<Option<LayerCache>>> =
+                (0..6).map(|_| vec![None]).collect();
+            let mut positions = Vec::with_capacity(6);
+            for (lane, &prompt) in prompts.iter().enumerate() {
+                let _ = stage.forward(
+                    StageInput::Tokens(prompt.to_vec()),
+                    &mut scalar_caches[lane],
+                    prompt.len(),
+                    0,
+                )?;
+                let _ = stage.forward(
+                    StageInput::Tokens(prompt.to_vec()),
+                    &mut batch_caches[lane],
+                    prompt.len(),
+                    0,
+                )?;
+                positions.push(prompt.len());
+            }
+
+            let step_tokens: [[u32; 6]; 2] = [[2, 4, 1, 5, 3, 7], [6, 0, 5, 2, 4, 1]];
+            for step in &step_tokens {
+                let mut expected_logits = Vec::with_capacity(6);
+                for lane in 0..6 {
+                    let out = stage.forward(
+                        StageInput::Tokens(vec![step[lane]]),
+                        &mut scalar_caches[lane],
+                        1,
+                        positions[lane],
+                    )?;
+                    let StageOutput::Logits(logits) = out else {
+                        anyhow::bail!("expected logits");
+                    };
+                    expected_logits.push(logits.to_vec1::<f32>()?);
+                }
+
+                let mut cache_refs: Vec<&mut [Option<LayerCache>]> =
+                    batch_caches.iter_mut().map(|c| c.as_mut_slice()).collect();
+                let mut shared_batch_cache: Vec<Option<LayerCache>> = Vec::new();
+                let batch_out = stage.forward_decode_batch(
+                    step,
+                    &mut cache_refs,
+                    &mut shared_batch_cache,
+                    &positions,
+                )?;
+                assert_eq!(batch_out.len(), 6);
+                for lane in 0..6 {
+                    let got = batch_out[lane].to_vec1::<f32>()?;
+                    let max_diff = got
+                        .iter()
+                        .zip(&expected_logits[lane])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 5e-3,
+                        "device={device:?} lane={lane} pos={} logit max_diff={max_diff}",
+                        positions[lane]
+                    );
+                    positions[lane] += 1;
+                }
+            }
+        }
         Ok(())
     }
 }

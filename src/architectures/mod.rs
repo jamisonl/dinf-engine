@@ -189,6 +189,12 @@ pub(crate) fn drain_metal_scratch_pools(device: &Device) {
     }
 }
 
+/// Drop thread-local CUDA MoE prompt caches (`LAST_ROUTES`, `LAST_GATHER`, `LAST_TILES`).
+#[cfg(feature = "cuda")]
+pub(crate) fn clear_cuda_moe_prompt_caches() {
+    indexed_moe_cuda::clear_prompt_caches();
+}
+
 /// Whether the Metal 4 quantized-matmul path may materialize a second
 /// accelerator-side tensor while constructing a GLM stage.  The GGUF memory
 /// estimator uses this only to account for construction overlap; the actual
@@ -1769,7 +1775,13 @@ pub trait ModelArchitecture: Send + Sync {
         false
     }
 
-    /// Verify equal-sized draft blocks, retaining lane-local rollback state.
+    /// Whether batched decode and speculative verification support lanes with
+    /// non-empty M-RoPE position deltas (multimodal prompts).
+    fn supports_mrope_batch(&self) -> bool {
+        false
+    }
+
+    /// Verify draft blocks, retaining lane-local rollback state.
     /// Implementations must not publish cache changes on error.
     fn forward_speculative_batch(
         &self,
@@ -1780,6 +1792,29 @@ pub trait ModelArchitecture: Send + Sync {
     ) -> Result<Vec<SpeculativeBatchOutput>> {
         anyhow::bail!(
             "{} does not support draft verification batches",
+            self.family()
+        )
+    }
+
+    /// Verify draft blocks with optional per-lane M-RoPE decode deltas.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_speculative_batch_with_mrope(
+        &self,
+        inputs: &[Vec<u32>],
+        caches: &mut [&mut [Option<LayerCache>]],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+    ) -> Result<Vec<SpeculativeBatchOutput>> {
+        anyhow::ensure!(
+            mrope_deltas.len() == inputs.len(),
+            "speculative batch M-RoPE delta count mismatch"
+        );
+        if mrope_deltas.iter().all(Option::is_none) {
+            return self.forward_speculative_batch(inputs, caches, positions, layer_ids);
+        }
+        anyhow::bail!(
+            "{} does not support M-RoPE draft verification batches",
             self.family()
         )
     }
@@ -1994,6 +2029,53 @@ pub trait ModelArchitecture: Send + Sync {
         _positions: &[usize],
     ) -> Result<Vec<Tensor>> {
         anyhow::bail!("{} does not support decode batching", self.family())
+    }
+
+    /// Execute one decode token for several independently cached solo sessions
+    /// with optional per-lane M-RoPE decode deltas.
+    fn forward_decode_batch_with_mrope(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<Vec<Tensor>> {
+        anyhow::ensure!(
+            mrope_deltas.len() == tokens.len(),
+            "decode batch M-RoPE delta count mismatch"
+        );
+        if mrope_deltas.iter().all(Option::is_none) {
+            return self.forward_decode_batch(tokens, caches, batch_cache, positions);
+        }
+        anyhow::bail!("{} does not support M-RoPE decode batching", self.family())
+    }
+
+    /// Execute one decode token per lane while also capturing `layer_ids` per lane
+    /// (used to keep an attached draft cache aligned during concurrent batched decode).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_decode_batch_with_captures(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut [Option<LayerCache>]],
+        batch_cache: &mut [Option<LayerCache>],
+        positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+        layer_ids: &[usize],
+    ) -> Result<Vec<(Tensor, Vec<Tensor>)>> {
+        anyhow::ensure!(
+            layer_ids.is_empty(),
+            "{} does not support decode batch feature capture",
+            self.family()
+        );
+        let logits = self.forward_decode_batch_with_mrope(
+            tokens,
+            caches,
+            batch_cache,
+            positions,
+            mrope_deltas,
+        )?;
+        Ok(logits.into_iter().map(|l| (l, Vec::new())).collect())
     }
 
     /// Whether single-token activations passed between stages should use F32.

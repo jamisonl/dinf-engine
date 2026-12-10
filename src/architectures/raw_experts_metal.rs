@@ -131,6 +131,7 @@ struct raw_nvfp4 {
   static constexpr constant uint BLOCK = 64;
   static constexpr constant uint BYTES = 36;
   static constexpr constant bool TABLE = false;
+  using w4_t = float4;
   static float2 entry(uint) { return float2(0.0f); }
   // Byte j of the group holds weights j (low nibble) and j + 8 (high).
   static void load(device const uchar *block, uint g, thread float4 *w,
@@ -154,6 +155,7 @@ struct raw_mxfp8 {
   static constexpr constant uint BLOCK = 32;
   static constexpr constant uint BYTES = 36;
   static constexpr constant bool TABLE = false;
+  using w4_t = float4;
   static float2 entry(uint) { return float2(0.0f); }
   static void load(device const uchar *block, uint g, thread float4 *w,
                    thread float &gs, threadgroup const float2 *) {
@@ -178,6 +180,7 @@ struct raw_iq4_nl {
   static constexpr constant uint BLOCK = 32;
   static constexpr constant uint BYTES = 18;
   static constexpr constant bool TABLE = true;
+  using w4_t = float4;
   static float2 entry(uint i) { return float2(raw_iq4nl[i & 15], raw_iq4nl[i >> 4]); }
   // Group 0 is the low nibbles of the 16 bytes, group 1 the high ones.
   static void load(device const uchar *block, uint g, thread float4 *w,
@@ -414,76 +417,11 @@ kernel void dinf_raw_mv_down_post_conv(
 }
 
 // NVFP4 single-token fused down + route_sum + post_conv + residual:
-// 1 output channel per TG (2304 TGs on out_dim=2304), 4 simdgroups (128 threads),
-// 16 contiguous lanes per route (2 routes/SG, 8 routes/TG) matching gate_up's
-// 144-byte contiguous half-simdgroup streaming pattern.
-kernel void dinf_raw_mv_down_pc_nvfp4(
-    device const uchar *weights [[buffer(0)]],
-    device const float *input [[buffer(1)]],
-    device const uint *ids [[buffer(2)]],
-    device const float *scales [[buffer(3)]],
-    device const float *route_weights [[buffer(4)]],
-    device const float *past [[buffer(5)]],
-    device const float *conv_weight [[buffer(6)]],
-    device const float *residual [[buffer(7)]],
-    device float *out [[buffer(8)]],
-    device float *state [[buffer(9)]],
-    constant RawMvDownPostConvParams &p [[buffer(10)]],
-    uint group [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]],
-    ushort simd [[simdgroup_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float tg_sum[8];
-  const uint row = group;
-  const uint route = simd * 2u + (lane >> 4);
-  const uint sub = lane & 15u;
-  float sum = 0.0f;
-  if (route < p.top_k && row < p.out_dim) {
-    const uint expert = min(ids[route], p.experts - 1u);
-    device const float *x = input + ulong(route) * p.in_dim;
-    device const uchar *row_ptr =
-        weights + ulong(expert) * p.expert_bytes + ulong(row) * p.row_bytes;
-    const uint groups = p.in_dim >> 4;
-    for (uint gi = sub; gi < groups; gi += 16u) {
-      device const float4 *x4 = (device const float4 *)(x + (gi << 4));
-      const float4 xg[4] = {x4[0], x4[1], x4[2], x4[3]};
-      sum += raw_nvfp4::dot(row_ptr + ulong(gi >> 2) * 36ul, gi & 3u, xg, nullptr);
-    }
-    sum += simd_shuffle_xor(sum, 8);
-    sum += simd_shuffle_xor(sum, 4);
-    sum += simd_shuffle_xor(sum, 2);
-    sum += simd_shuffle_xor(sum, 1);
-    if (sub == 0u) {
-      const float es = p.has_scales != 0u ? scales[expert] : 1.0f;
-      tg_sum[route] = sum * es * route_weights[route];
-    }
-  } else if (route < 8u && sub == 0u) {
-    tg_sum[route] = 0.0f;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u && row < p.out_dim) {
-    float current = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
-      current += tg_sum[k];
-    }
-    const uint history = p.width - 1u;
-    for (uint r = 0u; r < history; ++r) {
-      const float sv = (r + 1u < history)
-          ? (p.has_past != 0u ? past[(r + 1u) * p.out_dim + row] : 0.0f)
-          : current;
-      state[r * p.out_dim + row] = sv;
-    }
-    float acc = current;
-    for (uint j = 0u; j < history; ++j) {
-      const float h = p.has_past != 0u ? past[j * p.out_dim + row] : 0.0f;
-      acc += conv_weight[row * p.width + j] * h;
-    }
-    acc += conv_weight[row * p.width + history] * current;
-    out[row] = acc * p.conv_scale + residual[row];
-  }
-}
-
+// 4 output channels per TG (576 TGs on out_dim=2304), 8 simdgroups (256 threads),
+// 8 lanes/channel (4 rows/simdgroup, 1 route/simdgroup) => 9 exact iterations on
+// in_dim=1152 with ZERO warp tail and 4x L1 broadcast on x.
 typedef decltype(dinf_raw_mv_down_post_conv<raw_mxfp8>) dinf_raw_mv_down_pc_t;
+template [[host_name("dinf_raw_mv_down_pc_nvfp4")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_nvfp4>;
 template [[host_name("dinf_raw_mv_down_pc_mxfp8")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_mxfp8>;
 template [[host_name("dinf_raw_mv_down_pc_iq4_nl")]] kernel dinf_raw_mv_down_pc_t dinf_raw_mv_down_post_conv<raw_iq4_nl>;
 
@@ -551,16 +489,20 @@ kernel void dinf_raw_group_routes(
   }
 }
 
-// Compile-time route count K keeps accumulators and pointers strictly in
-// registers (avoiding AGX device-stack spills from dynamic array indexing).
+// Compile-time route count K (== slot_counts[slot], 1..=8) keeps accumulators
+// strictly in registers without dynamic indexing or warp-tail waste:
+// - SITU: 16 lanes/row (lanes 0..15 = gate row r, lanes 16..31 = up row
+//   half + r), 4 pairs/TG => 9 exact iterations on in_dim=2304, zero warp tail.
+// - !SITU: 8 lanes/row (4 rows/simdgroup, 16 rows/TG) => 9 exact iterations on
+//   in_dim=1152, zero warp tail, 16x L1 broadcast on x across the TG.
 template <typename F, bool SITU, uint K>
 inline void raw_mv_grouped_run(
     device const uchar *bank,
     device const float *input,
     device const uint *slot_routes,
     uint slot,
-    uint n,
-    const thread uint *rows,
+    uint row,
+    uint out_row,
     float scale,
     device float *out,
     constant RawMvParams &p,
@@ -569,102 +511,66 @@ inline void raw_mv_grouped_run(
   constexpr uint GROUPS = F::BLOCK / 16;
   const uint half_rows = p.out_dim / 2;
   uint r_ids[K];
-  uint x_rows[K];
+  device const float *x_ptrs[K];
   #pragma unroll
   for (uint k = 0; k < K; ++k) {
-    const uint route = slot_routes[slot * RAW_GROUP_MAX_ROUTES + (k < n ? k : 0)];
+    const uint route = slot_routes[slot * RAW_GROUP_MAX_ROUTES + k];
     r_ids[k] = route;
-    x_rows[k] = p.input_rows == 1 ? (route / p.top_k) : route;
+    const uint x_row = p.input_rows == 1 ? (route / p.top_k) : route;
+    x_ptrs[k] = input + ulong(x_row) * p.in_dim;
   }
-  float sums[RAW_MV_ROWS][K];
+  float sums[K];
   #pragma unroll
-  for (uint r = 0; r < RAW_MV_ROWS; ++r) {
-    #pragma unroll
-    for (uint k = 0; k < K; ++k) {
-      sums[r][k] = 0.0f;
-    }
+  for (uint k = 0; k < K; ++k) {
+    sums[k] = 0.0f;
   }
   const uint groups = p.in_dim / 16;
-  if (K <= 2) {
-    for (uint gi = lane; gi < groups; gi += 32) {
+  constexpr uint STRIDE = SITU ? 16u : 8u;
+  const uint sub = lane & (STRIDE - 1u);
+  if (row < p.out_dim) {
+    device const uchar *row_ptr = bank + ulong(row) * p.row_bytes;
+    for (uint gi = sub; gi < groups; gi += STRIDE) {
       const uint b = gi / GROUPS;
       const uint g = gi % GROUPS;
-      float4 xg[K][4];
+      typename F::w4_t w[4];
+      float gs;
+      F::load(row_ptr + ulong(b) * F::BYTES, g, w, gs, lut);
+      const uint x_off = 16u * gi;
       #pragma unroll
       for (uint k = 0; k < K; ++k) {
-        device const float4 *x4 =
-            (device const float4 *)(input + ulong(x_rows[k]) * p.in_dim + 16 * gi);
-        xg[k][0] = x4[0];
-        xg[k][1] = x4[1];
-        xg[k][2] = x4[2];
-        xg[k][3] = x4[3];
-      }
-      #pragma unroll
-      for (uint r = 0; r < RAW_MV_ROWS; ++r) {
-        const uint row = rows[r];
-        if (row < p.out_dim) {
-          float4 w[4];
-          float gs;
-          F::load(bank + ulong(row) * p.row_bytes + ulong(b) * F::BYTES, g, w, gs, lut);
-          #pragma unroll
-          for (uint k = 0; k < K; ++k) {
-            const float4 acc =
-                (xg[k][0] * w[0] + xg[k][1] * w[1]) + (xg[k][2] * w[2] + xg[k][3] * w[3]);
-            sums[r][k] += raw_sum4(acc) * gs;
-          }
-        }
-      }
-    }
-  } else {
-    for (uint gi = lane; gi < groups; gi += 32) {
-      const uint b = gi / GROUPS;
-      const uint g = gi % GROUPS;
-      #pragma unroll
-      for (uint r = 0; r < RAW_MV_ROWS; ++r) {
-        const uint row = rows[r];
-        if (row < p.out_dim) {
-          float4 w[4];
-          float gs;
-          F::load(bank + ulong(row) * p.row_bytes + ulong(b) * F::BYTES, g, w, gs, lut);
-          #pragma unroll
-          for (uint k = 0; k < K; ++k) {
-            if (k < n) {
-              device const float4 *x4 =
-                  (device const float4 *)(input + ulong(x_rows[k]) * p.in_dim + 16 * gi);
-              const float4 acc = (x4[0] * w[0] + x4[1] * w[1]) + (x4[2] * w[2] + x4[3] * w[3]);
-              sums[r][k] += raw_sum4(acc) * gs;
-            }
-          }
-        }
+        device const float4 *x4 = (device const float4 *)(x_ptrs[k] + x_off);
+        const float4 acc = fma(x4[0], w[0], fma(x4[1], w[1], fma(x4[2], w[2], x4[3] * w[3])));
+        sums[k] += raw_sum4(acc) * gs;
       }
     }
   }
   if (SITU) {
     #pragma unroll
     for (uint k = 0; k < K; ++k) {
-      if (k < n) {
-        const float gv = simd_sum(sums[0][k]) * scale;
-        const float uv = simd_sum(sums[1][k]) * scale;
-        if (lane == 0 && rows[0] < p.out_dim) {
-          const float gate = p.beta * tanh(clamp(gv / p.beta, -15.0f, 15.0f)) / (1.0f + exp(clamp(-gv, -80.0f, 80.0f)));
-          out[ulong(r_ids[k]) * half_rows + rows[0]] =
-              gate * p.linear_beta * tanh(clamp(uv / p.linear_beta, -15.0f, 15.0f));
-        }
+      float s = sums[k];
+      s += simd_shuffle_xor(s, 8);
+      s += simd_shuffle_xor(s, 4);
+      s += simd_shuffle_xor(s, 2);
+      s += simd_shuffle_xor(s, 1);
+      const float uv_raw = simd_shuffle_xor(s, 16);
+      if (lane == 0 && out_row < half_rows) {
+        const float gv = s * scale;
+        const float uv = uv_raw * scale;
+        const float gate = p.beta * tanh(clamp(gv / p.beta, -15.0f, 15.0f)) / (1.0f + exp(clamp(-gv, -80.0f, 80.0f)));
+        out[ulong(r_ids[k]) * half_rows + out_row] =
+            gate * p.linear_beta * tanh(clamp(uv / p.linear_beta, -15.0f, 15.0f));
       }
     }
     return;
   }
   #pragma unroll
-  for (uint r = 0; r < RAW_MV_ROWS; ++r) {
-    const uint row = rows[r];
-    #pragma unroll
-    for (uint k = 0; k < K; ++k) {
-      if (k < n) {
-        const float total = simd_sum(sums[r][k]);
-        if (lane == 0 && row < p.out_dim) {
-          out[ulong(r_ids[k]) * p.out_dim + row] = total * scale;
-        }
-      }
+  for (uint k = 0; k < K; ++k) {
+    float s = sums[k];
+    s += simd_shuffle_xor(s, 4);
+    s += simd_shuffle_xor(s, 2);
+    s += simd_shuffle_xor(s, 1);
+    if (sub == 0 && row < p.out_dim) {
+      out[ulong(r_ids[k]) * p.out_dim + row] = s * scale;
     }
   }
 }
@@ -700,29 +606,27 @@ kernel void dinf_raw_mv_grouped(
   }
   const uint expert = slot_experts[slot];
   const uint n = slot_counts[slot];
-  static_assert(!SITU || RAW_MV_ROWS == 2, "SiTU pairs one gate and one up row");
   const uint half_rows = p.out_dim / 2;
-  uint rows[RAW_MV_ROWS];
+  uint row;
+  uint out_row;
   if (SITU) {
-    const uint r = group.x * GROUPED_MV_SIMDGROUPS + simd;
-    rows[0] = r < half_rows ? r : p.out_dim;
-    rows[1] = r < half_rows ? half_rows + r : p.out_dim;
+    out_row = group.x * GROUPED_MV_SIMDGROUPS + simd;
+    row = out_row < half_rows ? (lane < 16u ? out_row : half_rows + out_row) : p.out_dim;
   } else {
-    for (uint r = 0; r < RAW_MV_ROWS; ++r) {
-      rows[r] = (group.x * GROUPED_MV_SIMDGROUPS + simd) * RAW_MV_ROWS + r;
-    }
+    row = (group.x * GROUPED_MV_SIMDGROUPS + simd) * 4u + (lane >> 3);
+    out_row = row;
   }
   device const uchar *bank = weights + ulong(expert) * p.expert_bytes;
   const float scale = p.has_scales != 0 ? scales[expert] : 1.0f;
   switch (n) {
-    case 1: raw_mv_grouped_run<F, SITU, 1>(bank, input, slot_routes, slot, 1, rows, scale, out, p, lane, lut); break;
-    case 2: raw_mv_grouped_run<F, SITU, 2>(bank, input, slot_routes, slot, 2, rows, scale, out, p, lane, lut); break;
-    case 3: raw_mv_grouped_run<F, SITU, 3>(bank, input, slot_routes, slot, 3, rows, scale, out, p, lane, lut); break;
-    case 4: raw_mv_grouped_run<F, SITU, 4>(bank, input, slot_routes, slot, 4, rows, scale, out, p, lane, lut); break;
-    case 5: raw_mv_grouped_run<F, SITU, 5>(bank, input, slot_routes, slot, 5, rows, scale, out, p, lane, lut); break;
-    case 6: raw_mv_grouped_run<F, SITU, 6>(bank, input, slot_routes, slot, 6, rows, scale, out, p, lane, lut); break;
-    case 7: raw_mv_grouped_run<F, SITU, 7>(bank, input, slot_routes, slot, 7, rows, scale, out, p, lane, lut); break;
-    default: raw_mv_grouped_run<F, SITU, 8>(bank, input, slot_routes, slot, n, rows, scale, out, p, lane, lut); break;
+    case 1: raw_mv_grouped_run<F, SITU, 1>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 2: raw_mv_grouped_run<F, SITU, 2>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 3: raw_mv_grouped_run<F, SITU, 3>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 4: raw_mv_grouped_run<F, SITU, 4>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 5: raw_mv_grouped_run<F, SITU, 5>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 6: raw_mv_grouped_run<F, SITU, 6>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    case 7: raw_mv_grouped_run<F, SITU, 7>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
+    default: raw_mv_grouped_run<F, SITU, 8>(bank, input, slot_routes, slot, row, out_row, scale, out, p, lane, lut); break;
   }
 }
 
@@ -798,13 +702,13 @@ inline void sorted_tiny_run(
       for (uint r = 0; r < RAW_MV_ROWS; ++r) {
         const uint row = rows[r];
         if (row < p.out_dim) {
-          float4 w[4];
+          typename F::w4_t w[4];
           float gs;
           F::load(bank + ulong(row) * p.row_bytes + ulong(b) * F::BYTES, g, w, gs, lut);
           #pragma unroll
           for (uint k = 0; k < K; ++k) {
             const float4 acc =
-                (xg[k][0] * w[0] + xg[k][1] * w[1]) + (xg[k][2] * w[2] + xg[k][3] * w[3]);
+                (xg[k][0] * float4(w[0]) + xg[k][1] * float4(w[1])) + (xg[k][2] * float4(w[2]) + xg[k][3] * float4(w[3]));
             sums[r][k] += raw_sum4(acc) * gs;
           }
         }
@@ -818,7 +722,7 @@ inline void sorted_tiny_run(
       for (uint r = 0; r < RAW_MV_ROWS; ++r) {
         const uint row = rows[r];
         if (row < p.out_dim) {
-          float4 w[4];
+          typename F::w4_t w[4];
           float gs;
           F::load(bank + ulong(row) * p.row_bytes + ulong(b) * F::BYTES, g, w, gs, lut);
           #pragma unroll
@@ -826,7 +730,7 @@ inline void sorted_tiny_run(
             if (k < n) {
               device const float4 *x4 =
                   (device const float4 *)(input + ulong(x_rows[k]) * p.in_dim + 16 * gi);
-              const float4 acc = (x4[0] * w[0] + x4[1] * w[1]) + (x4[2] * w[2] + x4[3] * w[3]);
+              const float4 acc = (x4[0] * float4(w[0]) + x4[1] * float4(w[1])) + (x4[2] * float4(w[2]) + x4[3] * float4(w[3]));
               sums[r][k] += raw_sum4(acc) * gs;
             }
           }
@@ -1277,11 +1181,10 @@ pub(crate) fn group_routes(
     let ids = ids.contiguous()?;
     let (ids_buffer, ids_offset) = metal_view(&ids, DType::U32, "ids")?;
     let total_u32s = RawRoutePlan::HEADER_U32S + routes * (2 + GROUPED_SLOT_ROUTES);
-    let buf = device
-        .new_buffer_builder()
-        .with_size_for(total_u32s, DType::U32)
-        .with_label("dinf-raw-route-plan")
-        .build()?;
+    let buf = super::inkling2_metal::alloc_scratch_buffer(
+        device,
+        total_u32s.max(1) * DType::U32.size_in_bytes(),
+    )?;
     let plan = RawRoutePlan {
         buf,
         routes,
@@ -1507,11 +1410,7 @@ pub(crate) fn forward_down_post_conv_1(
     encoder.set_output_buffer(8, Some(&out_buf), 0);
     encoder.set_output_buffer(9, Some(&state_buf), 0);
     encoder.set_bytes(10, &params);
-    let (grid_w, tg_threads) = if format == RawFormat::Nvfp4 {
-        (out_dim, 128)
-    } else {
-        (out_dim.div_ceil(4), 256)
-    };
+    let (grid_w, tg_threads) = (out_dim.div_ceil(4), 256);
     encoder.dispatch_thread_groups(
         objc2_metal::MTLSize {
             width: grid_w,
@@ -1698,21 +1597,20 @@ fn run(
             None => (out_dim.div_ceil(8), 64),
         };
         if tokens >= 2 && routes <= GROUPED_MAX_ROUTES {
-            // Four simdgroups of two rows (or one gate/up pair) per threadgroup.
+            // SITU: 4 pairs/TG (16 lanes/row). !SITU: 16 rows/TG (8 lanes/row).
             let tiles = match situ {
                 Some(_) => (out_dim / 2).div_ceil(4),
-                None => out_dim.div_ceil(8),
+                None => out_dim.div_ceil(16),
             };
             let owned_plan;
             let active_plan = match plan {
                 Some(p) if p.routes == routes => p,
                 _ => {
                     let total_u32s = RawRoutePlan::HEADER_U32S + routes * (2 + GROUPED_SLOT_ROUTES);
-                    let buf = device
-                        .new_buffer_builder()
-                        .with_size_for(total_u32s, DType::U32)
-                        .with_label("dinf-raw-route-plan")
-                        .build()?;
+                    let buf = super::inkling2_metal::alloc_scratch_buffer(
+                        device,
+                        total_u32s.max(1) * DType::U32.size_in_bytes(),
+                    )?;
                     owned_plan = RawRoutePlan {
                         buf,
                         routes,

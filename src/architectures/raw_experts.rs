@@ -369,7 +369,7 @@ impl RawExperts {
             ids,
             self.experts,
             (self.out_dim / 2).div_ceil(4),
-            self.in_dim.div_ceil(8),
+            self.in_dim.div_ceil(16),
         )?)
     }
 
@@ -466,31 +466,33 @@ impl RawExperts {
         }
         #[cfg(target_os = "macos")]
         {
-        use super::raw_prompt_moe_metal::Bank;
-        if !(self.bytes.device().is_metal() && self.runs_on(x.device()) && down.runs_on(x.device()))
-        {
-            return Ok(None);
-        }
-        fn bank(experts: &RawExperts) -> Bank<'_> {
-            Bank {
-                format: experts.format,
-                bytes: &experts.bytes,
-                scales: experts.scales.as_ref(),
-                experts: experts.experts,
-                out_dim: experts.out_dim,
-                in_dim: experts.in_dim,
+            use super::raw_prompt_moe_metal::Bank;
+            if !(self.bytes.device().is_metal()
+                && self.runs_on(x.device())
+                && down.runs_on(x.device()))
+            {
+                return Ok(None);
             }
-        }
-        Ok(super::raw_prompt_moe_metal::forward(
-            &bank(self),
-            &bank(down),
-            x,
-            x_f16,
-            ids,
-            weights,
-            beta,
-            linear_beta,
-        )?)
+            fn bank(experts: &RawExperts) -> Bank<'_> {
+                Bank {
+                    format: experts.format,
+                    bytes: &experts.bytes,
+                    scales: experts.scales.as_ref(),
+                    experts: experts.experts,
+                    out_dim: experts.out_dim,
+                    in_dim: experts.in_dim,
+                }
+            }
+            Ok(super::raw_prompt_moe_metal::forward(
+                &bank(self),
+                &bank(down),
+                x,
+                x_f16,
+                ids,
+                weights,
+                beta,
+                linear_beta,
+            )?)
         }
     }
 

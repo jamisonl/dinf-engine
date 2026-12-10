@@ -147,14 +147,16 @@ pub(crate) fn finish_region(
     Ok(())
 }
 
-/// Time named regions of the production CUDA paths.
+/// Time named regions of the production CUDA and Metal paths.
 ///
 /// Unlike the layer profile, region marks do not change which code runs:
-/// `mark_region` only records a timing event on the stream. Each mark
-/// charges the device time since the previous mark to its name. Off CUDA the
-/// marks do nothing.
+/// `mark_region` records a device-side timing mark without stalling the
+/// pipeline. Each mark charges the device time since the previous mark to its
+/// name. Off CUDA and Metal the marks do nothing.
 pub fn set_region_profiling(enabled: bool) {
     REGIONS.store(enabled, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    candle_metal_kernels::metal::set_region_timing_enabled(enabled);
 }
 
 /// Whether named regions are being timed.
@@ -163,7 +165,7 @@ pub fn region_profiling_enabled() -> bool {
 }
 
 /// End the region `name` here. A no-op unless region profiling is on and
-/// `device` is CUDA.
+/// `device` is CUDA or Metal.
 pub(crate) fn mark_region(device: &candle_core::Device, name: &'static str) {
     if !region_profiling_enabled() {
         return;
@@ -172,7 +174,12 @@ pub(crate) fn mark_region(device: &candle_core::Device, name: &'static str) {
     if let Err(error) = cuda_named_regions::mark(device, name) {
         tracing::warn!("could not record a CUDA region mark: {error}");
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(target_os = "macos")]
+    if let Ok(metal) = device.as_metal_device() {
+        candle_metal_kernels::metal::arm_region_flush(name);
+        let _ = metal.command_encoder();
+    }
+    #[cfg(not(any(feature = "cuda", target_os = "macos")))]
     let _ = (device, name);
 }
 
@@ -181,12 +188,28 @@ pub(crate) fn mark_region(device: &candle_core::Device, name: &'static str) {
 pub fn report_regions() {
     #[cfg(feature = "cuda")]
     cuda_named_regions::report();
+    #[cfg(target_os = "macos")]
+    {
+        let mut rows = candle_metal_kernels::metal::take_region_timing();
+        rows.sort_by_key(|(_, (nanoseconds, _))| std::cmp::Reverse(*nanoseconds));
+        let all = rows.iter().map(|(_, (ns, _))| *ns).sum::<u64>().max(1);
+        for (name, (nanoseconds, count)) in rows {
+            eprintln!(
+                "region {name:<24} {:>9.3} ms {:>5.1}%  {count:>7} marks  {:>8.2} us each",
+                nanoseconds as f64 / 1e6,
+                nanoseconds as f64 * 100.0 / all as f64,
+                nanoseconds as f64 / 1e3 / count.max(1) as f64
+            );
+        }
+    }
 }
 
 /// Drop recorded region marks without reporting them.
 pub fn reset_regions() {
     #[cfg(feature = "cuda")]
     cuda_named_regions::reset();
+    #[cfg(target_os = "macos")]
+    candle_metal_kernels::metal::reset_region_timing();
 }
 
 #[cfg(feature = "cuda")]

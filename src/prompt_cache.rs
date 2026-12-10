@@ -351,7 +351,16 @@ impl PipelineStage {
             (None, Some(ceiling)) => self.prompt_cache.max_bytes = ceiling,
             (None, None) => self.prompt_cache.max_bytes = PromptCache::default().max_bytes,
         }
-        while self.prompt_cache_bytes() > self.prompt_cache.max_bytes {
+        const AUTOMATIC_PROMPT_CACHE_MIN_ENTRIES: usize = 4;
+        const AUTOMATIC_PROMPT_CACHE_MAX_ENTRIES: usize = 16;
+        const GIB: usize = 1024 * 1024 * 1024;
+        self.prompt_cache.max_entries = (self.prompt_cache.max_bytes / GIB).clamp(
+            AUTOMATIC_PROMPT_CACHE_MIN_ENTRIES,
+            AUTOMATIC_PROMPT_CACHE_MAX_ENTRIES,
+        );
+        while self.prompt_cache_bytes() > self.prompt_cache.max_bytes
+            || self.prompt_cache.entries.len() > self.prompt_cache.max_entries
+        {
             let Some(victim) = self.select_pressure_eviction_victim() else {
                 break;
             };
@@ -386,7 +395,16 @@ impl PipelineStage {
                 auto.min(AUTOMATIC_PROMPT_CACHE_CEILING_BYTES)
             }
         };
-        while self.prompt_cache_bytes() > self.prompt_cache.max_bytes {
+        const AUTOMATIC_PROMPT_CACHE_MIN_ENTRIES: usize = 4;
+        const AUTOMATIC_PROMPT_CACHE_MAX_ENTRIES: usize = 16;
+        const GIB: usize = 1024 * 1024 * 1024;
+        self.prompt_cache.max_entries = (self.prompt_cache.max_bytes / GIB).clamp(
+            AUTOMATIC_PROMPT_CACHE_MIN_ENTRIES,
+            AUTOMATIC_PROMPT_CACHE_MAX_ENTRIES,
+        );
+        while self.prompt_cache_bytes() > self.prompt_cache.max_bytes
+            || self.prompt_cache.entries.len() > self.prompt_cache.max_entries
+        {
             let Some(victim) = self.select_pressure_eviction_victim() else {
                 break;
             };
@@ -707,7 +725,7 @@ impl PipelineStage {
         };
         if tokens.len() >= min_disk_tokens
             && let Some(restored) =
-                self.try_restore_from_disk(scope, tokens, &[], draft, true, min_disk_tokens)?
+                self.try_restore_from_disk(scope, tokens, &[], None, draft, true, min_disk_tokens)?
         {
             return Ok(Some(restored));
         }
@@ -835,7 +853,7 @@ impl PipelineStage {
         };
         if tokens.len() >= min_disk_tokens
             && let Some((state, _logits, reused)) =
-                self.try_restore_from_disk(scope, tokens, &[], draft, false, min_disk_tokens)?
+                self.try_restore_from_disk(scope, tokens, &[], None, draft, false, min_disk_tokens)?
         {
             return Ok(Some((state, reused)));
         }
@@ -938,34 +956,16 @@ impl PipelineStage {
         } else {
             best_ram_tokens.saturating_add(DISK_OVER_RAM_MIN_TOKEN_GAIN)
         };
-        if let Some(positions) = mrope_positions {
-            // Disk checkpoints store 1D positions, so M-RoPE prompts may restore
-            // only the pure-text identity prefix strictly before the first image.
-            let first_image_start = image_keys.first().map_or(tokens.len(), |k| k.start);
-            let identity_limit = first_image_start.min(tokens.len()).min(positions.len());
-            let identity_prefix_len = (0..identity_limit)
-                .take_while(|&i| {
-                    let expected = u32::try_from(i).ok();
-                    expected == Some(positions.temporal()[i])
-                        && expected == Some(positions.height()[i])
-                        && expected == Some(positions.width()[i])
-                })
-                .count();
-            if identity_prefix_len >= min_disk_tokens
-                && let Some((state, _logits, reused)) = self.try_restore_from_disk(
-                    scope,
-                    &tokens[..identity_prefix_len],
-                    &[],
-                    draft,
-                    false,
-                    min_disk_tokens,
-                )?
-            {
-                return Ok(Some((state, None, reused)));
-            }
-        } else if tokens.len() >= min_disk_tokens
-            && let Some(restored) =
-                self.try_restore_from_disk(scope, tokens, image_keys, draft, true, min_disk_tokens)?
+        if tokens.len() >= min_disk_tokens
+            && let Some(restored) = self.try_restore_from_disk(
+                scope,
+                tokens,
+                image_keys,
+                mrope_positions,
+                draft,
+                true,
+                min_disk_tokens,
+            )?
         {
             return Ok(Some(restored));
         }
@@ -1108,24 +1108,24 @@ impl PipelineStage {
             return Ok(None);
         }
         // The disk copy is taken from the live state, so it does not depend
-        // on this snapshot also fitting in memory. M-RoPE snapshots stay in RAM
-        // because disk checkpoints do not yet persist 3-axis coordinate schedules.
-        if mrope_positions.is_none() {
-            self.persist_state_to_disk(
-                scope,
-                tokens,
-                image_keys,
-                draft,
-                state,
-                prefix_tags,
-                Some(logits),
-                if shared_prefix {
-                    crate::disk_kv_cache::CheckpointKind::Shared
-                } else {
-                    crate::disk_kv_cache::CheckpointKind::Turn
-                },
-            );
-        }
+        // on this snapshot also fitting in memory. When an M-RoPE coordinate
+        // schedule is present, blocks and checkpoints bind the 3-axis positions
+        // and store the resulting decode delta in checkpoint metadata.
+        self.persist_state_to_disk(
+            scope,
+            tokens,
+            image_keys,
+            mrope_positions.as_ref(),
+            draft,
+            state,
+            prefix_tags,
+            Some(logits),
+            if shared_prefix {
+                crate::disk_kv_cache::CheckpointKind::Shared
+            } else {
+                crate::disk_kv_cache::CheckpointKind::Turn
+            },
+        );
         let allow_embedded = !image_keys.is_empty();
         let allow_mrope = mrope_positions.is_some();
         let refusal = if !self.prompt_scope_allowed(scope) {
@@ -1286,8 +1286,7 @@ impl PipelineStage {
     /// stores dense F16 K/V rows, and restoring large dense caches on tight
     /// unified-memory hosts would defeat the memory savings of quantized KV.
     pub fn supports_disk_kv_cache(&self) -> bool {
-        self.quant_config.is_none()
-            && !matches!(self.arch.family(), "deepseek4" | "deepseek41")
+        self.quant_config.is_none() && !matches!(self.arch.family(), "deepseek4" | "deepseek41")
     }
 
     fn disk_cache_model_key(&self) -> String {
@@ -1429,11 +1428,13 @@ impl PipelineStage {
 
     /// Save the state reached part-way through a prompt, so a later prompt
     /// that shares only this much can resume here. Nothing is kept in memory.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn persist_disk_checkpoint(
         &self,
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
+        mrope_positions: Option<&MropePositionIds>,
         draft: bool,
         state: &PipelineStageSessionState,
         prefix_tags: &[StoredPrefixTag],
@@ -1442,6 +1443,7 @@ impl PipelineStage {
             scope,
             tokens,
             image_keys,
+            mrope_positions,
             draft,
             state,
             prefix_tags,
@@ -1458,6 +1460,7 @@ impl PipelineStage {
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
+        mrope_positions: Option<&MropePositionIds>,
         draft: bool,
         state: &PipelineStageSessionState,
         prefix_tags: &[StoredPrefixTag],
@@ -1477,7 +1480,11 @@ impl PipelineStage {
             || self.prompt_cache.max_bytes == 0
             || !Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)
             || (state.has_embedded_prompt && image_keys.is_empty())
-            || state.mrope_decode_delta.is_some()
+            || (state.mrope_decode_delta.is_some() && mrope_positions.is_none())
+            || mrope_positions.is_some_and(|positions| positions.len() != tokens.len())
+            || image_keys
+                .iter()
+                .any(|key| key.start < tokens.len() && tokens.len() < key.start.saturating_add(key.len))
             // Rows computed under a prompt-length-dependent arithmetic rule
             // are not a prefix of any other prompt's rows.
             || state.text_arithmetic.is_some()
@@ -1502,6 +1509,8 @@ impl PipelineStage {
                 draft,
                 tokens,
                 image_keys,
+                mrope_positions,
+                mrope_decode_delta: state.mrope_decode_delta,
                 cache: &state.cache,
                 speculative: draft.then_some(state.speculative_cache.as_ref()).flatten(),
                 sliding_layers: &sliding_layers,
@@ -1572,6 +1581,7 @@ impl PipelineStage {
                 scope,
                 tokens,
                 &[],
+                None,
                 false,
                 is_tail,
             ) {
@@ -1637,6 +1647,7 @@ impl PipelineStage {
                 scope,
                 tokens,
                 &[],
+                None,
                 false,
                 is_tail,
             ) {
@@ -1740,6 +1751,7 @@ impl PipelineStage {
             scope,
             tokens,
             &[],
+            None,
             false,
             target_position,
             is_tail,
@@ -1768,6 +1780,7 @@ impl PipelineStage {
         state.kv_cache_allocation_tokens = allocated;
         state.fixed_cache_allocation_tokens = charged_fixed;
         state.has_embedded_prompt = restored.has_embedded_prompt;
+        state.mrope_decode_delta = restored.mrope_decode_delta;
         Ok(Some((state, restored.logits)))
     }
 
@@ -1805,6 +1818,7 @@ impl PipelineStage {
             scope,
             tokens,
             &[],
+            None,
             false,
             state,
             &stored_tags,
@@ -1971,12 +1985,16 @@ impl PipelineStage {
         scope: &str,
         tokens: &[u32],
         image_keys: &[ImageSpanKey],
+        mrope_positions: Option<&MropePositionIds>,
         draft: bool,
         require_logits_at_end: bool,
         min_reused_tokens: usize,
     ) -> Result<Option<(PipelineStageSessionState, Option<Tensor>, usize)>> {
         let draft = draft && self.speculative.is_some();
-        if !self.prompt_scope_allowed(scope) || tokens.len() < crate::disk_kv_cache::min_tokens() {
+        if !self.prompt_scope_allowed(scope)
+            || tokens.len() < crate::disk_kv_cache::min_tokens()
+            || mrope_positions.is_some_and(|positions| positions.len() < tokens.len())
+        {
             return Ok(None);
         }
         if TextRequestContext::new(tokens.len())
@@ -1994,13 +2012,12 @@ impl PipelineStage {
             scope,
             tokens,
             image_keys,
+            mrope_positions,
             draft,
+            min_reused_tokens,
             require_logits_at_end,
             &device,
-            |reused, _disk_fixed| {
-                reused >= min_reused_tokens
-                    && self.prepare_kv_budget_for_restore(reused, charged_fixed)
-            },
+            |reused, _disk_fixed| self.prepare_kv_budget_for_restore(reused, charged_fixed),
         ) {
             Ok(Some(restored)) => restored,
             Ok(None) => return Ok(None),
@@ -2025,6 +2042,7 @@ impl PipelineStage {
         state.kv_cache_allocation_tokens = allocated;
         state.fixed_cache_allocation_tokens = charged_fixed;
         state.has_embedded_prompt = restored.has_embedded_prompt;
+        state.mrope_decode_delta = restored.mrope_decode_delta;
         Ok(Some((state, restored.logits, reused)))
     }
 
@@ -2185,7 +2203,7 @@ mod tests {
         let tokens = vec![1u32; crate::disk_kv_cache::min_tokens() + 64];
         assert!(
             stage
-                .try_restore_from_disk("owner", &tokens, &[], false, true, 1)?
+                .try_restore_from_disk("owner", &tokens, &[], None, false, true, 1)?
                 .is_none()
         );
         assert!(
@@ -2408,22 +2426,29 @@ mod tests {
         // 8 GiB resident: a quarter of it.
         stage.set_max_total_kv_tokens(2 * 8 * 1024)?;
         assert_eq!(stage.prompt_cache_max_bytes(), 2 * GIB);
-        // 128 GiB resident: the automatic ceiling binds.
+        assert_eq!(stage.prompt_cache.max_entries, 4);
+        // 128 GiB resident: the automatic ceiling binds and entry count scales up.
         stage.set_max_total_kv_tokens(2 * 128 * 1024)?;
         assert_eq!(stage.prompt_cache_max_bytes(), 16 * GIB);
+        assert_eq!(stage.prompt_cache.max_entries, 16);
         // A chosen ceiling replaces it, up to half of resident memory.
         stage.set_prompt_cache_byte_ceiling(Some(GIB));
         assert_eq!(stage.prompt_cache_max_bytes(), GIB);
+        assert_eq!(stage.prompt_cache.max_entries, 4);
         stage.set_prompt_cache_byte_ceiling(Some(1024 * GIB));
         assert_eq!(stage.prompt_cache_max_bytes(), 64 * GIB);
+        assert_eq!(stage.prompt_cache.max_entries, 16);
         stage.set_max_total_kv_tokens(2 * 8 * 1024)?;
         assert_eq!(stage.prompt_cache_max_bytes(), 4 * GIB);
+        assert_eq!(stage.prompt_cache.max_entries, 4);
         stage.set_prompt_cache_byte_ceiling(None);
         assert_eq!(stage.prompt_cache_max_bytes(), 2 * GIB);
+        assert_eq!(stage.prompt_cache.max_entries, 4);
         // Explicit limits are not automatic and stay as set.
         stage.set_prompt_cache_limits(7, 4, Duration::from_secs(60));
         stage.set_prompt_cache_byte_ceiling(Some(GIB));
         assert_eq!(stage.prompt_cache_max_bytes(), 7);
+        assert_eq!(stage.prompt_cache.max_entries, 4);
         Ok(())
     }
 
@@ -4383,6 +4408,7 @@ mod tests {
             "alice",
             &tokens,
             &[],
+            None,
             false,
             &state,
             &[],
@@ -4444,6 +4470,7 @@ mod tests {
             "alice",
             &tokens,
             &[],
+            None,
             false,
             &state,
             &[tag],
@@ -4511,6 +4538,7 @@ mod tests {
             "alice",
             &tokens,
             &[],
+            None,
             false,
             &state,
             &[],
@@ -4538,6 +4566,236 @@ mod tests {
         assert_eq!(stage.kv_token_budget.fixed_allocated(), 16);
         stage.clear_session_state(&mut split_restored);
         assert_eq!(stage.kv_token_budget.fixed_allocated(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mrope_multimodal_prompt_persists_to_disk_and_resumes_after_ram_clear() -> Result<()> {
+        use crate::architectures::{ImageEmbeddingSpan, MropePositionIds};
+        use candle_core::{DType, Device};
+
+        struct MropeDiskTestArch;
+        impl crate::architectures::ModelArchitecture for MropeDiskTestArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> Result<StageOutput> {
+                let values: Vec<f32> = match input {
+                    StageInput::Tokens(tokens) => {
+                        anyhow::ensure!(tokens.len() == seq_len, "token length mismatch");
+                        tokens.into_iter().map(|token| token as f32).collect()
+                    }
+                    StageInput::Activations { tensor, .. } => {
+                        tensor.flatten_all()?.to_vec1::<f32>()?
+                    }
+                };
+                let incoming = Tensor::from_vec(values, (1, 1, seq_len, 1), &Device::Cpu)?;
+                let mut kv = match cache[0].take() {
+                    Some(LayerCache::Attention(kv)) => Some(kv),
+                    None => None,
+                    Some(_) => anyhow::bail!("unexpected cache type"),
+                };
+                crate::architectures::kv_cache_update_native(
+                    &mut kv,
+                    incoming.clone(),
+                    incoming,
+                    None,
+                )?;
+                cache[0] = kv.map(LayerCache::Attention);
+                Ok(StageOutput::Logits(Tensor::new(
+                    &[start_pos as f32, (start_pos + seq_len) as f32],
+                    &Device::Cpu,
+                )?))
+            }
+
+            fn embed_tokens(&self, tokens: &[u32]) -> Result<Tensor> {
+                Tensor::from_vec(
+                    tokens.iter().map(|token| *token as f32).collect::<Vec<_>>(),
+                    (tokens.len(), 1),
+                    &Device::Cpu,
+                )
+                .map_err(Into::into)
+            }
+
+            fn family(&self) -> &str {
+                "mrope-disk-test"
+            }
+
+            fn hidden_dim(&self) -> usize {
+                1
+            }
+
+            fn layer_count(&self) -> usize {
+                1
+            }
+
+            fn vocab_size(&self) -> usize {
+                2
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let mut stage = preallocated_test_stage();
+        stage.arch = Box::new(MropeDiskTestArch);
+        stage.context_length = 16_384;
+        stage.vocab_size = 2;
+        stage.disk_cache_dir_override = Some(dir.path().to_path_buf());
+        stage.set_max_total_kv_tokens(32_768)?;
+        stage.set_prompt_cache_limits(1 << 24, 8, Duration::from_secs(300));
+
+        // 1. Seed a pre-image pure-text disk checkpoint at 4096 tokens (standard v4 format).
+        let base_prompt: Vec<u32> = (0..4_200).map(|i| (i % 2) as u32).collect();
+        let pre_image_len = 4_096usize;
+        let mut pre_state = stage.new_session_state();
+        stage.forward_with_session(
+            &mut pre_state,
+            StageInput::Tokens(base_prompt[..pre_image_len].to_vec()),
+            pre_image_len,
+            0,
+        )?;
+        stage.persist_state_to_disk(
+            "alice",
+            &base_prompt[..pre_image_len],
+            &[],
+            None,
+            false,
+            &pre_state,
+            &[StoredPrefixTag {
+                tag: 0x1001,
+                tokens: pre_image_len,
+            }],
+            None,
+            crate::disk_kv_cache::CheckpointKind::Grid,
+        );
+        stage.clear_session_state(&mut pre_state);
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        stage.clear_prompt_cache();
+
+        // 2. Run Turn 1 M-RoPE multimodal prompt: [4096 identity text] + [4-token 2x2 image] + [100 text] = 4200 tokens.
+        let mut t = Vec::with_capacity(4_200);
+        let mut h = Vec::with_capacity(4_200);
+        let mut w = Vec::with_capacity(4_200);
+        for i in 0..4_096u32 {
+            t.push(i);
+            h.push(i);
+            w.push(i);
+        }
+        t.extend_from_slice(&[4_096, 4_096, 4_096, 4_096]);
+        h.extend_from_slice(&[4_096, 4_096, 4_097, 4_097]);
+        w.extend_from_slice(&[4_096, 4_097, 4_096, 4_097]);
+        for offset in 0..100u32 {
+            let c = 4_098 + offset;
+            t.push(c);
+            h.push(c);
+            w.push(c);
+        }
+        let turn1_pos = MropePositionIds::new(t.clone(), h.clone(), w.clone())?;
+        let img = ImageEmbeddingSpan {
+            start: 4_096,
+            embeddings: Tensor::ones((4, stage.hidden_dim), DType::F32, &Device::Cpu)?,
+            bidirectional: false,
+            digest: Some([0x33u8; 32]),
+        };
+        let params = SamplingParams {
+            temperature: 0.0,
+            seed: Some(7),
+            max_tokens: 1,
+            ..Default::default()
+        };
+
+        let mut turn1 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            base_prompt.clone(),
+            vec![img.clone()],
+            turn1_pos.clone(),
+            params.clone(),
+            Vec::new(),
+        )?;
+        turn1.enable_prompt_cache("alice".to_string());
+        turn1.set_prompt_prefix_tags(vec![crate::PromptPrefixTag {
+            tag: 0x2002,
+            weight_ppm: 1_000_000,
+        }]);
+        finish(&mut stage, &mut turn1)?;
+        assert_eq!(
+            turn1.reused_prompt_tokens(),
+            4_096,
+            "Turn 1 M-RoPE prompt must resume from existing v4 pre-image disk checkpoint"
+        );
+        crate::disk_kv_cache::flush_disk_kv_cache();
+
+        // 3. Simulate worker restart by clearing all RAM prompt cache entries.
+        stage.clear_prompt_cache();
+        assert!(stage.prompt_cache.entries.is_empty());
+        let inventory = stage.prompt_cache_inventory(16);
+        assert!(
+            inventory
+                .iter()
+                .any(|entry| entry.tag == 0x2002 && entry.tokens == 4_200 && entry.on_disk),
+            "post-image M-RoPE turn tag must appear in disk inventory: {inventory:?}"
+        );
+
+        // 4. Exact repeat of Turn 1 after RAM clear resumes all 4,200 tokens from disk.
+        let mut exact_repeat = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            base_prompt.clone(),
+            vec![img.clone()],
+            turn1_pos.clone(),
+            params.clone(),
+            Vec::new(),
+        )?;
+        exact_repeat.enable_prompt_cache("alice".to_string());
+        finish(&mut stage, &mut exact_repeat)?;
+        assert_eq!(exact_repeat.reused_prompt_tokens(), 4_200);
+
+        // 5. Turn 2 extending Turn 1 with more tokens after RAM clear resumes 4,200 tokens from disk.
+        stage.clear_prompt_cache();
+        let mut turn2_tokens = base_prompt.clone();
+        turn2_tokens.extend_from_slice(&[1u32; 32]);
+        let mut t2 = t.clone();
+        let mut h2 = h.clone();
+        let mut w2 = w.clone();
+        for offset in 0..32u32 {
+            let c = 4_198 + offset;
+            t2.push(c);
+            h2.push(c);
+            w2.push(c);
+        }
+        let turn2_pos = MropePositionIds::new(t2, h2, w2)?;
+        let mut turn2 = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            turn2_tokens,
+            vec![img.clone()],
+            turn2_pos,
+            params.clone(),
+            Vec::new(),
+        )?;
+        turn2.enable_prompt_cache("alice".to_string());
+        finish(&mut stage, &mut turn2)?;
+        assert_eq!(turn2.reused_prompt_tokens(), 4_200);
+
+        // 6. Mutated M-RoPE coordinates must NOT reuse past the image; falls back to pre-image 4096.
+        stage.clear_prompt_cache();
+        let mut bad_w = w;
+        bad_w[4_097] = 9_999;
+        let bad_pos = MropePositionIds::new(t, h, bad_w)?;
+        let mut mismatched = GenerationSession::new_with_positioned_image_spans(
+            &stage,
+            base_prompt,
+            vec![img],
+            bad_pos,
+            params,
+            Vec::new(),
+        )?;
+        mismatched.enable_prompt_cache("alice".to_string());
+        finish(&mut stage, &mut mismatched)?;
+        assert_eq!(mismatched.reused_prompt_tokens(), 4_096);
+
+        stage.clear_prompt_cache();
+        assert_eq!(stage.total_kv_cache_allocation_tokens(), 0);
         Ok(())
     }
 }

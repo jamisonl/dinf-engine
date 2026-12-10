@@ -863,6 +863,10 @@ impl Drop for PipelineStage {
             let _ = self.device.synchronize();
             architectures::drain_metal_scratch_pools(&self.device);
         }
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            architectures::clear_cuda_moe_prompt_caches();
+        }
     }
 }
 
@@ -1624,6 +1628,16 @@ impl PipelineStage {
             TextArithmeticPolicy::compatible(self.text_arithmetic, policy, self.next_position),
             "text arithmetic changed on a nonempty cache; prepare the full request first"
         );
+        #[cfg(feature = "cuda")]
+        struct ClearCudaMoePromptCachesOnDrop;
+        #[cfg(feature = "cuda")]
+        impl Drop for ClearCudaMoePromptCachesOnDrop {
+            fn drop(&mut self) {
+                architectures::clear_cuda_moe_prompt_caches();
+            }
+        }
+        #[cfg(feature = "cuda")]
+        let _cuda_moe_prompt_cache_guard = ClearCudaMoePromptCachesOnDrop;
         let result = self.forward_pass_inner(input, seq_len, start_pos, pass);
         if result.is_ok() {
             self.text_arithmetic = policy;
@@ -3345,6 +3359,7 @@ impl PipelineStage {
             }
             #[cfg(feature = "cuda")]
             if let Ok(cuda) = self.device.as_cuda_device() {
+                architectures::clear_cuda_moe_prompt_caches();
                 candle_core::cuda_backend::cudarc::driver::capture_window::trim_idle_pool(
                     &cuda.cuda_stream(),
                 )
@@ -3387,6 +3402,22 @@ impl PipelineStage {
         self.position == StagePosition::Solo && self.arch.supports_decode_batch()
     }
 
+    pub(crate) fn arch_supports_mrope_batch(&self) -> bool {
+        self.arch.supports_mrope_batch()
+    }
+
+    /// Whether concurrent decode ticks (`>= 2` ready lanes) should prefer pure
+    /// tensor-batched decode (with batched 1-layer draft cache sync so `B = 1`
+    /// seamlessly resumes speculative decoding) over shared speculative
+    /// verification. On sparse MoE models like Qwen4-35B-A3B, batched decode
+    /// avoids wasted rejected-draft expert reads and runs +50–75% faster at
+    /// `B = 2..8`, unless the operator explicitly opted into shared verification.
+    pub fn prefers_decode_batch_over_speculative(&self) -> bool {
+        self.supports_decode_batch()
+            && self.arch.family() == "qwen4exp"
+            && !self.options.speculative.shared_verification
+    }
+
     /// Split-stage batching is a distinct capability. It does not enable
     /// multi-request scheduling or change admission on another stage.
     pub fn supports_pipeline_decode_batch(&self) -> bool {
@@ -3412,7 +3443,7 @@ impl PipelineStage {
         // Packed and ragged batch cache code uses storage offsets as its
         // position metadata. Once eviction makes those offsets differ from
         // absolute RoPE positions, use the scalar path.
-        state.mrope_decode_delta.is_none()
+        (state.mrope_decode_delta.is_none() || self.arch.supports_mrope_batch())
             && state.next_position == state.kv_cache_tokens
             && (self.supports_decode_batch() || self.supports_pipeline_decode_batch())
             && self
@@ -3709,29 +3740,87 @@ impl PipelineStage {
                 layer_caches: (0..self.cache.len()).map(|_| None).collect(),
                 revisions: revisions.clone(),
             });
+        let mrope_deltas = states
+            .iter()
+            .map(|state| state.mrope_decode_delta)
+            .collect::<Vec<_>>();
+        let aligned_draft_lanes: Vec<bool> = match (&inputs, self.speculative.as_ref()) {
+            (DecodeBatchInputs::Solo(_), Some(draft))
+                if self.prefers_decode_batch_over_speculative() =>
+            {
+                states
+                    .iter()
+                    .map(|state| {
+                        state.next_position > 0
+                            && state.next_position.saturating_add(1) <= draft.context_length()
+                            && state
+                                .speculative_cache
+                                .as_ref()
+                                .is_some_and(|c| c.next_position() == state.next_position)
+                    })
+                    .collect()
+            }
+            _ => vec![false; states.len()],
+        };
+        let capture_draft_layers: Vec<usize> = if aligned_draft_lanes.iter().any(|&v| v) {
+            self.speculative
+                .as_ref()
+                .map(|d| d.target_layers().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut caches = states
             .iter_mut()
             .map(|state| state.cache.as_mut_slice())
             .collect::<Vec<_>>();
-        let result = match inputs {
-            DecodeBatchInputs::Solo(tokens) => self
+        let result: Result<(Vec<StageOutput>, Vec<Vec<candle_core::Tensor>>)> = match inputs {
+            DecodeBatchInputs::Solo(tokens) if !capture_draft_layers.is_empty() => self
                 .arch
-                .forward_decode_batch(
+                .forward_decode_batch_with_captures(
                     tokens,
                     &mut caches,
                     &mut persistent.layer_caches,
                     &positions,
+                    &mrope_deltas,
+                    &capture_draft_layers,
                 )
-                .map(|outputs| outputs.into_iter().map(StageOutput::Logits).collect()),
-            DecodeBatchInputs::Pipeline(inputs) => self.arch.forward_pipeline_decode_batch(
-                inputs,
-                &mut caches,
-                &mut persistent.layer_caches,
-                &positions,
-            ),
+                .map(|pairs| {
+                    let mut outputs = Vec::with_capacity(pairs.len());
+                    let mut captures = Vec::with_capacity(pairs.len());
+                    for (logits, cap) in pairs {
+                        outputs.push(StageOutput::Logits(logits));
+                        captures.push(cap);
+                    }
+                    (outputs, captures)
+                }),
+            DecodeBatchInputs::Solo(tokens) => self
+                .arch
+                .forward_decode_batch_with_mrope(
+                    tokens,
+                    &mut caches,
+                    &mut persistent.layer_caches,
+                    &positions,
+                    &mrope_deltas,
+                )
+                .map(|outputs| {
+                    (
+                        outputs.into_iter().map(StageOutput::Logits).collect(),
+                        Vec::new(),
+                    )
+                }),
+            DecodeBatchInputs::Pipeline(inputs) => self
+                .arch
+                .forward_pipeline_decode_batch(
+                    inputs,
+                    &mut caches,
+                    &mut persistent.layer_caches,
+                    &positions,
+                )
+                .map(|outputs| (outputs, Vec::new())),
         };
         match result {
-            Ok(outputs) => {
+            Ok((outputs, lane_captures)) => {
                 if outputs.len() != states.len() {
                     self.discard_decode_batch_states(states);
                     anyhow::bail!(
@@ -3847,11 +3936,47 @@ impl PipelineStage {
                 });
                 persistent.revisions = states.iter().map(|state| state.revision).collect();
                 let persistent = Arc::new(persistent);
-                for state in states {
+                for state in states.iter_mut() {
                     state.decode_batch_cache = Some(persistent.clone());
                 }
                 self.decode_batch_caches
                     .insert(cache_ids, Arc::downgrade(&persistent));
+                if !lane_captures.is_empty()
+                    && let Some(draft) = self.speculative.as_ref()
+                {
+                    let mut draft_caches = Vec::new();
+                    let mut draft_features: Vec<&[candle_core::Tensor]> = Vec::new();
+                    let mut draft_positions = Vec::new();
+                    let mut draft_deltas = Vec::new();
+                    for (i, state) in states.iter_mut().enumerate() {
+                        if aligned_draft_lanes[i]
+                            && let Some(dc) = state.speculative_cache.as_mut()
+                        {
+                            draft_caches.push(dc);
+                            draft_features.push(lane_captures[i].as_slice());
+                            draft_positions.push(positions[i]);
+                            draft_deltas.push(mrope_deltas[i]);
+                        }
+                    }
+                    if !draft_caches.is_empty()
+                        && let Err(error) = draft.inject_single_step_batch(
+                            &mut draft_caches,
+                            &draft_features,
+                            &draft_positions,
+                            &draft_deltas,
+                        )
+                    {
+                        tracing::warn!(
+                            %error,
+                            "Batched draft cache sync failed; disabling draft for affected lanes"
+                        );
+                        for (i, state) in states.iter_mut().enumerate() {
+                            if aligned_draft_lanes[i] {
+                                state.speculative_cache = None;
+                            }
+                        }
+                    }
+                }
                 Ok(outputs)
             }
             Err(error) => {

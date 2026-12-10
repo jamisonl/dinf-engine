@@ -6,10 +6,10 @@ use anyhow::{Context, Result};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 
-use super::{ModelArchitecture, MropePositionIds};
 use super::dflash2::{DFlash2Cache, DFlash2Draft};
 pub(crate) use super::dspark::{DSparkCache, DSparkDraft, DraftProposal, DraftSampling};
 use super::qwen4_mtp::{Qwen4MtpCache, Qwen4MtpDraft};
+use super::{ModelArchitecture, MropePositionIds};
 
 /// A loaded drafter: DFlash 2 (Qwen targets), DSpark (Inkling 2 Mini), or
 /// Qwen4 official Multi-Token Prediction (MTP).
@@ -240,7 +240,46 @@ impl SpeculativeDraft {
         }
     }
 
+    /// Advance multiple aligned draft caches by one committed decode token each.
+    pub(crate) fn inject_single_step_batch(
+        &self,
+        caches: &mut [&mut SpeculativeCache],
+        features: &[&[Tensor]],
+        start_positions: &[usize],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<()> {
+        if let Self::Qwen4Mtp(draft) = self {
+            let mut mtp_caches = caches
+                .iter_mut()
+                .map(|c| match c {
+                    SpeculativeCache::Qwen4Mtp(m) => Ok(m.as_mut()),
+                    _ => anyhow::bail!("draft cache belongs to another drafter"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return draft.inject_single_step_batch(
+                &mut mtp_caches,
+                features,
+                start_positions,
+                mrope_deltas,
+            );
+        }
+        for i in 0..caches.len() {
+            let pos = mrope_deltas[i]
+                .map(|delta| MropePositionIds::text_with_delta(start_positions[i], delta, 1))
+                .transpose()?;
+            self.inject_tail_with_positions(
+                caches[i],
+                features[i],
+                start_positions[i],
+                1,
+                pos.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Propose `block_size - 1` tokens after `anchor`.
+    #[allow(dead_code)]
     pub(crate) fn draft(
         &self,
         cache: &SpeculativeCache,
@@ -250,7 +289,9 @@ impl SpeculativeDraft {
         target: &dyn ModelArchitecture,
     ) -> Result<Vec<u32>> {
         Ok(self
-            .draft_with_sampling_and_mrope(cache, anchor, start_pos, block_size, target, None, None)?
+            .draft_with_sampling_and_mrope(
+                cache, anchor, start_pos, block_size, target, None, None,
+            )?
             .tokens)
     }
 
@@ -288,6 +329,54 @@ impl SpeculativeDraft {
                 ),
             _ => anyhow::bail!("draft cache belongs to another drafter"),
         }
+    }
+
+    /// Propose draft blocks for multiple sessions together, sharing batched
+    /// draft forward passes where supported (Qwen4 MTP).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_batch_with_sampling_and_mrope(
+        &self,
+        caches: &[&SpeculativeCache],
+        anchors: &[u32],
+        start_positions: &[usize],
+        block_size: usize,
+        target: &dyn ModelArchitecture,
+        samplings: &[Option<DraftSampling>],
+        mrope_deltas: &[Option<i64>],
+    ) -> Result<Vec<DraftProposal>> {
+        if let Self::Qwen4Mtp(draft) = self {
+            let mtp_caches = caches
+                .iter()
+                .map(|c| match c {
+                    SpeculativeCache::Qwen4Mtp(m) => Ok(m.as_ref()),
+                    _ => anyhow::bail!("draft cache belongs to another drafter"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return draft.draft_batch_with_sampling(
+                &mtp_caches,
+                anchors,
+                start_positions,
+                block_size,
+                target,
+                samplings,
+                mrope_deltas,
+            );
+        }
+        caches
+            .iter()
+            .enumerate()
+            .map(|(i, cache)| {
+                self.draft_with_sampling_and_mrope(
+                    cache,
+                    anchors[i],
+                    start_positions[i],
+                    block_size,
+                    target,
+                    samplings[i].as_ref(),
+                    mrope_deltas[i],
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn observe_pass_timing(

@@ -205,6 +205,11 @@ impl SamplingHistory {
         self.sample_penalized_validated(logits, params, rng)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tool_matcher_is_none(&self) -> bool {
+        self.tool_matcher.is_none() && self.tool_constraint.is_none()
+    }
+
     fn validate_tool_constraint(&self, params: &SamplingParams, vocab_size: usize) -> Result<()> {
         let unchanged = match (&self.tool_constraint, &params.tool_constraint) {
             (None, None) => true,
@@ -624,8 +629,33 @@ pub fn sample_token_with_rng(
         return Ok(token);
     }
 
+    #[cfg(target_os = "macos")]
+    if params.top_k > 0
+        && params.top_k <= 256
+        && logits.device().is_metal()
+        && logits.is_contiguous()
+        && logits.elem_count() >= 4096
+        && let Some(mut batch) =
+            crate::sampling_metal::try_top_k_batch(std::slice::from_ref(&logits), &[params.top_k])?
+        && let Some(top) = batch.pop().flatten()
+    {
+        return sample_sorted_candidates(top, params, rng);
+    }
+
     let host = HostLogits::read(&logits)?;
     sample_positive_from_logits(host.values(), params, rng)
+}
+
+/// Sample from pre-extracted, sorted top-k candidates (highest logit first,
+/// lowest token index breaking ties) for already-validated positive-temperature
+/// unpenalized parameters. Used by the batched Metal radix top-k path.
+#[cfg(target_os = "macos")]
+pub(crate) fn sample_sorted_top_k_validated(
+    candidates: Vec<(usize, f32)>,
+    params: &SamplingParams,
+    rng: &mut SamplingRng,
+) -> Result<u32> {
+    sample_sorted_candidates(candidates, params, rng)
 }
 
 /// Apply request-scoped penalties and sample directly from one logits

@@ -201,8 +201,8 @@ pub struct GenerationSession {
     prompt_tokens: Vec<u32>,
     prompt_embeddings: Option<candle_core::Tensor>,
     prompt_image_spans: Vec<ImageEmbeddingSpan>,
-    /// Content-addressed image span keys for 1D-causal multimodal prompt caching
-    /// (populated only when every span carries a SHA-256 digest and M-RoPE is absent).
+    /// Content-addressed image span keys for multimodal prompt caching
+    /// (populated when every span carries a SHA-256 digest).
     prompt_image_keys: Option<Vec<ImageSpanKey>>,
     has_prompt_images: bool,
     prompt_bidirectional_spans: Vec<AttentionSpan>,
@@ -979,12 +979,11 @@ impl GenerationSession {
     /// the captures at a shared prefix and at the end of the prompt.
     fn disk_checkpoints_allowed(&self) -> bool {
         self.prompt_cache_scope.is_some()
-            && self.mrope_decode_delta.is_none()
             && if self.has_prompt_images {
-                // An image prompt with its own positions is never resumed.
-                self.prompt_image_keys.is_some() && self.prompt_positions.is_none()
+                self.prompt_image_keys.is_some()
+                    && (self.mrope_decode_delta.is_none() || self.prompt_positions.is_some())
             } else {
-                !self.cache.has_embedded_prompt
+                !self.cache.has_embedded_prompt && self.mrope_decode_delta.is_none()
             }
     }
 
@@ -1022,10 +1021,16 @@ impl GenerationSession {
             .filter(|key| key.start.saturating_add(key.len) <= end)
             .cloned()
             .collect();
+        let mrope = self
+            .prompt_positions
+            .as_ref()
+            .filter(|positions| !images.is_empty() || !positions.is_identity_prefix(end))
+            .and_then(|positions| positions.slice(0, end).ok());
         stage.persist_disk_checkpoint(
             scope,
             &self.prompt_tokens[..end],
             &images,
+            mrope.as_ref(),
             self.speculative_eligible(stage),
             &self.cache,
             &self.stored_prefix_tags(end),
@@ -1488,6 +1493,16 @@ impl GenerationSession {
         Self::can_use_greedy_shortcut(params) && params.validate().is_ok()
     }
 
+    #[cfg(target_os = "macos")]
+    fn can_use_batched_metal_top_k(params: &SamplingParams) -> bool {
+        params.temperature > 0.0
+            && params.top_k > 0
+            && params.top_k <= 256
+            && params.tool_constraint.is_none()
+            && !params.has_penalty_controls()
+            && params.validate().is_ok()
+    }
+
     fn would_finish_after(&self, token: u32, added: usize) -> bool {
         let generated = self.generated.len().saturating_add(added);
         (self.stop_ids.contains(&token) && generated >= self.params.min_tokens)
@@ -1511,10 +1526,19 @@ impl GenerationSession {
         }
     }
 
+    /// Return the next already-accepted speculative token without running model compute.
+    pub fn pop_pending_token(&mut self) -> Option<GenerationStep> {
+        if self.finished {
+            return None;
+        }
+        let token = self.pending_tokens.pop_front()?;
+        Some(self.accept_token(token))
+    }
+
     /// Position used to group this lane into a kernel-level decode batch.
     pub fn decode_batch_position(&self, stage: &PipelineStage) -> Option<usize> {
-        (self.mrope_decode_delta.is_none()
-            && !self.speculative_eligible(stage)
+        ((self.mrope_decode_delta.is_none() || stage.arch_supports_mrope_batch())
+            && (!self.speculative_eligible(stage) || stage.prefers_decode_batch_over_speculative())
             && self.pending_tokens.is_empty()
             && stage.can_decode_batch_with_session(&self.cache)
             && self.next_input_token.is_some()
@@ -1526,12 +1550,14 @@ impl GenerationSession {
     /// The optional elapsed-time fallback uses scalar probes, so it retains
     /// the existing separate-check path until shared-cost accounting qualifies.
     pub fn can_speculative_batch(&self, stage: &PipelineStage) -> bool {
-        // The qualified shared path accepts exactly eight verification rows.
-        let rows = 8;
-        // The shared check verifies token rows at text positions.
+        let Some(rows) = stage.effective_speculative_block_size().ok().flatten() else {
+            return false;
+        };
+        let mrope_ok = self.mrope_decode_delta.is_none() || stage.arch_supports_mrope_batch();
+        let embedded_ok = !self.cache.has_embedded_prompt || stage.arch_supports_mrope_batch();
         stage.supports_speculative_batch()
-            && self.mrope_decode_delta.is_none()
-            && !self.cache.has_embedded_prompt
+            && mrope_ok
+            && embedded_ok
             && self.speculative_eligible(stage)
             && self.next_input_token.is_some()
             && self.pending_tokens.is_empty()
@@ -1548,7 +1574,7 @@ impl GenerationSession {
         sessions: &mut [&mut GenerationSession],
     ) -> std::result::Result<Vec<Result<GenerationStep>>, DecodeBatchStepError> {
         use DecodeBatchStepError::RetryScalar;
-        if !(2..=4).contains(&sessions.len())
+        if !(2..=crate::MAX_SHARED_VERIFICATION_LANES).contains(&sessions.len())
             || !sessions.iter().all(|s| s.can_speculative_batch(stage))
         {
             return Err(RetryScalar(anyhow::anyhow!("ineligible draft batch")));
@@ -1564,13 +1590,43 @@ impl GenerationSession {
             .iter()
             .map(|s| s.next_input_token.unwrap())
             .collect::<Vec<_>>();
-        let verifications = match stage.begin_speculative_batch(
+        let supports_rejection_sampling = stage.speculative_supports_rejection_sampling();
+        // Draw tentative draft RNG streams from clones so RetryScalar leaves
+        // every session's RNG untouched for single-lane fallback.
+        let mut tentative_rngs = Vec::with_capacity(sessions.len());
+        let mut draft_samplings = Vec::with_capacity(sessions.len());
+        for session in sessions.iter() {
+            let mut rng = session.rng.clone();
+            let sampling = if supports_rejection_sampling
+                && session.params.temperature > 0.0
+                && session.params.seed.is_none()
+                && !session.params.has_penalty_controls()
+                && session.params.tool_constraint.is_none()
+            {
+                let mut step_u = [0.0f32; 8];
+                for u in &mut step_u {
+                    *u = rng.next_f32();
+                }
+                Some(crate::architectures::speculative_draft::DraftSampling {
+                    temperature: session.params.temperature as f32,
+                    top_k: session.params.top_k,
+                    top_p: session.params.top_p as f32,
+                    step_u,
+                })
+            } else {
+                None
+            };
+            tentative_rngs.push(rng);
+            draft_samplings.push(sampling);
+        }
+        let verifications = match stage.begin_speculative_batch_with_sampling(
             &mut sessions
                 .iter_mut()
                 .map(|s| &mut s.cache)
                 .collect::<Vec<_>>(),
             &anchors,
             rows,
+            &draft_samplings,
         ) {
             Ok(verifications) => verifications,
             Err(DecodeBatchStepError::Terminal(err)) => {
@@ -1581,6 +1637,9 @@ impl GenerationSession {
             }
             Err(err) => return Err(err),
         };
+        for (session, rng) in sessions.iter_mut().zip(tentative_rngs) {
+            session.rng = rng;
+        }
         Ok(sessions
             .iter_mut()
             .zip(anchors)
@@ -1664,19 +1723,51 @@ impl GenerationSession {
             )));
         }
         #[cfg(target_os = "macos")]
-        let batched_greedy = if sessions
+        let batched_tokens = if sessions
             .iter()
             .all(|session| Self::can_use_batched_metal_greedy(&session.params))
         {
             crate::sampling_metal::try_greedy_argmax_batch(&logits)
                 .map_err(DecodeBatchStepError::Terminal)?
+        } else if sessions.iter().all(|session| {
+            Self::can_use_batched_metal_top_k(&session.params)
+                && session.sampling_history.tool_matcher_is_none()
+        }) {
+            let ks: Vec<usize> = sessions.iter().map(|s| s.params.top_k).collect();
+            match crate::sampling_metal::try_top_k_batch(&logits, &ks)
+                .map_err(DecodeBatchStepError::Terminal)?
+            {
+                Some(per_lane) => {
+                    let mut out = Vec::with_capacity(sessions.len());
+                    for ((session, row_logits), cands) in
+                        sessions.iter_mut().zip(&logits).zip(per_lane)
+                    {
+                        #[cfg(test)]
+                        draft_sampling_tests::capture_target_rows(row_logits, false);
+                        let tok = match cands {
+                            Some(top) => crate::sampling::sample_sorted_top_k_validated(
+                                top,
+                                &session.params,
+                                &mut session.rng,
+                            )
+                            .map_err(DecodeBatchStepError::Terminal)?,
+                            None => session
+                                .sample_logits(row_logits)
+                                .map_err(DecodeBatchStepError::Terminal)?,
+                        };
+                        out.push(tok);
+                    }
+                    Some(out)
+                }
+                None => None,
+            }
         } else {
             None
         };
         #[cfg(not(target_os = "macos"))]
-        let batched_greedy: Option<Vec<u32>> = None;
+        let batched_tokens: Option<Vec<u32>> = None;
 
-        let tokens = match batched_greedy {
+        let tokens = match batched_tokens {
             Some(tokens) => tokens,
             None => sessions
                 .iter_mut()

@@ -32,8 +32,12 @@ enum Kind {
     F16F32,
     /// Half rows times half weights (non-transposed), half output.
     F16Nt,
-    /// Half rows times BF16 weights (transposed).
+    /// Half rows times BF16 weights (transposed), 64-row tiles for prompts.
     Bf16,
+    /// Half rows times BF16 weights (transposed), 16x64 tiles for wide few-row projections.
+    Bf16Small,
+    /// Half rows times BF16 weights (transposed), 16x32 tiles for medium-out few-row projections (e.g. O-proj).
+    Bf16Small32,
 }
 
 /// Rows of the left operand, rows of the weight, inner columns per step and
@@ -73,6 +77,18 @@ const F16_NT_GEOMETRY: Geometry = Geometry {
 const BF16_GEOMETRY: Geometry = Geometry {
     rows: 64,
     out: 64,
+    k: 64,
+    simdgroups: 2,
+};
+const BF16_SMALL_GEOMETRY: Geometry = Geometry {
+    rows: 16,
+    out: 64,
+    k: 64,
+    simdgroups: 2,
+};
+const BF16_SMALL32_GEOMETRY: Geometry = Geometry {
+    rows: 16,
+    out: 32,
     k: 64,
     simdgroups: 2,
 };
@@ -180,13 +196,20 @@ fn geometry(kind: Kind) -> Geometry {
         Kind::F16 | Kind::F16F32 => F16_GEOMETRY,
         Kind::F16Nt => F16_NT_GEOMETRY,
         Kind::Bf16 => BF16_GEOMETRY,
+        Kind::Bf16Small => BF16_SMALL_GEOMETRY,
+        Kind::Bf16Small32 => BF16_SMALL32_GEOMETRY,
     }
 }
 
 fn output_dtype(kind: Kind) -> DType {
     match kind {
         Kind::F16 | Kind::F16Nt => DType::F16,
-        Kind::F32 | Kind::F32Nt | Kind::F16F32 | Kind::Bf16 => DType::F32,
+        Kind::F32
+        | Kind::F32Nt
+        | Kind::F16F32
+        | Kind::Bf16
+        | Kind::Bf16Small
+        | Kind::Bf16Small32 => DType::F32,
     }
 }
 
@@ -249,6 +272,26 @@ fn pipeline(device: &candle_core::MetalDevice, kind: Kind) -> Result<ComputePipe
         ),
         Kind::Bf16 => (
             "inkling_bf16_matmul_t",
+            "half",
+            "bfloat",
+            "float",
+            "float",
+            "0.0f",
+            true,
+            false,
+        ),
+        Kind::Bf16Small => (
+            "inkling_bf16_matmul_t_16",
+            "half",
+            "bfloat",
+            "float",
+            "float",
+            "0.0f",
+            true,
+            false,
+        ),
+        Kind::Bf16Small32 => (
+            "inkling_bf16_matmul_t_16x32",
             "half",
             "bfloat",
             "float",
@@ -626,7 +669,16 @@ pub(super) fn try_half_rows_times_bf16_transposed(
         return Ok(None);
     }
     let (out, k) = weight.dims2()?;
-    let tile_k = geometry(Kind::Bf16).k.max(1);
+    let kind = if rows <= BF16_SMALL_GEOMETRY.rows {
+        if out <= 4096 {
+            Kind::Bf16Small32
+        } else {
+            Kind::Bf16Small
+        }
+    } else {
+        Kind::Bf16
+    };
+    let tile_k = geometry(kind).k.max(1);
     if rows == 0 || out == 0 || k == 0 || !k.is_multiple_of(tile_k) {
         return Ok(None);
     }
@@ -635,7 +687,7 @@ pub(super) fn try_half_rows_times_bf16_transposed(
     };
     run(
         device,
-        Kind::Bf16,
+        kind,
         (x, 0),
         (&weight_buffer, weight_offset),
         [1, rows, k, out],

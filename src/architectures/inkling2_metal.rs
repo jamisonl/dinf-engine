@@ -17,6 +17,7 @@ use candle_metal_kernels::metal::{Buffer, ComputePipeline};
 const INKLING_MSL: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // Finite stand-in for -inf: the library compiles with fast math.
@@ -528,6 +529,358 @@ kernel void inkling_attention_combine(
 template [[host_name("inkling_attention_combine_64")]] kernel decltype(inkling_attention_combine<64>) inkling_attention_combine<64>;
 template [[host_name("inkling_attention_combine_128")]] kernel decltype(inkling_attention_combine<128>) inkling_attention_combine<128>;
 template [[host_name("inkling_attention_combine_256")]] kernel decltype(inkling_attention_combine<256>) inkling_attention_combine<256>;
+
+struct AttnBatchParams {
+  uint batch;
+  uint heads;
+  uint kv_heads;
+  uint extent;
+  uint window;
+  uint gate_stride;
+  uint max_splits;
+  uint finalize;
+  uint keys[8];
+  uint kv_head_stride[8];
+  int first_query[8];
+  int first_key[8];
+  uint splits[8];
+  uint chunk[8];
+};
+
+// Batched single-query decode attention for up to 8 independent lanes (each with
+// its own F16 KV cache, position, and key count) plus fused strided output gate.
+template <uint D, uint SG = 8>
+kernel void inkling_attention_batch_partial(
+    device const float *queries [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device const float *gate [[buffer(2)]],
+    device const half *k0 [[buffer(3)]],
+    device const half *k1 [[buffer(4)]],
+    device const half *k2 [[buffer(5)]],
+    device const half *k3 [[buffer(6)]],
+    device const half *k4 [[buffer(7)]],
+    device const half *k5 [[buffer(8)]],
+    device const half *k6 [[buffer(9)]],
+    device const half *k7 [[buffer(10)]],
+    device const half *v0 [[buffer(11)]],
+    device const half *v1 [[buffer(12)]],
+    device const half *v2 [[buffer(13)]],
+    device const half *v3 [[buffer(14)]],
+    device const half *v4 [[buffer(15)]],
+    device const half *v5 [[buffer(16)]],
+    device const half *v6 [[buffer(17)]],
+    device const half *v7 [[buffer(18)]],
+    device float *out [[buffer(19)]],
+    constant AttnBatchParams &p [[buffer(20)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint PER_LANE = D / 32;
+  const uint split = group.x;
+  const uint head = group.y;
+  const uint b = group.z;
+  if (b >= p.batch || split >= p.splits[b]) { return; }
+
+  threadgroup float tg_max[SG];
+  threadgroup float tg_sum[SG];
+  threadgroup float tg_acc[SG][D];
+
+  device const half *k =
+      b == 0u ? k0 : (b == 1u ? k1 : (b == 2u ? k2 : (b == 3u ? k3 :
+      (b == 4u ? k4 : (b == 5u ? k5 : (b == 6u ? k6 : k7))))));
+  device const half *v =
+      b == 0u ? v0 : (b == 1u ? v1 : (b == 2u ? v2 : (b == 3u ? v3 :
+      (b == 4u ? v4 : (b == 5u ? v5 : (b == 6u ? v6 : v7))))));
+
+  const uint kv_head = head / (p.heads / p.kv_heads);
+  const ulong kv_off = ulong(kv_head) * p.kv_head_stride[b];
+  device const half *kh = k + kv_off;
+  device const half *vh = v + kv_off;
+  device const float *row = queries + (ulong(b) * p.heads + head) * D;
+  device const float *table = bias + (ulong(b) * p.heads + head) * (p.extent + 2u);
+
+  const int query = p.first_query[b];
+  const int fkey = p.first_key[b];
+  const uint begin = split * p.chunk[b];
+  const uint end = min(p.keys[b], begin + p.chunk[b]);
+  float running_max = NEG_LARGE;
+  float running_sum = 0.0f;
+
+  if (D == 128) {
+    const float4 q4 = *(device const float4 *)(row + lane * 4u);
+    float4 a4 = float4(0.0f);
+    for (uint s = begin + sg; s < end; s += SG) {
+      const int distance = query - (fkey + int(s));
+      if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
+      const float4 k4 = float4(*(device const half4 *)(kh + s * 128u + lane * 4u));
+      const float dot_val = simd_sum(dot(q4, k4));
+      const float bval = distance < int(p.extent) ? table[uint(distance)] : 0.0f;
+      const float score = dot_val + bval;
+      const float next_max = max(running_max, score);
+      const float correction = exp(running_max - next_max);
+      const float weight = exp(score - next_max);
+      running_sum = running_sum * correction + weight;
+      const float4 v4 = float4(*(device const half4 *)(vh + s * 128u + lane * 4u));
+      a4 = a4 * correction + weight * v4;
+      running_max = next_max;
+    }
+    if (lane == 0u) { tg_max[sg] = running_max; tg_sum[sg] = running_sum; }
+    tg_acc[sg][lane * 4u + 0u] = a4.x;
+    tg_acc[sg][lane * 4u + 1u] = a4.y;
+    tg_acc[sg][lane * 4u + 2u] = a4.z;
+    tg_acc[sg][lane * 4u + 3u] = a4.w;
+  } else {
+    float q[PER_LANE];
+    float acc[PER_LANE];
+    for (uint i = 0u; i < PER_LANE; ++i) { q[i] = row[lane + 32u * i]; acc[i] = 0.0f; }
+    for (uint s = begin + sg; s < end; s += SG) {
+      const int distance = query - (fkey + int(s));
+      if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
+      float dot_val = 0.0f;
+      for (uint i = 0u; i < PER_LANE; ++i) { dot_val += q[i] * float(kh[s * D + lane + 32u * i]); }
+      dot_val = simd_sum(dot_val);
+      const float bval = distance < int(p.extent) ? table[uint(distance)] : 0.0f;
+      const float score = dot_val + bval;
+      const float next_max = max(running_max, score);
+      const float correction = exp(running_max - next_max);
+      const float weight = exp(score - next_max);
+      running_sum = running_sum * correction + weight;
+      for (uint i = 0u; i < PER_LANE; ++i) {
+        acc[i] = acc[i] * correction + weight * float(vh[s * D + lane + 32u * i]);
+      }
+      running_max = next_max;
+    }
+    if (lane == 0u) { tg_max[sg] = running_max; tg_sum[sg] = running_sum; }
+    for (uint i = 0u; i < PER_LANE; ++i) { tg_acc[sg][lane + 32u * i] = acc[i]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float split_max = NEG_LARGE;
+    for (uint g = 0u; g < SG; ++g) { split_max = max(split_max, tg_max[g]); }
+    float scale[SG];
+    float split_sum = 0.0f;
+    for (uint g = 0u; g < SG; ++g) {
+      scale[g] = exp(tg_max[g] - split_max);
+      split_sum += tg_sum[g] * scale[g];
+    }
+    if (p.finalize != 0u) {
+      const float sink = table[p.extent + 1u];
+      const float total_max = max(sink, split_max);
+      const float kept = exp(split_max - total_max);
+      const float total = exp(sink - total_max) + split_sum * kept;
+      const ulong out_base = (ulong(b) * p.heads + head) * D;
+      const ulong gate_base = ulong(b) * p.gate_stride + head * D;
+      for (uint i = 0u; i < PER_LANE; ++i) {
+        float value = 0.0f;
+        for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
+        value = value * kept / total;
+        value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
+        out[out_base + lane + 32u * i] = value;
+      }
+      return;
+    }
+    device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 2u);
+    if (lane == 0u) { o[0] = split_max; o[1] = split_sum; }
+    for (uint i = 0u; i < PER_LANE; ++i) {
+      float value = 0.0f;
+      for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
+      o[2u + lane + 32u * i] = value;
+    }
+  }
+}
+
+// GQA=3 batched single-query decode attention for head_dim=128: one threadgroup
+// per (split, kv_head, batch_lane) streams each F16 K/V row ONCE across all 3
+// query heads (3x fewer KV cache DRAM reads than per-head attention).
+template <uint SG = 8>
+kernel void inkling_attention_batch_partial_gqa3_128(
+    device const float *queries [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device const float *gate [[buffer(2)]],
+    device const half *k0 [[buffer(3)]],
+    device const half *k1 [[buffer(4)]],
+    device const half *k2 [[buffer(5)]],
+    device const half *k3 [[buffer(6)]],
+    device const half *k4 [[buffer(7)]],
+    device const half *k5 [[buffer(8)]],
+    device const half *k6 [[buffer(9)]],
+    device const half *k7 [[buffer(10)]],
+    device const half *v0 [[buffer(11)]],
+    device const half *v1 [[buffer(12)]],
+    device const half *v2 [[buffer(13)]],
+    device const half *v3 [[buffer(14)]],
+    device const half *v4 [[buffer(15)]],
+    device const half *v5 [[buffer(16)]],
+    device const half *v6 [[buffer(17)]],
+    device const half *v7 [[buffer(18)]],
+    device float *out [[buffer(19)]],
+    constant AttnBatchParams &p [[buffer(20)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128;
+  constexpr uint GQA = 3;
+  const uint split = group.x;
+  const uint kv_head = group.y;
+  const uint b = group.z;
+  if (b >= p.batch || split >= p.splits[b]) { return; }
+
+  threadgroup float tg_max[SG][GQA];
+  threadgroup float tg_sum[SG][GQA];
+  threadgroup float tg_acc[SG][GQA][D];
+
+  device const half *k =
+      b == 0u ? k0 : (b == 1u ? k1 : (b == 2u ? k2 : (b == 3u ? k3 :
+      (b == 4u ? k4 : (b == 5u ? k5 : (b == 6u ? k6 : k7))))));
+  device const half *v =
+      b == 0u ? v0 : (b == 1u ? v1 : (b == 2u ? v2 : (b == 3u ? v3 :
+      (b == 4u ? v4 : (b == 5u ? v5 : (b == 6u ? v6 : v7))))));
+
+  const uint h0 = kv_head * GQA;
+  const ulong kv_off = ulong(kv_head) * p.kv_head_stride[b];
+  device const half *kh = k + kv_off;
+  device const half *vh = v + kv_off;
+
+  float4 q[GQA];
+  float4 acc[GQA];
+  float rmax[GQA];
+  float rsum[GQA];
+  device const float *tables[GQA];
+  #pragma unroll
+  for (uint g = 0u; g < GQA; ++g) {
+    device const float *row = queries + (ulong(b) * p.heads + (h0 + g)) * D;
+    q[g] = *(device const float4 *)(row + lane * 4u);
+    acc[g] = float4(0.0f);
+    rmax[g] = NEG_LARGE;
+    rsum[g] = 0.0f;
+    tables[g] = bias + (ulong(b) * p.heads + (h0 + g)) * (p.extent + 2u);
+  }
+
+  const int query = p.first_query[b];
+  const int fkey = p.first_key[b];
+  const uint begin = split * p.chunk[b];
+  const uint end = min(p.keys[b], begin + p.chunk[b]);
+  for (uint s = begin + sg; s < end; s += SG) {
+    const int distance = query - (fkey + int(s));
+    if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
+    const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4u));
+    const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4u));
+    const bool in_extent = distance < int(p.extent);
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+      const float dot_val = simd_sum(dot(q[g], kv));
+      const float bval = in_extent ? tables[g][uint(distance)] : 0.0f;
+      const float score = dot_val + bval;
+      const float next_max = max(rmax[g], score);
+      const float corr = exp(rmax[g] - next_max);
+      const float w = exp(score - next_max);
+      rsum[g] = rsum[g] * corr + w;
+      acc[g] = acc[g] * corr + w * vv;
+      rmax[g] = next_max;
+    }
+  }
+
+  #pragma unroll
+  for (uint g = 0u; g < GQA; ++g) {
+    if (lane == 0u) {
+      tg_max[sg][g] = rmax[g];
+      tg_sum[sg][g] = rsum[g];
+    }
+    tg_acc[sg][g][lane * 4u + 0u] = acc[g].x;
+    tg_acc[sg][g][lane * 4u + 1u] = acc[g].y;
+    tg_acc[sg][g][lane * 4u + 2u] = acc[g].z;
+    tg_acc[sg][g][lane * 4u + 3u] = acc[g].w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg < GQA) {
+    const uint g = sg;
+    const uint head = h0 + g;
+    float split_max = NEG_LARGE;
+    #pragma unroll
+    for (uint s_g = 0u; s_g < SG; ++s_g) { split_max = max(split_max, tg_max[s_g][g]); }
+    float sc[SG];
+    float split_sum = 0.0f;
+    #pragma unroll
+    for (uint s_g = 0u; s_g < SG; ++s_g) {
+      sc[s_g] = exp(tg_max[s_g][g] - split_max);
+      split_sum += tg_sum[s_g][g] * sc[s_g];
+    }
+    if (p.finalize != 0u) {
+      const float sink = tables[g][p.extent + 1u];
+      const float total_max = max(sink, split_max);
+      const float kept = exp(split_max - total_max);
+      const float total = exp(sink - total_max) + split_sum * kept;
+      const ulong out_base = (ulong(b) * p.heads + head) * D;
+      const ulong gate_base = ulong(b) * p.gate_stride + head * D;
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        float value = 0.0f;
+        #pragma unroll
+        for (uint s_g = 0u; s_g < SG; ++s_g) { value += tg_acc[s_g][g][lane + 32u * i] * sc[s_g]; }
+        value = value * kept / total;
+        value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
+        out[out_base + lane + 32u * i] = value;
+      }
+      return;
+    }
+    device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 2u);
+    if (lane == 0u) { o[0] = split_max; o[1] = split_sum; }
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      float value = 0.0f;
+      #pragma unroll
+      for (uint s_g = 0u; s_g < SG; ++s_g) { value += tg_acc[s_g][g][lane + 32u * i] * sc[s_g]; }
+      o[2u + lane + 32u * i] = value;
+    }
+  }
+}
+
+template [[host_name("inkling_attention_batch_partial_gqa3_128")]] kernel decltype(inkling_attention_batch_partial_gqa3_128<8>) inkling_attention_batch_partial_gqa3_128<8>;
+
+template [[host_name("inkling_attention_batch_partial_64")]] kernel decltype(inkling_attention_batch_partial<64, 8>) inkling_attention_batch_partial<64, 8>;
+template [[host_name("inkling_attention_batch_partial_128")]] kernel decltype(inkling_attention_batch_partial<128, 8>) inkling_attention_batch_partial<128, 8>;
+template [[host_name("inkling_attention_batch_partial_256")]] kernel decltype(inkling_attention_batch_partial<256, 8>) inkling_attention_batch_partial<256, 8>;
+
+template <uint D>
+kernel void inkling_attention_batch_combine(
+    device const float *bias [[buffer(0)]],
+    device const float *partial [[buffer(1)]],
+    device const float *gate [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant AttnBatchParams &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint PER_LANE = D / 32;
+  const uint head = group.x;
+  const uint b = group.y;
+  if (b >= p.batch) { return; }
+  const uint stride = D + 2u;
+  const uint nsplits = p.splits[b];
+  const float sink = bias[(ulong(b) * p.heads + head) * (p.extent + 2u) + p.extent + 1u];
+  device const float *parts = partial + (ulong(b) * p.heads + head) * p.max_splits * stride;
+  float total_max = sink;
+  for (uint s = 0u; s < nsplits; ++s) { total_max = max(total_max, parts[s * stride]); }
+  float total = exp(sink - total_max);
+  float acc[PER_LANE];
+  for (uint i = 0u; i < PER_LANE; ++i) { acc[i] = 0.0f; }
+  for (uint s = 0u; s < nsplits; ++s) {
+    const float sc = exp(parts[s * stride] - total_max);
+    total += parts[s * stride + 1u] * sc;
+    for (uint i = 0u; i < PER_LANE; ++i) { acc[i] += parts[s * stride + 2u + lane + 32u * i] * sc; }
+  }
+  const ulong out_base = (ulong(b) * p.heads + head) * D;
+  const ulong gate_base = ulong(b) * p.gate_stride + head * D;
+  for (uint i = 0u; i < PER_LANE; ++i) {
+    float value = acc[i] / total;
+    value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
+    out[out_base + lane + 32u * i] = value;
+  }
+}
+
+template [[host_name("inkling_attention_batch_combine_64")]] kernel decltype(inkling_attention_batch_combine<64>) inkling_attention_batch_combine<64>;
+template [[host_name("inkling_attention_batch_combine_128")]] kernel decltype(inkling_attention_batch_combine<128>) inkling_attention_batch_combine<128>;
+template [[host_name("inkling_attention_batch_combine_256")]] kernel decltype(inkling_attention_batch_combine<256>) inkling_attention_batch_combine<256>;
 
 // ---- Single-pass kernels: one dispatch for a run of per-visit steps ----
 
@@ -1731,6 +2084,202 @@ kernel void inkling_qkv_prep_1(
 template [[host_name("inkling_qkv_prep_1_16")]] kernel decltype(inkling_qkv_prep_1<16>) inkling_qkv_prep_1<16>;
 template [[host_name("inkling_qkv_prep_1_32")]] kernel decltype(inkling_qkv_prep_1<32>) inkling_qkv_prep_1<32>;
 
+struct QueryPrepBatchParams {
+  uint batch;
+  uint heads;
+  uint dim;
+  uint rel;
+  uint extent;
+  uint qs_stride;
+  uint q_offset;
+  uint rel_offset;
+  uint sink_offset;
+  float q_clip;
+  float rel_clip;
+  float q_post;
+  uint bias_slices;
+  uint pad;
+  uint first_pos[8];
+  float token_scale[8];
+};
+
+// Batched query + relative-bias prep for up to 8 independent lanes with
+// divergent positions, reading strided query_side directly in one launch.
+template <uint R>
+kernel void inkling_query_prep_batch(
+    device const float *qs [[buffer(0)]],
+    device const float *q_scale [[buffer(1)]],
+    device const float *rel_scale [[buffer(2)]],
+    device const float *basis [[buffer(3)]],
+    device float *q_out [[buffer(4)]],
+    device float *bias [[buffer(5)]],
+    constant QueryPrepBatchParams &p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 threads [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint b = group.y;
+  if (b >= p.batch) { return; }
+  threadgroup float rel_tg[R];
+  const uint head = group.x / p.bias_slices;
+  const uint slice = group.x % p.bias_slices;
+  device const float *qs_row = qs + ulong(b) * p.qs_stride;
+  device float *q_dst = q_out + (ulong(b) * p.heads + head) * p.dim;
+  device float *b_dst = bias + (ulong(b) * p.heads + head) * (p.extent + 2u);
+  const float ts = p.token_scale[b];
+  if (sg == 0u) {
+    float r = 0.0f;
+    if (lane < p.rel) {
+      r = qs_row[p.rel_offset + head * p.rel + lane] * rel_scale[head * p.rel + lane];
+    }
+    const float norm = sqrt(simd_sum(r * r));
+    if (lane < R) {
+      rel_tg[lane] = r * min(p.rel_clip / (norm + 1.0e-6f), 1.0f) * ts;
+    }
+  } else if (sg == 1u && slice == 0u) {
+    float sumsq = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+      const float v = qs_row[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+      sumsq += v * v;
+    }
+    const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+    for (uint d = lane; d < p.dim; d += 32u) {
+      const float v = qs_row[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+      q_dst[d] = v * factor;
+    }
+    if (lane == 0u) {
+      b_dst[p.extent + 1u] = qs_row[p.sink_offset + head];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint e = slice * threads.x + tid;
+  if (e <= min(p.extent, p.first_pos[b])) {
+    const uint bstride = p.extent + 1u;
+    float a = 0.0f;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) {
+      if (r < p.rel) { a += rel_tg[r] * basis[r * bstride + e]; }
+    }
+    b_dst[e] = a;
+  }
+}
+
+template [[host_name("inkling_query_prep_batch_16")]] kernel decltype(inkling_query_prep_batch<16>) inkling_query_prep_batch<16>;
+template [[host_name("inkling_query_prep_batch_32")]] kernel decltype(inkling_query_prep_batch<32>) inkling_query_prep_batch<32>;
+
+struct KvPrepBatchParams {
+  uint batch;
+  uint kv_heads;
+  uint dim;
+  uint width;
+  uint k_stride;
+  uint v_stride;
+  uint kt_stride;
+  uint vt_stride;
+  float kv_scale;
+  float kv_clip;
+  float kv_eps;
+  uint has_taps;
+  uint past_mask;
+  uint capacity[4];
+  uint cache_row[4];
+};
+
+// Batched KV short-conv + clip/RMS-norm + F16 cache write for up to 4 independent
+// lanes per launch, reading strided k_lin/v_lin/taps directly with zero copies.
+kernel void inkling_kv_prep_batch(
+    device const float *k_in [[buffer(0)]],
+    device const float *v_in [[buffer(1)]],
+    device const float *k_weight [[buffer(2)]],
+    device const float *v_weight [[buffer(3)]],
+    device const float *k_taps [[buffer(4)]],
+    device const float *v_taps [[buffer(5)]],
+    device const float *kp0 [[buffer(6)]],
+    device const float *kp1 [[buffer(7)]],
+    device const float *kp2 [[buffer(8)]],
+    device const float *kp3 [[buffer(9)]],
+    device const float *vp0 [[buffer(10)]],
+    device const float *vp1 [[buffer(11)]],
+    device const float *vp2 [[buffer(12)]],
+    device const float *vp3 [[buffer(13)]],
+    device float *st0 [[buffer(14)]],
+    device float *st1 [[buffer(15)]],
+    device float *st2 [[buffer(16)]],
+    device float *st3 [[buffer(17)]],
+    device half *kc0 [[buffer(18)]],
+    device half *kc1 [[buffer(19)]],
+    device half *kc2 [[buffer(20)]],
+    device half *kc3 [[buffer(21)]],
+    device half *vc0 [[buffer(22)]],
+    device half *vc1 [[buffer(23)]],
+    device half *vc2 [[buffer(24)]],
+    device half *vc3 [[buffer(25)]],
+    constant KvPrepBatchParams &p [[buffer(26)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint b = group.y;
+  if (b >= p.batch) { return; }
+  const uint which = group.x >= p.kv_heads ? 1u : 0u;
+  const uint kv_head = which != 0u ? (group.x - p.kv_heads) : group.x;
+  const bool is_v = which == 1u;
+  const uint channels = p.kv_heads * p.dim;
+  const uint history = p.width - 1u;
+  const bool has_past = ((p.past_mask >> b) & 1u) != 0u;
+
+  device const float *x = is_v ? (v_in + ulong(b) * p.v_stride) : (k_in + ulong(b) * p.k_stride);
+  device const float *weight = is_v ? v_weight : k_weight;
+  device const float *taps = is_v ? (v_taps + ulong(b) * p.vt_stride) : (k_taps + ulong(b) * p.kt_stride);
+  device const float *past = is_v
+      ? (b == 0u ? vp0 : (b == 1u ? vp1 : (b == 2u ? vp2 : vp3)))
+      : (b == 0u ? kp0 : (b == 1u ? kp1 : (b == 2u ? kp2 : kp3)));
+  device float *kv_state = b == 0u ? st0 : (b == 1u ? st1 : (b == 2u ? st2 : st3));
+  device half *cache = is_v
+      ? (b == 0u ? vc0 : (b == 1u ? vc1 : (b == 2u ? vc2 : vc3)))
+      : (b == 0u ? kc0 : (b == 1u ? kc1 : (b == 2u ? kc2 : kc3)));
+
+  threadgroup float partial[32];
+  float acc = 0.0f;
+  if (tid < p.dim) {
+    const uint c = kv_head * p.dim + tid;
+    const float curr = x[c];
+    for (uint r = 0u; r < history; ++r) {
+      const float sv = (r + 1u < history)
+          ? (has_past ? past[(r + 1u) * channels + c] : 0.0f)
+          : curr;
+      kv_state[(which * history + r) * channels + c] = sv;
+    }
+    acc = curr;
+    for (uint j = 0u; j < history; ++j) {
+      const float h = has_past ? past[j * channels + c] : 0.0f;
+      acc += weight[c * p.width + j] * h;
+    }
+    acc += weight[c * p.width + history] * curr;
+    if (p.has_taps != 0u) {
+      device const float *trow = taps + kv_head * p.width;
+      acc += trow[0] * curr;
+      for (uint lag = 1u; lag < p.width; ++lag) {
+        const float h = has_past ? past[(history - lag) * channels + c] : 0.0f;
+        acc += trow[lag] * h;
+      }
+    }
+    acc *= p.kv_scale;
+  }
+  const float sumsq = simd_sum(acc * acc);
+  if (lane == 0u) { partial[sg] = sumsq; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  const uint used_sg = (p.dim + 31u) / 32u;
+  for (uint g = 0u; g < used_sg; ++g) { total += partial[g]; }
+  const float factor = is_v ? rsqrt(total / float(p.dim) + p.kv_eps)
+                            : min(p.kv_clip / (sqrt(total) + 1.0e-6f), 1.0f);
+  if (tid < p.dim) {
+    cache[(ulong(kv_head) * p.capacity[b] + p.cache_row[b]) * p.dim + tid] = half(acc * factor);
+  }
+}
+
 struct SoftcapParams { uint count; float cap; };
 
 // Single-pass out[i] = cap * tanh(clamp(x[i] / cap, -15, 15)) for logits.
@@ -1856,6 +2405,83 @@ kernel void inkling_post_conv_v4(
     acc += ((device const float4 *)residual)[t * n4 + c4];
   }
   ((device float4 *)out)[t * n4 + c4] = acc;
+}
+
+struct PostConvBatchParams {
+  uint batch;
+  uint channels;
+  uint width;
+  uint routes;
+  float scale;
+  uint flags;     // bit 0: has_routes, bit 1: has_residual
+  uint past_mask; // bit b: lane b has past
+};
+
+// Batched single-step post_conv for up to 8 independent lanes (each with its
+// own conv state), optionally fusing MoE weighted route-sum and/or residual add.
+kernel void inkling_post_conv_batch(
+    device const float *x [[buffer(0)]],
+    device const float *route_weights [[buffer(1)]],
+    device const float *weight [[buffer(2)]],
+    device const float *residual [[buffer(3)]],
+    device const float *p0 [[buffer(4)]],
+    device const float *p1 [[buffer(5)]],
+    device const float *p2 [[buffer(6)]],
+    device const float *p3 [[buffer(7)]],
+    device const float *p4 [[buffer(8)]],
+    device const float *p5 [[buffer(9)]],
+    device const float *p6 [[buffer(10)]],
+    device const float *p7 [[buffer(11)]],
+    device float *out [[buffer(12)]],
+    device float *s0 [[buffer(13)]],
+    device float *s1 [[buffer(14)]],
+    device float *s2 [[buffer(15)]],
+    device float *s3 [[buffer(16)]],
+    device float *s4 [[buffer(17)]],
+    device float *s5 [[buffer(18)]],
+    device float *s6 [[buffer(19)]],
+    device float *s7 [[buffer(20)]],
+    constant PostConvBatchParams &p [[buffer(21)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint c = gid.x;
+  const uint lane = gid.y;
+  if (c >= p.channels || lane >= p.batch) { return; }
+  device const float *past =
+      lane == 0u ? p0 : (lane == 1u ? p1 : (lane == 2u ? p2 : (lane == 3u ? p3 :
+      (lane == 4u ? p4 : (lane == 5u ? p5 : (lane == 6u ? p6 : p7))))));
+  device float *state =
+      lane == 0u ? s0 : (lane == 1u ? s1 : (lane == 2u ? s2 : (lane == 3u ? s3 :
+      (lane == 4u ? s4 : (lane == 5u ? s5 : (lane == 6u ? s6 : s7))))));
+  float current;
+  if ((p.flags & 1u) == 0u) {
+    current = x[ulong(lane) * p.channels + c];
+  } else {
+    float sum = 0.0f;
+    const uint base = lane * p.routes;
+    for (uint k = 0u; k < p.routes; ++k) {
+      sum += route_weights[base + k] * x[ulong(base + k) * p.channels + c];
+    }
+    current = sum;
+  }
+  const uint history = p.width - 1u;
+  const bool has_past = ((p.past_mask >> lane) & 1u) != 0u;
+  for (uint r = 0u; r < history; ++r) {
+    const float sv = (r + 1u < history)
+        ? (has_past ? past[(r + 1u) * p.channels + c] : 0.0f)
+        : current;
+    state[r * p.channels + c] = sv;
+  }
+  float acc = current;
+  for (uint j = 0u; j < history; ++j) {
+    const float h = has_past ? past[j * p.channels + c] : 0.0f;
+    acc += weight[c * p.width + j] * h;
+  }
+  acc += weight[c * p.width + history] * current;
+  acc *= p.scale;
+  if ((p.flags & 2u) != 0u) {
+    acc += residual[ulong(lane) * p.channels + c];
+  }
+  out[ulong(lane) * p.channels + c] = acc;
 }
 
 struct ConvRollbackParams {
@@ -2169,7 +2795,35 @@ kernel void inkling_bf16_matvec_rows(
       sums[r][t] = 0.0f;
     }
   }
-  if ((p.in_dim & 255u) == 0u) {
+  if (T >= 5u && (p.in_dim & 255u) == 0u) {
+    // Stream x[t] from L1 after loading each row's BF16 weights once so
+    // T=5..8 keeps register pressure low (~40 regs/thread vs ~96 with xv0[T]/xv1[T]).
+    for (uint i = lane * 8; i < p.in_dim; i += 256) {
+      float4 wv0[R], wv1[R];
+      #pragma unroll
+      for (uint r = 0; r < R; ++r) {
+        const uint o = first + r;
+        if (o < p.out_dim) {
+          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
+          wv0[r] = float4(*(device const bfloat4 *)wo);
+          wv1[r] = float4(*(device const bfloat4 *)(wo + 4));
+        } else {
+          wv0[r] = float4(0.0f);
+          wv1[r] = float4(0.0f);
+        }
+      }
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        device const float *xt = x + ulong(t) * p.in_dim + i;
+        const float4 xv0 = *(device const float4 *)xt;
+        const float4 xv1 = *(device const float4 *)(xt + 4);
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+          sums[r][t] += dot(wv0[r], xv0) + dot(wv1[r], xv1);
+        }
+      }
+    }
+  } else if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8; i < p.in_dim; i += 256) {
       float4 xv0[T], xv1[T];
       #pragma unroll
@@ -2534,8 +3188,8 @@ kernel void inkling_q4_0_matvec_post_conv_1(
 }
 
 // Single-token fused BF16 out_proj + static post_conv + optional residual.
-// 2 rows/simdgroup * 2 simdgroups = 4 rows/TG (576 TGs on out_dim=2304 for full
-// 40-core saturation) with hoisted row pointers and 16-weight unroll on in_dim%512==0.
+// 4 rows/simdgroup * 2 simdgroups = 8 rows/TG (matching bf16_matvec_1..4's 16B/lane
+// coalesced streaming with 4 concurrent row streams per simdgroup).
 kernel void inkling_bf16_matvec_post_conv_1(
     device const bfloat *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -2548,63 +3202,41 @@ kernel void inkling_bf16_matvec_post_conv_1(
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr uint R = 2;
+  constexpr uint R = 4;
   constexpr uint NSG = 2;
   const uint first = (group.x * NSG + simd) * R;
-  device const bfloat *w0 = first < p.out_dim ? w + ulong(first) * p.in_dim : w;
-  device const bfloat *w1 = first + 1u < p.out_dim ? w + ulong(first + 1u) * p.in_dim : w;
-  float s0 = 0.0f;
-  float s1 = 0.0f;
-  if ((p.in_dim & 511u) == 0u) {
-    for (uint i = lane * 16u; i < p.in_dim; i += 512u) {
-      device const float4 *x4 = (device const float4 *)(x + i);
-      const float4 xv0 = x4[0];
-      const float4 xv1 = x4[1];
-      const float4 xv2 = x4[2];
-      const float4 xv3 = x4[3];
-      if (first < p.out_dim) {
-        device const bfloat4 *b0 = (device const bfloat4 *)(w0 + i);
-        s0 += dot(float4(b0[0]), xv0) + dot(float4(b0[1]), xv1)
-            + dot(float4(b0[2]), xv2) + dot(float4(b0[3]), xv3);
-      }
-      if (first + 1u < p.out_dim) {
-        device const bfloat4 *b1 = (device const bfloat4 *)(w1 + i);
-        s1 += dot(float4(b1[0]), xv0) + dot(float4(b1[1]), xv1)
-            + dot(float4(b1[2]), xv2) + dot(float4(b1[3]), xv3);
-      }
-    }
-  } else if ((p.in_dim & 255u) == 0u) {
+  float sums[R] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
       const float4 xv0 = *(device const float4 *)(x + i);
-      const float4 xv1 = *(device const float4 *)(x + i + 4);
-      if (first < p.out_dim) {
-        device const bfloat4 *b0 = (device const bfloat4 *)(w0 + i);
-        s0 += dot(float4(b0[0]), xv0) + dot(float4(b0[1]), xv1);
-      }
-      if (first + 1u < p.out_dim) {
-        device const bfloat4 *b1 = (device const bfloat4 *)(w1 + i);
-        s1 += dot(float4(b1[0]), xv0) + dot(float4(b1[1]), xv1);
+      const float4 xv1 = *(device const float4 *)(x + i + 4u);
+      #pragma unroll
+      for (uint r = 0u; r < R; ++r) {
+        const uint o = first + r;
+        if (o < p.out_dim) {
+          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
+          sums[r] += dot(float4(*(device const bfloat4 *)wo), xv0)
+                   + dot(float4(*(device const bfloat4 *)(wo + 4u)), xv1);
+        }
       }
     }
   } else {
     for (uint i = lane * 4u; i < p.in_dim; i += 128u) {
       const float4 xv = *(device const float4 *)(x + i);
-      if (first < p.out_dim) {
-        s0 += dot(float4(*(device const bfloat4 *)(w0 + i)), xv);
-      }
-      if (first + 1u < p.out_dim) {
-        s1 += dot(float4(*(device const bfloat4 *)(w1 + i)), xv);
+      #pragma unroll
+      for (uint r = 0u; r < R; ++r) {
+        const uint o = first + r;
+        if (o < p.out_dim) {
+          sums[r] += dot(float4(*(device const bfloat4 *)(w + ulong(o) * p.in_dim + i)), xv);
+        }
       }
     }
   }
-  const float t0 = simd_sum(s0);
-  const float t1 = simd_sum(s1);
-  if (lane == 0u) {
-    if (first < p.out_dim) {
-      apply_post_conv_1(first, t0, past, conv_weight, residual, out, state, p);
-    }
-    if (first + 1u < p.out_dim) {
-      apply_post_conv_1(first + 1u, t1, past, conv_weight, residual, out, state, p);
+  #pragma unroll
+  for (uint r = 0u; r < R; ++r) {
+    const float t = simd_sum(sums[r]);
+    if (lane == 0u && first + r < p.out_dim) {
+      apply_post_conv_1(first + r, t, past, conv_weight, residual, out, state, p);
     }
   }
 }
@@ -2783,6 +3415,252 @@ kernel void inkling_q8_0_matvec_post_conv_1(
     }
   }
 }
+
+// Hardware 8x8 simdgroup MMA BF16 matvec for T=5..8 rows (in_dim % 64 == 0):
+// 1 simdgroup (32 threads) per 8 output rows => ZERO threadgroup_barriers
+// (1-cycle simdgroup_barrier only), 72-half padded stride (zero bank conflicts on
+// transposed simdgroup_load!), 128-byte coalesced bursts on X and W, fused softcap.
+template <uint T>
+inline void bf16_mma_run_8(
+    device const bfloat *w,
+    device const float *x,
+    device float *y,
+    uint in_dim,
+    uint out_dim,
+    uint first,
+    float softcap,
+    ushort lane,
+    threadgroup half (*tg_x)[72],
+    threadgroup half (*tg_w)[72],
+    threadgroup float (*tg_out)[8]) {
+  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint r0 = lane >> 3;
+  const uint r1 = r0 + 4u;
+  const uint c = (lane & 7u) * 8u;
+  const uint o0 = first + r0;
+  const uint o1 = first + r1;
+
+  for (uint k = 0u; k < in_dim; k += 64u) {
+    if (r0 < T) {
+      device const float4 *xp = (device const float4 *)(x + ulong(r0) * in_dim + k + c);
+      *(threadgroup half4 *)&tg_x[r0][c]      = half4(xp[0]);
+      *(threadgroup half4 *)&tg_x[r0][c + 4u] = half4(xp[1]);
+    } else {
+      *(threadgroup half4 *)&tg_x[r0][c]      = half4(0.0h);
+      *(threadgroup half4 *)&tg_x[r0][c + 4u] = half4(0.0h);
+    }
+    if (r1 < T) {
+      device const float4 *xp = (device const float4 *)(x + ulong(r1) * in_dim + k + c);
+      *(threadgroup half4 *)&tg_x[r1][c]      = half4(xp[0]);
+      *(threadgroup half4 *)&tg_x[r1][c + 4u] = half4(xp[1]);
+    } else {
+      *(threadgroup half4 *)&tg_x[r1][c]      = half4(0.0h);
+      *(threadgroup half4 *)&tg_x[r1][c + 4u] = half4(0.0h);
+    }
+    if (o0 < out_dim) {
+      device const bfloat4 *wp = (device const bfloat4 *)(w + ulong(o0) * in_dim + k + c);
+      *(threadgroup half4 *)&tg_w[r0][c]      = half4(float4(wp[0]));
+      *(threadgroup half4 *)&tg_w[r0][c + 4u] = half4(float4(wp[1]));
+    } else {
+      *(threadgroup half4 *)&tg_w[r0][c]      = half4(0.0h);
+      *(threadgroup half4 *)&tg_w[r0][c + 4u] = half4(0.0h);
+    }
+    if (o1 < out_dim) {
+      device const bfloat4 *wp = (device const bfloat4 *)(w + ulong(o1) * in_dim + k + c);
+      *(threadgroup half4 *)&tg_w[r1][c]      = half4(float4(wp[0]));
+      *(threadgroup half4 *)&tg_w[r1][c + 4u] = half4(float4(wp[1]));
+    } else {
+      *(threadgroup half4 *)&tg_w[r1][c]      = half4(0.0h);
+      *(threadgroup half4 *)&tg_w[r1][c + 4u] = half4(0.0h);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint kk = 0u; kk < 64u; kk += 8u) {
+      simdgroup_half8x8 mx, mw;
+      simdgroup_load(mx, &tg_x[0][kk], 72u, ulong2(0, 0), false);
+      simdgroup_load(mw, &tg_w[0][kk], 72u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc, mx, mw, acc);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc, &tg_out[0][0], 8u);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = lane; idx < T * 8u; idx += 32u) {
+    const uint t = idx >> 3;
+    const uint r = idx & 7u;
+    const uint o = first + r;
+    if (o < out_dim) {
+      float v = tg_out[t][r];
+      if (softcap > 0.0f) {
+        v = softcap * tanh(clamp(v / softcap, -15.0f, 15.0f));
+      }
+      y[ulong(t) * out_dim + o] = v;
+    }
+  }
+}
+
+template <uint T>
+kernel void inkling_bf16_mma_rows(
+    device const bfloat *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant Bf16MvParams &p [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup half tg_x[8][72];
+  threadgroup half tg_w[8][72];
+  threadgroup float tg_out[8][8];
+  bf16_mma_run_8<T>(w, x, y, p.in_dim, p.out_dim, group.x * 8u, p.softcap, lane, tg_x, tg_w, tg_out);
+}
+
+template <uint T>
+kernel void inkling_bf16_mma_many(
+    device const bfloat *w0 [[buffer(0)]],
+    device const float *x0 [[buffer(1)]],
+    device const bfloat *w1 [[buffer(2)]],
+    device const float *x1 [[buffer(3)]],
+    device const bfloat *w2 [[buffer(4)]],
+    device const float *x2 [[buffer(5)]],
+    device const float *unused_sumsq [[buffer(6)]],
+    device float *y0 [[buffer(7)]],
+    device float *y1 [[buffer(8)]],
+    device float *y2 [[buffer(9)]],
+    constant Bf16MvManyParams &p [[buffer(10)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  (void)unused_sumsq;
+  threadgroup half tg_x[8][72];
+  threadgroup half tg_w[8][72];
+  threadgroup float tg_out[8][8];
+  device const bfloat *w;
+  device const float *x;
+  device float *y;
+  uint out_dim;
+  uint tile;
+  if (group.x < p.tiles0) {
+    w = w0; x = x0; y = y0; out_dim = p.out0; tile = group.x;
+  } else if (group.x < p.tiles01) {
+    w = w1; x = x1; y = y1; out_dim = p.out1; tile = group.x - p.tiles0;
+  } else {
+    w = w2; x = x2; y = y2; out_dim = p.out2; tile = group.x - p.tiles01;
+  }
+  bf16_mma_run_8<T>(w, x, y, p.in_dim, out_dim, tile * 8u, 0.0f, lane, tg_x, tg_w, tg_out);
+}
+
+// Up to three multi-row (T=2..4) BF16 projections in one dispatch.
+template <uint T>
+kernel void inkling_bf16_matvec_many_rows(
+    device const bfloat *w0 [[buffer(0)]],
+    device const float *x0 [[buffer(1)]],
+    device const bfloat *w1 [[buffer(2)]],
+    device const float *x1 [[buffer(3)]],
+    device const bfloat *w2 [[buffer(4)]],
+    device const float *x2 [[buffer(5)]],
+    device const float *unused_sumsq [[buffer(6)]],
+    device float *y0 [[buffer(7)]],
+    device float *y1 [[buffer(8)]],
+    device float *y2 [[buffer(9)]],
+    constant Bf16MvManyParams &p [[buffer(10)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  (void)unused_sumsq;
+  constexpr uint R = 4;
+  constexpr uint NSG = 2;
+  device const bfloat *w;
+  device const float *x;
+  device float *y;
+  uint out_dim;
+  uint tile;
+  if (group.x < p.tiles0) {
+    w = w0; x = x0; y = y0; out_dim = p.out0; tile = group.x;
+  } else if (group.x < p.tiles01) {
+    w = w1; x = x1; y = y1; out_dim = p.out1; tile = group.x - p.tiles0;
+  } else {
+    w = w2; x = x2; y = y2; out_dim = p.out2; tile = group.x - p.tiles01;
+  }
+  const uint first = (tile * NSG + simd) * R;
+  float sums[R][T];
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    #pragma unroll
+    for (uint t = 0; t < T; ++t) {
+      sums[r][t] = 0.0f;
+    }
+  }
+  if ((p.in_dim & 255u) == 0u) {
+    for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
+      float4 xv0[T], xv1[T];
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        device const float *xt = x + ulong(t) * p.in_dim + i;
+        xv0[t] = *(device const float4 *)xt;
+        xv1[t] = *(device const float4 *)(xt + 4u);
+      }
+      #pragma unroll
+      for (uint r = 0; r < R; ++r) {
+        const uint o = first + r;
+        if (o < out_dim) {
+          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
+          const float4 wv0 = float4(*(device const bfloat4 *)wo);
+          const float4 wv1 = float4(*(device const bfloat4 *)(wo + 4u));
+          #pragma unroll
+          for (uint t = 0; t < T; ++t) {
+            sums[r][t] += dot(wv0, xv0[t]) + dot(wv1, xv1[t]);
+          }
+        }
+      }
+    }
+  } else {
+    for (uint i = lane * 4u; i < p.in_dim; i += 128u) {
+      float4 xv[T];
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        xv[t] = *(device const float4 *)(x + ulong(t) * p.in_dim + i);
+      }
+      #pragma unroll
+      for (uint r = 0; r < R; ++r) {
+        const uint o = first + r;
+        if (o < out_dim) {
+          const float4 wv = float4(*(device const bfloat4 *)(w + ulong(o) * p.in_dim + i));
+          #pragma unroll
+          for (uint t = 0; t < T; ++t) {
+            sums[r][t] += dot(wv, xv[t]);
+          }
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    const uint o = first + r;
+    #pragma unroll
+    for (uint t = 0; t < T; ++t) {
+      const float total = simd_sum(sums[r][t]);
+      if (lane == 0 && o < out_dim) {
+        y[ulong(t) * out_dim + o] = total;
+      }
+    }
+  }
+}
+
+typedef decltype(inkling_bf16_mma_rows<5>) inkling_bf16_mma_t;
+template [[host_name("inkling_bf16_mma_5")]] kernel inkling_bf16_mma_t inkling_bf16_mma_rows<5>;
+template [[host_name("inkling_bf16_mma_6")]] kernel inkling_bf16_mma_t inkling_bf16_mma_rows<6>;
+template [[host_name("inkling_bf16_mma_7")]] kernel inkling_bf16_mma_t inkling_bf16_mma_rows<7>;
+template [[host_name("inkling_bf16_mma_8")]] kernel inkling_bf16_mma_t inkling_bf16_mma_rows<8>;
+
+typedef decltype(inkling_bf16_mma_many<5>) inkling_bf16_mma_many_t;
+template [[host_name("inkling_bf16_mma_many_5")]] kernel inkling_bf16_mma_many_t inkling_bf16_mma_many<5>;
+template [[host_name("inkling_bf16_mma_many_6")]] kernel inkling_bf16_mma_many_t inkling_bf16_mma_many<6>;
+template [[host_name("inkling_bf16_mma_many_7")]] kernel inkling_bf16_mma_many_t inkling_bf16_mma_many<7>;
+template [[host_name("inkling_bf16_mma_many_8")]] kernel inkling_bf16_mma_many_t inkling_bf16_mma_many<8>;
+
+typedef decltype(inkling_bf16_matvec_many_rows<2>) inkling_bf16_mv_many_r_t;
+template [[host_name("inkling_bf16_matvec_many_2")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<2>;
+template [[host_name("inkling_bf16_matvec_many_3")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<3>;
+template [[host_name("inkling_bf16_matvec_many_4")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<4>;
 
 typedef decltype(inkling_bf16_matvec_rows<1, 4, 2>) inkling_bf16_mv_t;
 template [[host_name("inkling_bf16_matvec_1")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<1, 4, 2>;
@@ -3669,7 +4547,7 @@ fn message_gates_inner(
             },
         )?
         .reshape((3, tokens, 2 * hidden))?;
-    let use_f16_mv = tokens == 1 && hidden >= 256;
+    let use_f16_mv = (1..=8).contains(&tokens) && hidden >= 256;
     let down_w = if use_f16_mv {
         down_f16.unwrap_or(down)
     } else {
@@ -5143,6 +6021,586 @@ pub(super) fn qkv_prep_1(
 }
 
 #[repr(C)]
+struct QueryPrepBatchParams {
+    batch: u32,
+    heads: u32,
+    dim: u32,
+    rel: u32,
+    extent: u32,
+    qs_stride: u32,
+    q_offset: u32,
+    rel_offset: u32,
+    sink_offset: u32,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+    bias_slices: u32,
+    pad: u32,
+    first_pos: [u32; 8],
+    token_scale: [f32; 8],
+}
+
+#[repr(C)]
+struct KvPrepBatchParams {
+    batch: u32,
+    kv_heads: u32,
+    dim: u32,
+    width: u32,
+    k_stride: u32,
+    v_stride: u32,
+    kt_stride: u32,
+    vt_stride: u32,
+    kv_scale: f32,
+    kv_clip: f32,
+    kv_eps: f32,
+    has_taps: u32,
+    past_mask: u32,
+    capacity: [u32; 4],
+    cache_row: [u32; 4],
+}
+
+#[repr(C)]
+struct AttnBatchParams {
+    batch: u32,
+    heads: u32,
+    kv_heads: u32,
+    extent: u32,
+    window: u32,
+    gate_stride: u32,
+    max_splits: u32,
+    finalize: u32,
+    keys: [u32; 8],
+    kv_head_stride: [u32; 8],
+    first_query: [i32; 8],
+    first_key: [i32; 8],
+    splits: [u32; 8],
+    chunk: [u32; 8],
+}
+
+/// Batched single-step query prep + KV conv/norm/cache-write across `B`
+/// independent lanes, reading strided `query_side`, `k_lin`, `v_lin`, and
+/// `taps` directly in place with zero copies.
+/// Returns `(q [B, heads, dim], bias [B, heads, extent + 2], kv_states Vec<(k, v)>)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn qkv_prep_batch(
+    x: &Tensor,
+    columns: &QuerySide,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    q_scale: &Tensor,
+    rel_scale: &Tensor,
+    token_scales: &[f32],
+    basis: &Tensor,
+    q_clip: f32,
+    rel_clip: f32,
+    q_post: f32,
+    first_positions: &[usize],
+    k_lin: &Tensor,
+    v_lin: &Tensor,
+    pasts: &[Option<(&Tensor, &Tensor)>],
+    k_weight: &Tensor,
+    v_weight: &Tensor,
+    taps: Option<(&Tensor, &Tensor)>,
+    kv_clip: f32,
+    kv_eps: f32,
+    kv_caches: &[(&Tensor, &Tensor, usize)],
+) -> Result<(Tensor, Tensor, Vec<(Tensor, Tensor)>)> {
+    let device = metal_device(x)?;
+    let (batch, width) = x.dims2()?;
+    let (rel, columns_plus) = basis.dims2()?;
+    let extent = columns_plus.saturating_sub(1);
+    let (channels, conv_width) = k_weight.dims2()?;
+    if batch == 0
+        || columns_plus == 0
+        || rel == 0
+        || rel > 32
+        || dim == 0
+        || dim > 256
+        || conv_width < 2
+        || channels != kv_heads * dim
+        || token_scales.len() != batch
+        || first_positions.len() != batch
+        || pasts.len() != batch
+        || kv_caches.len() != batch
+        || k_lin.dims() != [batch, channels]
+        || v_lin.dims() != [batch, channels]
+        || v_weight.dims() != [channels, conv_width]
+        || taps.is_some_and(|(k, v)| {
+            k.dims() != [batch, kv_heads * conv_width] || v.dims() != [batch, kv_heads * conv_width]
+        })
+        || q_scale.dims() != [heads, dim]
+        || rel_scale.dims() != [heads, rel]
+        || columns.q + heads * dim > width
+        || columns.rel + heads * rel > width
+        || columns.sink + heads > width
+    {
+        candle_core::bail!("Inkling 2 qkv_prep_batch geometry differs")
+    }
+    let rows = row_view(x, "query-side batch rows")?;
+    let k_in = row_view(k_lin, "key batch input")?;
+    let v_in = row_view(v_lin, "value batch input")?;
+    let taps_b = taps
+        .map(|(k, v)| {
+            Ok::<_, candle_core::Error>((
+                row_view(k, "key batch taps")?,
+                row_view(v, "value batch taps")?,
+            ))
+        })
+        .transpose()?;
+    let kept = (
+        held(q_scale)?,
+        held(rel_scale)?,
+        held(basis)?,
+        held(k_weight)?,
+        held(v_weight)?,
+    );
+    let q_scale_b = tensor_buffer(&kept.0, "query scale")?;
+    let rel_scale_b = tensor_buffer(&kept.1, "relative scale")?;
+    let basis_b = tensor_buffer(&kept.2, "relative basis")?;
+    let kw_b = tensor_buffer(&kept.3, "key conv weight")?;
+    let vw_b = tensor_buffer(&kept.4, "value conv weight")?;
+
+    let elem_bytes = DType::F32.size_in_bytes();
+    let q_out = new_output(&device, batch * heads * dim, "inkling_query_prep_batch_q")?;
+    let bias_out = new_output(
+        &device,
+        batch * heads * (extent + 2),
+        "inkling_query_prep_batch_bias",
+    )?;
+    let q_kernel = if rel <= 16 {
+        "inkling_query_prep_batch_16"
+    } else {
+        "inkling_query_prep_batch_32"
+    };
+
+    for chunk_start in (0..batch).step_by(8) {
+        let chunk_len = (batch - chunk_start).min(8);
+        let mut first_pos_arr = [0u32; 8];
+        let mut ts_arr = [1.0f32; 8];
+        let mut max_e = 0usize;
+        for i in 0..chunk_len {
+            let e = extent.min(first_positions[chunk_start + i]);
+            max_e = max_e.max(e);
+            first_pos_arr[i] = u32::try_from(e).unwrap_or(u32::MAX);
+            ts_arr[i] = token_scales[chunk_start + i];
+        }
+        let bias_slices = (max_e + 1).div_ceil(256);
+        let params = QueryPrepBatchParams {
+            batch: to_u32(chunk_len, "query batch")?,
+            heads: to_u32(heads, "query heads")?,
+            dim: to_u32(dim, "head width")?,
+            rel: to_u32(rel, "relative width")?,
+            extent: to_u32(extent, "relative extent")?,
+            qs_stride: to_u32(rows.2, "query-side stride")?,
+            q_offset: to_u32(columns.q, "query column")?,
+            rel_offset: to_u32(columns.rel, "relative column")?,
+            sink_offset: to_u32(columns.sink, "sink column")?,
+            q_clip,
+            rel_clip,
+            q_post,
+            bias_slices: to_u32(bias_slices, "bias slices")?,
+            pad: 0,
+            first_pos: first_pos_arr,
+            token_scale: ts_arr,
+        };
+        encode(
+            &device,
+            q_kernel,
+            &[
+                (&rows.0, rows.1 + chunk_start * rows.2 * elem_bytes),
+                (&q_scale_b.0, q_scale_b.1),
+                (&rel_scale_b.0, rel_scale_b.1),
+                (&basis_b.0, basis_b.1),
+            ],
+            &[
+                (&q_out, chunk_start * heads * dim * elem_bytes),
+                (&bias_out, chunk_start * heads * (extent + 2) * elem_bytes),
+            ],
+            &params,
+            (heads * bias_slices, chunk_len, 1),
+            256,
+        )?;
+    }
+
+    let past_held: Vec<Option<(Tensor, Tensor)>> = pasts
+        .iter()
+        .map(|p| {
+            p.map(|(k, v)| Ok::<_, candle_core::Error>((held(k)?, held(v)?)))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    type PastBufPair = ((Buffer, usize), (Buffer, usize));
+    let past_bufs: Vec<Option<PastBufPair>> = past_held
+        .iter()
+        .map(|p| {
+            p.as_ref()
+                .map(|(k, v)| {
+                    if k.dims() != [conv_width - 1, channels]
+                        || v.dims() != [conv_width - 1, channels]
+                    {
+                        candle_core::bail!("Inkling 2 kv_prep_batch past shape differs");
+                    }
+                    Ok::<_, candle_core::Error>((
+                        tensor_buffer(k, "key batch state")?,
+                        tensor_buffer(v, "value batch state")?,
+                    ))
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut cache_bufs = Vec::with_capacity(batch);
+    for &(kc, vc, cache_row) in kv_caches {
+        let (cb, ch, cap, cd) = kc.dims4()?;
+        if cb != 1 || (ch, cd) != (kv_heads, dim) || vc.dims() != kc.dims() || cache_row + 1 > cap {
+            candle_core::bail!("Inkling 2 kv_prep_batch cache geometry differs");
+        }
+        cache_bufs.push((
+            f16_buffer(kc, "key batch cache")?,
+            f16_buffer(vc, "value batch cache")?,
+            cap,
+            cache_row,
+        ));
+    }
+
+    let history = conv_width - 1;
+    let terms = conv_width + if taps_b.is_some() { conv_width } else { 0 };
+    let kv_scale = 1.0 / ((terms + 1) as f32).sqrt();
+    let kv_threads = dim.next_multiple_of(32);
+    let mut kv_states = Vec::with_capacity(batch);
+
+    for chunk_start in (0..batch).step_by(4) {
+        let chunk_len = (batch - chunk_start).min(4);
+        let mut past_mask = 0u32;
+        let mut caps = [1u32; 4];
+        let mut crows = [0u32; 4];
+        let k_chunk_off = k_in.1 + chunk_start * k_in.2 * elem_bytes;
+        let v_chunk_off = v_in.1 + chunk_start * v_in.2 * elem_bytes;
+        let (kt_buf, kt_off, kt_stride, vt_buf, vt_off, vt_stride) = match &taps_b {
+            Some((kt, vt)) => (
+                &kt.0,
+                kt.1 + chunk_start * kt.2 * elem_bytes,
+                kt.2,
+                &vt.0,
+                vt.1 + chunk_start * vt.2 * elem_bytes,
+                vt.2,
+            ),
+            None => (&k_in.0, k_chunk_off, 0, &v_in.0, v_chunk_off, 0),
+        };
+        let mut inputs: Vec<(&Buffer, usize)> = Vec::with_capacity(14);
+        inputs.push((&k_in.0, k_chunk_off));
+        inputs.push((&v_in.0, v_chunk_off));
+        inputs.push((&kw_b.0, kw_b.1));
+        inputs.push((&vw_b.0, vw_b.1));
+        inputs.push((kt_buf, kt_off));
+        inputs.push((vt_buf, vt_off));
+        for i in 0..4 {
+            if i < chunk_len
+                && let Some((kp, _)) = &past_bufs[chunk_start + i]
+            {
+                past_mask |= 1u32 << i;
+                inputs.push((&kp.0, kp.1));
+            } else {
+                inputs.push((&k_in.0, k_chunk_off));
+            }
+        }
+        for i in 0..4 {
+            if i < chunk_len
+                && let Some((_, vp)) = &past_bufs[chunk_start + i]
+            {
+                inputs.push((&vp.0, vp.1));
+            } else {
+                inputs.push((&v_in.0, v_chunk_off));
+            }
+        }
+        let mut st_bufs = Vec::with_capacity(chunk_len);
+        for i in 0..chunk_len {
+            st_bufs.push(new_output(
+                &device,
+                2 * history * channels,
+                "inkling_kv_prep_batch_state",
+            )?);
+            caps[i] = to_u32(cache_bufs[chunk_start + i].2, "cache capacity")?;
+            crows[i] = to_u32(cache_bufs[chunk_start + i].3, "cache row")?;
+        }
+        let mut outputs: Vec<(&Buffer, usize)> = Vec::with_capacity(12);
+        for i in 0..4 {
+            if i < chunk_len {
+                outputs.push((&st_bufs[i], 0));
+            } else {
+                outputs.push((&st_bufs[0], 0));
+            }
+        }
+        for i in 0..4 {
+            let idx = chunk_start + i.min(chunk_len - 1);
+            outputs.push((&cache_bufs[idx].0.0, cache_bufs[idx].0.1));
+        }
+        for i in 0..4 {
+            let idx = chunk_start + i.min(chunk_len - 1);
+            outputs.push((&cache_bufs[idx].1.0, cache_bufs[idx].1.1));
+        }
+        let params = KvPrepBatchParams {
+            batch: to_u32(chunk_len, "kv batch")?,
+            kv_heads: to_u32(kv_heads, "kv heads")?,
+            dim: to_u32(dim, "head width")?,
+            width: to_u32(conv_width, "conv width")?,
+            k_stride: to_u32(k_in.2, "k stride")?,
+            v_stride: to_u32(v_in.2, "v stride")?,
+            kt_stride: to_u32(kt_stride, "k taps stride")?,
+            vt_stride: to_u32(vt_stride, "v taps stride")?,
+            kv_scale,
+            kv_clip,
+            kv_eps,
+            has_taps: u32::from(taps_b.is_some()),
+            past_mask,
+            capacity: caps,
+            cache_row: crows,
+        };
+        encode(
+            &device,
+            "inkling_kv_prep_batch",
+            &inputs,
+            &outputs,
+            &params,
+            (2 * kv_heads, chunk_len, 1),
+            kv_threads,
+        )?;
+        for buf in st_bufs {
+            let st = wrap_output(&device, buf, DType::F32, (2, history, channels));
+            kv_states.push((st.get(0)?, st.get(1)?));
+        }
+    }
+
+    Ok((
+        wrap_output(&device, q_out, DType::F32, (batch, heads, dim)),
+        wrap_output(&device, bias_out, DType::F32, (batch, heads, extent + 2)),
+        kv_states,
+    ))
+}
+
+/// Batched single-query decode attention + fused strided output gate across `B`
+/// independent lanes, returning contiguous `[B, heads * head_dim]` F32.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attention_batch_gated(
+    q: &Tensor,
+    bias: &Tensor,
+    gate: &Tensor,
+    kv_active: &[(&Tensor, &Tensor)],
+    head_dim: usize,
+    extent: usize,
+    window: Option<usize>,
+    first_queries: &[usize],
+) -> Result<Tensor> {
+    let device = metal_device(q)?;
+    let (batch, heads, q_dim) = q.dims3()?;
+    if batch == 0
+        || q_dim != head_dim
+        || !matches!(head_dim, 64 | 128 | 256)
+        || bias.dims() != [batch, heads, extent + 2]
+        || gate.dims() != [batch, heads * head_dim]
+        || kv_active.len() != batch
+        || first_queries.len() != batch
+    {
+        candle_core::bail!("Inkling 2 attention_batch_gated geometry differs")
+    }
+    let q_h = held(q)?;
+    let bias_h = held(bias)?;
+    let q_buf = tensor_buffer(&q_h, "attention batch queries")?;
+    let bias_buf = tensor_buffer(&bias_h, "attention batch bias")?;
+    let gate_view = row_view(gate, "attention batch gate")?;
+
+    let mut kv_heads_opt = None;
+    let mut kv_meta = Vec::with_capacity(batch);
+    for &(k, v) in kv_active {
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        let (candle_core::Storage::Metal(km), candle_core::Storage::Metal(vm)) = (&*ks, &*vs)
+        else {
+            return metal_only();
+        };
+        let (kb, kvh, keys, kd) = kl.shape().dims4()?;
+        let kst = kl.stride();
+        if kb != 1
+            || vl.shape() != kl.shape()
+            || vl.stride() != kst
+            || vl.start_offset() != kl.start_offset()
+            || km.dtype() != DType::F16
+            || vm.dtype() != DType::F16
+            || kd != head_dim
+            || kvh == 0
+            || heads % kvh != 0
+            || kst[3] != 1
+            || kst[2] != head_dim
+            || keys == 0
+        {
+            candle_core::bail!("Inkling 2 attention_batch_gated KV cache geometry differs")
+        }
+        if let Some(prev) = kv_heads_opt {
+            if prev != kvh {
+                candle_core::bail!("Inkling 2 attention_batch_gated kv_heads mismatch")
+            }
+        } else {
+            kv_heads_opt = Some(kvh);
+        }
+        kv_meta.push((
+            km.buffer().clone(),
+            kl.start_offset() * 2,
+            vm.buffer().clone(),
+            vl.start_offset() * 2,
+            keys,
+            kst[1],
+        ));
+    }
+    let kv_heads = kv_heads_opt.unwrap_or(1);
+
+    let use_gqa3 = head_dim == 128 && heads == kv_heads * 3 && batch >= 4;
+    let (partial_name, combine_name, groups_y) = if use_gqa3 {
+        (
+            "inkling_attention_batch_partial_gqa3_128",
+            "inkling_attention_batch_combine_128",
+            kv_heads,
+        )
+    } else {
+        match head_dim {
+            64 => (
+                "inkling_attention_batch_partial_64",
+                "inkling_attention_batch_combine_64",
+                heads,
+            ),
+            128 => (
+                "inkling_attention_batch_partial_128",
+                "inkling_attention_batch_combine_128",
+                heads,
+            ),
+            _ => (
+                "inkling_attention_batch_partial_256",
+                "inkling_attention_batch_combine_256",
+                heads,
+            ),
+        }
+    };
+
+    let elem_bytes = DType::F32.size_in_bytes();
+    let out = new_output(&device, batch * heads * head_dim, "inkling_attn_batch_out")?;
+
+    for chunk_start in (0..batch).step_by(8) {
+        let chunk_len = (batch - chunk_start).min(8);
+        let wanted = (TARGET_THREADGROUPS / (groups_y * chunk_len)).max(1);
+        let mut keys_arr = [0u32; 8];
+        let mut kvh_stride_arr = [0u32; 8];
+        let mut fq_arr = [0i32; 8];
+        let mut fk_arr = [0i32; 8];
+        let mut splits_arr = [1u32; 8];
+        let mut chunk_arr = [1u32; 8];
+        let mut max_splits = 1usize;
+
+        for i in 0..chunk_len {
+            let idx = chunk_start + i;
+            let keys = kv_meta[idx].4;
+            let lane_wanted = wanted.max(keys.div_ceil(1024));
+            let s = if keys <= 1024 && wanted == 1 {
+                1
+            } else {
+                keys.div_ceil(KEYS_PER_SPLIT)
+                    .min(lane_wanted)
+                    .clamp(1, MAX_SPLITS)
+            };
+            let ch = keys.div_ceil(s);
+            let s = keys.div_ceil(ch);
+            max_splits = max_splits.max(s);
+            keys_arr[i] = to_u32(keys, "attention keys")?;
+            kvh_stride_arr[i] = to_u32(kv_meta[idx].5, "attention kv stride")?;
+            let fq = first_queries[idx];
+            let fk = fq + 1 - keys;
+            fq_arr[i] = i32::try_from(fq)
+                .map_err(|_| candle_core::Error::Msg("Inkling 2 position too large".into()))?;
+            fk_arr[i] = i32::try_from(fk)
+                .map_err(|_| candle_core::Error::Msg("Inkling 2 position too large".into()))?;
+            splits_arr[i] = to_u32(s, "attention splits")?;
+            chunk_arr[i] = to_u32(ch, "attention chunk")?;
+        }
+
+        let q_off = q_buf.1 + chunk_start * heads * head_dim * elem_bytes;
+        let b_off = bias_buf.1 + chunk_start * heads * (extent + 2) * elem_bytes;
+        let g_off = gate_view.1 + chunk_start * gate_view.2 * elem_bytes;
+        let out_off = chunk_start * heads * head_dim * elem_bytes;
+
+        let mut inputs: Vec<(&Buffer, usize)> = Vec::with_capacity(19);
+        inputs.push((&q_buf.0, q_off));
+        inputs.push((&bias_buf.0, b_off));
+        inputs.push((&gate_view.0, g_off));
+        for i in 0..8 {
+            let idx = chunk_start + i.min(chunk_len - 1);
+            inputs.push((&kv_meta[idx].0, kv_meta[idx].1));
+        }
+        for i in 0..8 {
+            let idx = chunk_start + i.min(chunk_len - 1);
+            inputs.push((&kv_meta[idx].2, kv_meta[idx].3));
+        }
+
+        let params = AttnBatchParams {
+            batch: to_u32(chunk_len, "attention batch")?,
+            heads: to_u32(heads, "attention heads")?,
+            kv_heads: to_u32(kv_heads, "attention kv heads")?,
+            extent: to_u32(extent, "attention extent")?,
+            window: to_u32(window.unwrap_or(0), "attention window")?,
+            gate_stride: to_u32(gate_view.2, "attention gate stride")?,
+            max_splits: to_u32(max_splits, "attention max splits")?,
+            finalize: u32::from(max_splits == 1),
+            keys: keys_arr,
+            kv_head_stride: kvh_stride_arr,
+            first_query: fq_arr,
+            first_key: fk_arr,
+            splits: splits_arr,
+            chunk: chunk_arr,
+        };
+
+        if max_splits == 1 {
+            encode(
+                &device,
+                partial_name,
+                &inputs,
+                &[(&out, out_off)],
+                &params,
+                (1, groups_y, chunk_len),
+                256,
+            )?;
+        } else {
+            let partial = new_output(
+                &device,
+                chunk_len * heads * max_splits * (head_dim + 2),
+                "inkling_attn_batch_partial",
+            )?;
+            encode(
+                &device,
+                partial_name,
+                &inputs,
+                &[(&partial, 0)],
+                &params,
+                (max_splits, groups_y, chunk_len),
+                256,
+            )?;
+            encode(
+                &device,
+                combine_name,
+                &[(&bias_buf.0, b_off), (&partial, 0), (&gate_view.0, g_off)],
+                &[(&out, out_off)],
+                &params,
+                (heads, chunk_len, 1),
+                32,
+            )?;
+        }
+    }
+
+    Ok(wrap_output(
+        &device,
+        out,
+        DType::F32,
+        (batch, heads * head_dim),
+    ))
+}
+
+#[repr(C)]
 struct SoftcapParams {
     count: u32,
     cap: f32,
@@ -5339,6 +6797,166 @@ fn post_conv_inner(
         wrap_output(&device, out, DType::F32, (tokens, channels)),
         wrap_output(&device, state, DType::F32, (history, channels)),
         raw,
+    ))
+}
+
+#[repr(C)]
+struct PostConvBatchParams {
+    batch: u32,
+    channels: u32,
+    width: u32,
+    routes: u32,
+    scale: f32,
+    flags: u32,
+    past_mask: u32,
+}
+
+/// Batched single-step `post_conv` across `B` independent lanes (each with its
+/// own conv state), fusing optional MoE weighted route-sum (`PostInput::Routes`)
+/// and optional `[B, channels]` residual add in `ceil(B / 8)` Metal launches.
+pub(super) fn post_conv_batch(
+    input: PostInput<'_>,
+    pasts: &[Option<&Tensor>],
+    weight: &Tensor,
+    residual: Option<&Tensor>,
+) -> Result<(Tensor, Vec<Tensor>)> {
+    let (channels, width) = weight.dims2()?;
+    let mut kept = Vec::new();
+    let (device, batch, x, routes, route_weights) = match input {
+        PostInput::Rows(rows) => {
+            let (batch, x_channels) = rows.dims2()?;
+            if x_channels != channels {
+                candle_core::bail!("Inkling 2 post_conv_batch geometry differs")
+            }
+            kept.push(held(rows)?);
+            (
+                metal_device(rows)?,
+                batch,
+                tensor_buffer(&kept[0], "post-conv batch input")?,
+                0,
+                None,
+            )
+        }
+        PostInput::Routes { routed, weights } => {
+            let (batch, routes, routed_channels) = routed.dims3()?;
+            if routed_channels != channels || weights.dims() != [batch, routes] {
+                candle_core::bail!("Inkling 2 routed post_conv_batch geometry differs")
+            }
+            kept.push(held(routed)?);
+            kept.push(held(weights)?);
+            (
+                metal_device(routed)?,
+                batch,
+                tensor_buffer(&kept[0], "routed batch rows")?,
+                routes,
+                Some(tensor_buffer(&kept[1], "batch route weights")?),
+            )
+        }
+    };
+    if width < 2
+        || pasts.len() != batch
+        || pasts
+            .iter()
+            .any(|p| p.is_some_and(|t| t.dims() != [width - 1, channels]))
+        || residual.is_some_and(|r| r.dims() != [batch, channels])
+    {
+        candle_core::bail!("Inkling 2 post_conv_batch geometry differs")
+    }
+    let weight_held = held(weight)?;
+    let weight_buf = tensor_buffer(&weight_held, "post-conv weight")?;
+    let residual_held = residual.map(held).transpose()?;
+    let residual_buf = residual_held
+        .as_ref()
+        .map(|r| tensor_buffer(r, "post-conv batch residual"))
+        .transpose()?;
+    let past_held: Vec<Option<Tensor>> = pasts
+        .iter()
+        .map(|p| p.map(held).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    let past_bufs: Vec<Option<(Buffer, usize)>> = past_held
+        .iter()
+        .map(|p| {
+            p.as_ref()
+                .map(|t| tensor_buffer(t, "post-conv batch past"))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let history = width - 1;
+    let out = new_output(&device, batch * channels, "inkling_post_conv_batch")?;
+    let mut state_tensors = Vec::with_capacity(batch);
+    let dummy_in = (&x.0, x.1);
+    let elem_bytes = DType::F32.size_in_bytes();
+    let x_lane_bytes = if route_weights.is_some() {
+        routes * channels * elem_bytes
+    } else {
+        channels * elem_bytes
+    };
+
+    for chunk_start in (0..batch).step_by(8) {
+        let chunk_len = (batch - chunk_start).min(8);
+        let mut past_mask = 0u32;
+        let mut inputs: Vec<(&Buffer, usize)> = Vec::with_capacity(12);
+        inputs.push((&x.0, x.1 + chunk_start * x_lane_bytes));
+        inputs.push(route_weights.as_ref().map_or(dummy_in, |rw| {
+            (&rw.0, rw.1 + chunk_start * routes * elem_bytes)
+        }));
+        inputs.push((&weight_buf.0, weight_buf.1));
+        inputs.push(residual_buf.as_ref().map_or(dummy_in, |r| {
+            (&r.0, r.1 + chunk_start * channels * elem_bytes)
+        }));
+        for i in 0..8 {
+            if i < chunk_len
+                && let Some((buf, off)) = &past_bufs[chunk_start + i]
+            {
+                past_mask |= 1u32 << i;
+                inputs.push((buf, *off));
+            } else {
+                inputs.push(dummy_in);
+            }
+        }
+        let mut chunk_states = Vec::with_capacity(chunk_len);
+        for _ in 0..chunk_len {
+            chunk_states.push(new_output(
+                &device,
+                history * channels,
+                "inkling_post_state_batch",
+            )?);
+        }
+        let mut outputs: Vec<(&Buffer, usize)> = Vec::with_capacity(9);
+        outputs.push((&out, chunk_start * channels * elem_bytes));
+        for i in 0..8 {
+            if i < chunk_len {
+                outputs.push((&chunk_states[i], 0));
+            } else {
+                outputs.push((&chunk_states[0], 0));
+            }
+        }
+        let params = PostConvBatchParams {
+            batch: to_u32(chunk_len, "post-conv batch")?,
+            channels: to_u32(channels, "post-conv channels")?,
+            width: to_u32(width, "post-conv width")?,
+            routes: to_u32(routes, "routes")?,
+            scale: 1.0 / ((width + 1) as f32).sqrt(),
+            flags: u32::from(route_weights.is_some()) | (u32::from(residual_buf.is_some()) << 1),
+            past_mask,
+        };
+        encode(
+            &device,
+            "inkling_post_conv_batch",
+            &inputs,
+            &outputs,
+            &params,
+            (channels.div_ceil(256), chunk_len, 1),
+            256,
+        )?;
+        for buf in chunk_states {
+            state_tensors.push(wrap_output(&device, buf, DType::F32, (history, channels)));
+        }
+    }
+    Ok((
+        wrap_output(&device, out, DType::F32, (batch, channels)),
+        state_tensors,
     ))
 }
 
@@ -5781,7 +7399,18 @@ pub(super) fn bf16_matvec_with_softcap(
     };
     let y = new_output(&device, rows * out, "inkling_bf16_matvec")?;
     if rows > 0 {
-        let (name, threads) = BF16_MV_KERNELS[rows - 1];
+        let (name, grid_x, threads) = if rows >= 5 && in_dim.is_multiple_of(64) && out > 3072 {
+            const MMA_KERNELS: [&str; 4] = [
+                "inkling_bf16_mma_5",
+                "inkling_bf16_mma_6",
+                "inkling_bf16_mma_7",
+                "inkling_bf16_mma_8",
+            ];
+            (MMA_KERNELS[rows - 5], out.div_ceil(8), 32)
+        } else {
+            let (name, threads) = BF16_MV_KERNELS[rows - 1];
+            (name, out.div_ceil(8), threads)
+        };
         encode(
             &device,
             name,
@@ -5791,7 +7420,7 @@ pub(super) fn bf16_matvec_with_softcap(
             ],
             &[(&y, 0)],
             &params,
-            (out.div_ceil(8), 1, 1),
+            (grid_x, 1, 1),
             threads,
         )?;
     }
@@ -5828,6 +7457,17 @@ pub(super) fn bf16_matvec_many_rms(
         }
         return pairs.iter().map(|(x, w)| bf16_matvec(x, w)).collect();
     }
+    let (expected_rows, _) = pairs[0].0.dims2()?;
+    if expected_rows == 0
+        || expected_rows > BF16_MATVEC_MAX_ROWS
+        || (expected_rows != 1 && rms.is_some())
+        || (expected_rows >= 5 && !in_dim.is_multiple_of(64))
+    {
+        if rms.is_some() {
+            candle_core::bail!("Inkling 2 bf16_matvec_many_rms requires single-token input")
+        }
+        return pairs.iter().map(|(x, w)| bf16_matvec(x, w)).collect();
+    }
     let mut xs = Vec::with_capacity(pairs.len());
     let mut x_bufs = Vec::with_capacity(pairs.len());
     let mut w_bufs = Vec::with_capacity(pairs.len());
@@ -5836,7 +7476,7 @@ pub(super) fn bf16_matvec_many_rms(
     for (x, weight) in pairs {
         let (rows, width) = x.dims2()?;
         let (out, w_in) = weight.dims2()?;
-        if rows != 1
+        if rows != expected_rows
             || width != in_dim
             || w_in != in_dim
             || weight.dtype() != DType::BF16
@@ -5864,7 +7504,11 @@ pub(super) fn bf16_matvec_many_rms(
         x_bufs.push((xb, xoff));
         w_bufs.push((w_storage.buffer().clone(), woff));
         outs.push(out);
-        y_bufs.push(new_output(&device, out, "inkling_bf16_matvec_many")?);
+        y_bufs.push(new_output(
+            &device,
+            expected_rows * out,
+            "inkling_bf16_matvec_many",
+        )?);
     }
     let _keep_xs = xs;
     let rms_held = rms
@@ -5900,10 +7544,22 @@ pub(super) fn bf16_matvec_many_rms(
     let sumsq_in = rms_buf
         .as_ref()
         .map_or((&x_bufs[0].0, x_bufs[0].1), |((b, o), _, _)| (b, *o));
-    let kernel = if rms_buf.is_some() {
-        "inkling_bf16_matvec_many_rms"
-    } else {
-        "inkling_bf16_matvec_many"
+    let (kernel, threads) = match expected_rows {
+        1 => (
+            if rms_buf.is_some() {
+                "inkling_bf16_matvec_many_rms"
+            } else {
+                "inkling_bf16_matvec_many"
+            },
+            64,
+        ),
+        2 => ("inkling_bf16_matvec_many_2", 64),
+        3 => ("inkling_bf16_matvec_many_3", 64),
+        4 => ("inkling_bf16_matvec_many_4", 64),
+        5 => ("inkling_bf16_mma_many_5", 32),
+        6 => ("inkling_bf16_mma_many_6", 32),
+        7 => ("inkling_bf16_mma_many_7", 32),
+        _ => ("inkling_bf16_mma_many_8", 32),
     };
     encode(
         &device,
@@ -5920,12 +7576,12 @@ pub(super) fn bf16_matvec_many_rms(
         &[(&y_bufs[0], 0), (&y_bufs[1], 0), (y2_b, 0)],
         &params,
         (total_tiles, 1, 1),
-        64,
+        threads,
     )?;
     Ok(y_bufs
         .into_iter()
         .zip(outs)
-        .map(|(y, out)| wrap_output(&device, y, DType::F32, (1, out)))
+        .map(|(y, out)| wrap_output(&device, y, DType::F32, (expected_rows, out)))
         .collect())
 }
 
@@ -6137,7 +7793,7 @@ pub(super) fn bf16_matvec_post_conv_1(
         ],
         &[(&out, 0), (&state, 0)],
         &params,
-        (out_dim.div_ceil(4), 1, 1),
+        (out_dim.div_ceil(8), 1, 1),
         64,
     )?;
     Ok((

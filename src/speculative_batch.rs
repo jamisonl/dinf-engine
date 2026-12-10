@@ -11,83 +11,163 @@ impl PipelineStage {
         self.options.speculative.shared_verification
             && self.position == StagePosition::Solo
             && self.speculative.is_some()
-            && self.effective_speculative_block_size().ok().flatten() == Some(8)
+            && self
+                .effective_speculative_block_size()
+                .ok()
+                .flatten()
+                .is_some_and(|block_size| block_size >= 2)
             && self.arch.supports_speculative_batch()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_speculative_batch(
         &mut self,
         states: &mut [&mut PipelineStageSessionState],
         anchors: &[u32],
         block_size: usize,
     ) -> std::result::Result<Vec<SpeculativeVerification>, DecodeBatchStepError> {
+        let samplings = vec![None; states.len()];
+        self.begin_speculative_batch_with_sampling(states, anchors, block_size, &samplings)
+    }
+
+    pub(crate) fn begin_speculative_batch_with_sampling(
+        &mut self,
+        states: &mut [&mut PipelineStageSessionState],
+        anchors: &[u32],
+        block_size: usize,
+        samplings: &[Option<architectures::speculative_draft::DraftSampling>],
+    ) -> std::result::Result<Vec<SpeculativeVerification>, DecodeBatchStepError> {
+        if samplings.len() != states.len() {
+            return Err(RetryScalar(anyhow::anyhow!(
+                "draft batch sampling count mismatch"
+            )));
+        }
         self.preflight_speculative_batch(states, anchors, block_size)
             .map_err(RetryScalar)?;
         let draft = self.speculative.as_ref().unwrap();
         let layer_ids = draft.target_layers().to_vec();
         let mut inputs = Vec::with_capacity(states.len());
+        let mut draft_distributions = Vec::with_capacity(states.len());
         let mut draft_times = Vec::with_capacity(states.len());
-        for (state, &anchor) in states.iter().zip(anchors) {
+        let draft_res = (|| -> Result<()> {
+            let caches: Vec<&architectures::speculative_draft::SpeculativeCache> = states
+                .iter()
+                .map(|s| s.speculative_cache.as_ref().unwrap())
+                .collect();
+            let start_positions: Vec<usize> = states.iter().map(|s| s.next_position).collect();
+            let mrope_deltas: Vec<Option<i64>> =
+                states.iter().map(|s| s.mrope_decode_delta).collect();
             let started = Instant::now();
-            let proposed = draft
-                .draft(
-                    state.speculative_cache.as_ref().unwrap(),
-                    anchor,
-                    state.next_position,
-                    block_size,
-                    self.arch.as_ref(),
-                )
-                .map_err(RetryScalar)?;
-            draft_times.push(started.elapsed());
-            if proposed.len() + 1 != block_size {
-                return Err(RetryScalar(anyhow::anyhow!(
+            let proposals = draft.draft_batch_with_sampling_and_mrope(
+                &caches,
+                anchors,
+                &start_positions,
+                block_size,
+                self.arch.as_ref(),
+                samplings,
+                &mrope_deltas,
+            )?;
+            let batch_draft_elapsed = started.elapsed();
+            anyhow::ensure!(
+                proposals.len() == states.len(),
+                "draft batch proposal count mismatch"
+            );
+            for (&anchor, proposal) in anchors.iter().zip(proposals) {
+                draft_times.push(batch_draft_elapsed);
+                let proposed = proposal.tokens;
+                let dists = proposal.distributions;
+                anyhow::ensure!(
+                    !proposed.is_empty() && proposed.len() < block_size,
                     "DFlash draft block length changed"
-                )));
+                );
+                if let Some(dists) = &dists {
+                    anyhow::ensure!(
+                        dists.len() == proposed.len(),
+                        "draft distribution count does not match proposed tokens"
+                    );
+                }
+                inputs.push(std::iter::once(anchor).chain(proposed).collect::<Vec<_>>());
+                draft_distributions.push(dists);
             }
-            inputs.push(std::iter::once(anchor).chain(proposed).collect::<Vec<_>>());
+            Ok(())
+        })();
+        if let Err(err) = draft_res {
+            for state in states.iter_mut() {
+                if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                    draft_cache.clear_pending_reuse();
+                }
+            }
+            return Err(RetryScalar(err));
         }
         // Pre-grow preallocated F16 and packed Q8 attention buffers before taking
         // checkpoints so checkpoints share already-grown storage and never pin
         // old Metal buffers across all layers during verification growth.
-        for state in states.iter_mut() {
-            self.pregrow_preallocated_attention(state, block_size)
-                .map_err(RetryScalar)?;
+        for (state, lane_inputs) in states.iter_mut().zip(&inputs) {
+            if let Err(err) = self.pregrow_preallocated_attention(state, lane_inputs.len()) {
+                for state in states.iter_mut() {
+                    if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                        draft_cache.clear_pending_reuse();
+                    }
+                }
+                return Err(RetryScalar(err));
+            }
         }
-        let mut checkpoints = states
+        let mut checkpoints = match states
             .iter()
             .map(|s| self.checkpoint_session_state(s))
             .collect::<Result<Vec<_>>>()
-            .map_err(RetryScalar)?;
+        {
+            Ok(checkpoints) => checkpoints,
+            Err(err) => {
+                for state in states.iter_mut() {
+                    if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                        draft_cache.clear_pending_reuse();
+                    }
+                }
+                return Err(RetryScalar(err));
+            }
+        };
         for state in states.iter_mut() {
             self.detach_decode_batch(state);
         }
         let positions = states.iter().map(|s| s.next_position).collect::<Vec<_>>();
+        let mrope_deltas = states
+            .iter()
+            .map(|s| s.mrope_decode_delta)
+            .collect::<Vec<_>>();
         let target_started = Instant::now();
         let result = (|| -> std::result::Result<_, DecodeBatchStepError> {
-            let outputs = self
-                .arch
-                .forward_speculative_batch(
+            let mut lane_caches = states
+                .iter_mut()
+                .map(|s| s.cache.as_mut_slice())
+                .collect::<Vec<_>>();
+            let run_verify = || {
+                self.arch.forward_speculative_batch_with_mrope(
                     &inputs,
-                    &mut states
-                        .iter_mut()
-                        .map(|s| s.cache.as_mut_slice())
-                        .collect::<Vec<_>>(),
+                    &mut lane_caches,
                     &positions,
+                    &mrope_deltas,
                     &layer_ids,
                 )
-                .map_err(Terminal)?;
+            };
+            #[cfg(target_os = "macos")]
+            let outputs =
+                crate::architectures::with_speculative_verify(run_verify).map_err(Terminal)?;
+            #[cfg(not(target_os = "macos"))]
+            let outputs = run_verify().map_err(Terminal)?;
             if outputs.len() != states.len() {
                 return Err(Terminal(anyhow::anyhow!(
                     "draft batch output count mismatch"
                 )));
             }
-            for output in &outputs {
-                if output.logits.dims() != [block_size, self.vocab_size]
+            for (output, lane_inputs) in outputs.iter().zip(&inputs) {
+                let lane_len = lane_inputs.len();
+                if output.logits.dims() != [lane_len, self.vocab_size]
                     || output.captures.len() != layer_ids.len()
                     || !output
                         .captures
                         .iter()
-                        .all(|c| c.dims() == [block_size, self.hidden_dim])
+                        .all(|c| c.rank() == 2 && c.dim(0).ok() == Some(lane_len))
                 {
                     return Err(Terminal(anyhow::anyhow!(
                         "draft batch output shape mismatch"
@@ -120,13 +200,16 @@ impl PipelineStage {
                     "draft batch exceeds resident KV limit"
                 )));
             }
-            for (state, (capacity, allocated)) in states.iter_mut().zip(allocations) {
-                state.kv_token_budget.add(block_size);
+            for ((state, (capacity, allocated)), lane_inputs) in
+                states.iter_mut().zip(allocations).zip(&inputs)
+            {
+                let lane_len = lane_inputs.len();
+                state.kv_token_budget.add(lane_len);
                 state
                     .kv_token_budget
                     .replace_allocated(state.kv_cache_allocation_tokens, allocated);
-                state.kv_cache_tokens += block_size;
-                state.next_position += block_size;
+                state.kv_cache_tokens += lane_len;
+                state.next_position += lane_len;
                 state.kv_cache_lane_capacity_tokens = capacity;
                 state.kv_cache_allocation_tokens = allocated;
                 state.revision = state.revision.wrapping_add(1);
@@ -138,6 +221,9 @@ impl PipelineStage {
             Err(error) => {
                 for (state, checkpoint) in states.iter_mut().zip(checkpoints.drain(..)) {
                     self.restore_session_checkpoint(state, checkpoint);
+                    if let Some(draft_cache) = state.speculative_cache.as_mut() {
+                        draft_cache.clear_pending_reuse();
+                    }
                 }
                 return Err(match error {
                     RetryScalar(err) => {
@@ -152,18 +238,21 @@ impl PipelineStage {
         Ok(outputs
             .into_iter()
             .zip(inputs)
+            .zip(draft_distributions)
             .zip(draft_times)
             .zip(checkpoints)
             .map(
-                |(((output, inputs), draft_time), checkpoint)| SpeculativeVerification {
-                    proposed: inputs[1..].to_vec(),
-                    draft_distributions: None,
-                    inputs,
-                    logits: output.logits,
-                    captures: output.captures,
-                    draft_time,
-                    target_started,
-                    checkpoint,
+                |((((output, inputs), draft_distributions), draft_time), checkpoint)| {
+                    SpeculativeVerification {
+                        proposed: inputs[1..].to_vec(),
+                        draft_distributions,
+                        inputs,
+                        logits: output.logits,
+                        captures: output.captures,
+                        draft_time,
+                        target_started,
+                        checkpoint,
+                    }
                 },
             )
             .collect())
@@ -200,10 +289,15 @@ impl PipelineStage {
         anchors: &[u32],
         rows: usize,
     ) -> Result<()> {
+        let expected_rows = self
+            .effective_speculative_block_size()
+            .ok()
+            .flatten()
+            .unwrap_or(8);
         anyhow::ensure!(
             (2..=crate::MAX_SHARED_VERIFICATION_LANES).contains(&states.len())
                 && states.len() == anchors.len()
-                && rows == 8
+                && rows == expected_rows
                 && anchors.iter().all(|&t| (t as usize) < self.vocab_size),
             "invalid draft batch geometry"
         );
