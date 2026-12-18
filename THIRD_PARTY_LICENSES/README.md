@@ -27,7 +27,7 @@ Paths are relative to the crate root.
 | --- | --- | --- | --- |
 | [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | Metal, CUDA, and CPU kernels adapted in `src/architectures/` (DeepSeek V4 prefill/Q8/IQ1 kernels, `tensor_qmatmul_metal.rs`, `few_row_mma_metal.rs`, `indexed_moe_metal.rs`, `dense_qmatmul_cuda.rs`, `dflash2_cpu_attention.rs`, `phi3/native_*`, `qwen3moe/native_router_metal.metal`) | Header in each file; `GGML-DS4-MIT.txt` |
 | [ds4.c](https://github.com/audreyt/ds4) | MIT | DeepSeek V4.1 port in `src/architectures/deepseek41/` | `src/architectures/deepseek41/NOTICE`, `src/architectures/deepseek41/LICENSE-MIT`, `GGML-DS4-MIT.txt` |
-| [DeepSeek V4.1 encoding](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | MIT | Tokenizer and chat template port in `src/tokenizer_deepseek41.rs` | Header in that file; `src/architectures/deepseek41/NOTICE` |
+| [DeepSeek V4.1 encoding](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | MIT | Tokenizer and chat template port (1017 & 1214) in `src/tokenizer_deepseek41.rs` | Header in that file; `src/architectures/deepseek41/NOTICE` |
 | [Hugging Face Diffusers](https://github.com/huggingface/diffusers) | Apache-2.0 | Qwen Image implementation in `src/diffusion/` | `src/diffusion/NOTICE`, `src/diffusion/LICENSE-APACHE`, `APACHE-2.0.txt` |
 | [MTPLX](https://github.com/youssofal/mtplx) | Apache-2.0 | Exact-width verification layouts in `src/architectures/tensor_qmatmul_metal.rs` | Header in that file; `APACHE-2.0.txt` |
 | [Hugging Face Candle](https://github.com/huggingface/candle) | MIT OR Apache-2.0 (MIT selected) | Q4_K decoder in `src/architectures/deepseek4_qmatmul.rs` | `CANDLE-MIT.txt` |

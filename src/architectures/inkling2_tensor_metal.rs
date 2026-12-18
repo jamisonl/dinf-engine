@@ -63,9 +63,9 @@ const F32_NT_GEOMETRY: Geometry = Geometry {
     simdgroups: 4,
 };
 const F16_GEOMETRY: Geometry = Geometry {
-    rows: 32,
+    rows: 64,
     out: 32,
-    k: 64,
+    k: 0,
     simdgroups: 2,
 };
 const F16_NT_GEOMETRY: Geometry = Geometry {
@@ -77,7 +77,7 @@ const F16_NT_GEOMETRY: Geometry = Geometry {
 const BF16_GEOMETRY: Geometry = Geometry {
     rows: 64,
     out: 64,
-    k: 64,
+    k: 0,
     simdgroups: 2,
 };
 const BF16_SMALL_GEOMETRY: Geometry = Geometry {
@@ -159,16 +159,16 @@ kernel void {NAME}(
     matmul.run(x_slice, w_slice, acc);
 #endif
 #if {CAST_OUT}
-    device {OUT_T} *out_base = output + batch * p.rows * p.out;
+    auto out_c = matmul.get_destination_cooperative_tensor<
+        decltype(x_t), decltype(w_t), {OUT_T}>();
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) { continue; }
-        const auto at = acc.get_multidimensional_index(i);
-        const int col = out_start + int(at[0]);
-        const int row = row_start + int(at[1]);
-        if (col < int(p.out) && row < int(p.rows)) {
-            out_base[ulong(row) * p.out + col] = {OUT_T}(acc[i]);
-        }
+        out_c[i] = {OUT_T}(acc[i]);
     }
+    auto o_t = tensor(
+        output + batch * p.rows * p.out,
+        dextents<int32_t, 2>(int(p.out), int(p.rows)),
+        array<int, 2>({1, int(p.out)}));
+    out_c.store(o_t.slice(out_start, row_start));
 #else
     auto o_t = tensor(
         output + batch * p.rows * p.out,

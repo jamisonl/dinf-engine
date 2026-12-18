@@ -1724,6 +1724,7 @@ impl Inkling2LoopStage {
         capture: &[usize],
     ) -> Result<(Vec<Tensor>, Vec<Tensor>)> {
         let hidden = self.embed_tokens(tokens)?;
+        super::profiling::mark_region(&self.device, "ink2.embed");
         self.forward_embedded(hidden, total_incoming, state, capture)
     }
 
@@ -1737,7 +1738,7 @@ impl Inkling2LoopStage {
         state: &mut Inkling2Cache,
         capture: &[usize],
     ) -> Result<(Vec<Tensor>, Vec<Tensor>)> {
-        let mut captured = Vec::with_capacity(capture.len());
+        let mut captured: Vec<Option<Tensor>> = vec![None; capture.len()];
         let count = hidden.dim(0)?;
         let mut positions = ChunkPositions::new(
             state.position,
@@ -1756,8 +1757,10 @@ impl Inkling2LoopStage {
                 crate::decode_layer_boundary(index);
             }
             let layer = &self.layers[visit.layer];
-            if capture.contains(&index) {
-                captured.push(hidden.clone());
+            for (slot, &wanted) in capture.iter().enumerate() {
+                if wanted == index {
+                    captured[slot] = Some(hidden.clone());
+                }
             }
             if visit.layer == self.loop_start {
                 if visit.pass == 0 {
@@ -1812,6 +1815,13 @@ impl Inkling2LoopStage {
         }
         state.position += count;
         blocks.items.push(hidden);
+        let captured = captured
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                slot.with_context(|| format!("Inkling 2 failed to capture visit {}", capture[i]))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok((blocks.items, captured))
     }
 
@@ -2129,6 +2139,7 @@ impl Inkling2LoopStage {
             }
         };
         let shared_kv = layer.sliding && looped_prev.is_none();
+        super::profiling::mark_region(&self.device, "ink2.attn_prep");
         let residual = if layer.closes_block {
             blocks.push(hidden.clone());
             None
@@ -2267,6 +2278,7 @@ impl Inkling2LoopStage {
         };
         #[cfg(target_os = "macos")]
         {
+            super::profiling::mark_region(&self.device, "ink2.moe_prep");
             self.moe_fused(
                 layer,
                 &moe_in,
@@ -2323,6 +2335,7 @@ impl Inkling2LoopStage {
             }
         };
         let mut projected = Projection::forward_many_rms(&pairs, qkv_rms)?.into_iter();
+        super::profiling::mark_region(&self.device, "ink2.qkv_proj");
         let mut next = || projected.next().context("Inkling 2 projection is missing");
         let query_side = next()?;
         let (k_lin, v_lin, taps) = match &layer.key_value {
@@ -2544,6 +2557,7 @@ impl Inkling2LoopStage {
             (q, bias, k_all, v_all)
         };
         let keys = k_all.dim(2)?;
+        super::profiling::mark_region(&self.device, "ink2.qkv_prep");
 
         #[cfg(target_os = "macos")]
         let gated_rel = if let (Some((rel_f16, sinks_f32)), Some(basis_t)) =
@@ -2642,6 +2656,7 @@ impl Inkling2LoopStage {
                 }
             }
         };
+        super::profiling::mark_region(&self.device, "ink2.attn");
         let out_and_state = (|| -> Result<(Tensor, Tensor)> {
             #[cfg(target_os = "macos")]
             if tokens == 1 && visit.rollback.is_none() && gated.dtype() == DType::F32 {
@@ -2704,6 +2719,7 @@ impl Inkling2LoopStage {
                 residual,
             )?)
         })()?;
+        super::profiling::mark_region(&self.device, "ink2.attn_out");
 
         if layer.sliding {
             // Later queries can only see the last `window - 1` keys.
@@ -2803,6 +2819,7 @@ impl Inkling2LoopStage {
             dims.active_experts,
             dims.expert_scale as f32,
         )?;
+        super::profiling::mark_region(&self.device, "ink2.moe_route");
         // Prompts over raw banks: every step from the gather to the route
         // sum in the sorted-route kernels.
         if tokens > POST_CONV_ROUTE_SUM_MAX_TOKENS
@@ -2817,7 +2834,10 @@ impl Inkling2LoopStage {
                 dims.situ_linear_beta as f32,
             )?
         {
-            return finish(metal::PostInput::Rows(&summed), visit);
+            super::profiling::mark_region(&self.device, "ink2.moe_prompt");
+            let out = finish(metal::PostInput::Rows(&summed), visit)?;
+            super::profiling::mark_region(&self.device, "ink2.moe_post");
+            return Ok(out);
         }
         let input = x.reshape((tokens, 1, hidden))?;
         let activate = |gate_up: &Tensor| -> Result<Tensor> {
@@ -2866,6 +2886,7 @@ impl Inkling2LoopStage {
                         activated
                     }
                 };
+                super::profiling::mark_region(&self.device, "ink2.moe_gu");
                 if tokens == 1
                     && visit.rollback.is_none()
                     && let Some((out, state)) = banks.down.forward_down_post_conv_1(
@@ -2877,29 +2898,33 @@ impl Inkling2LoopStage {
                         residual,
                     )?
                 {
+                    super::profiling::mark_region(&self.device, "ink2.moe_down_post");
                     visit.conv[3] = Some(state);
                     return Ok(out);
                 }
                 let routed = banks
                     .down
                     .forward_with_plan(&activated, &ids, plan.as_ref())?;
+                super::profiling::mark_region(&self.device, "ink2.moe_down");
                 held.push(activated);
                 (routed, held)
             }
             Experts::PerExpert { .. } => unreachable!("GPU banks were matched above"),
         };
-        if tokens <= POST_CONV_ROUTE_SUM_MAX_TOKENS {
+        let out = if tokens <= POST_CONV_ROUTE_SUM_MAX_TOKENS {
             finish(
                 metal::PostInput::Routes {
                     routed: &routed,
                     weights: &weights,
                 },
                 visit,
-            )
+            )?
         } else {
             let summed = super::indexed_moe::weighted_route_sum(&routed, &weights)?;
-            finish(metal::PostInput::Rows(&summed), visit)
-        }
+            finish(metal::PostInput::Rows(&summed), visit)?
+        };
+        super::profiling::mark_region(&self.device, "ink2.moe_post");
+        Ok(out)
     }
 
     /// The MoE branch in the CUDA kernels plus `residual`.
@@ -3600,6 +3625,7 @@ impl Inkling2LoopStage {
                     dims.active_experts,
                     dims.expert_scale as f32,
                 )?;
+                super::profiling::mark_region(&self.device, "ink2.moe_route");
                 if tokens > POST_CONV_ROUTE_SUM_MAX_TOKENS
                     && let Experts::Raw(banks) = &layer.experts
                     && let Some(summed) = banks.gate_up.prompt_moe_with_half(
@@ -3655,10 +3681,12 @@ impl Inkling2LoopStage {
                                 activated
                             }
                         };
+                        super::profiling::mark_region(&self.device, "ink2.moe_gu");
                         let routed =
                             banks
                                 .down
                                 .forward_with_plan(&activated, &ids, plan.as_ref())?;
+                        super::profiling::mark_region(&self.device, "ink2.moe_down");
                         held.push(activated);
                         (routed, held)
                     }
@@ -3830,9 +3858,10 @@ impl Inkling2LoopStage {
             .copied()
             .filter(|&id| id < visits)
             .collect::<Vec<_>>();
-        let mut captured_inner: Vec<Tensor> = Vec::with_capacity(inner.len());
+        let mut captured_inner: Vec<Option<Tensor>> = vec![None; inner.len()];
 
         let mut hidden = self.embed_tokens(tokens)?;
+        super::profiling::mark_region(&self.device, "ink2.embed");
         let mut blocks = Blocks::default();
         let mut prelude: Option<(Tensor, Blocks)> = None;
         let mut previous: Option<(Tensor, Blocks)> = None;
@@ -3840,8 +3869,10 @@ impl Inkling2LoopStage {
 
         for (index, visit_spec) in self.schedule.iter().enumerate() {
             let layer = &self.layers[visit_spec.layer];
-            if inner.contains(&index) {
-                captured_inner.push(hidden.clone());
+            for (slot, &wanted) in inner.iter().enumerate() {
+                if wanted == index {
+                    captured_inner[slot] = Some(hidden.clone());
+                }
             }
             if visit_spec.layer == self.loop_start {
                 if visit_spec.pass == 0 {
@@ -4059,6 +4090,7 @@ impl Inkling2LoopStage {
             };
 
             // 2. Batched Q/K/V linear projections across all B lanes.
+            super::profiling::mark_region(&self.device, "ink2.attn_prep");
             let shared_kv = layer.sliding && looped_prev.is_none();
             let taps_width = kv_heads * layer.k_conv.width();
             let pairs = match &layer.key_value {
@@ -4079,6 +4111,7 @@ impl Inkling2LoopStage {
                 }
             };
             let mut projected = Projection::forward_many_rms(&pairs, None)?.into_iter();
+            super::profiling::mark_region(&self.device, "ink2.qkv_proj");
             let mut next_proj = || projected.next().context("Inkling 2 projection is missing");
             let query_side_all = next_proj()?;
             let (k_lin_all, v_lin_all, taps_all) = match &layer.key_value {
@@ -4194,6 +4227,7 @@ impl Inkling2LoopStage {
                             &cache_refs,
                         )?;
                         drop(reserved);
+                        super::profiling::mark_region(&self.device, "ink2.qkv_prep");
                         let mut active_kv = Vec::with_capacity(batch);
                         for (lane, (k_state, v_state)) in kv_states.into_iter().enumerate() {
                             let lv = &mut states[lane].visits[index];
@@ -4218,6 +4252,7 @@ impl Inkling2LoopStage {
                             layer.sliding.then_some(dims.window),
                             positions,
                         )?;
+                        super::profiling::mark_region(&self.device, "ink2.attn");
                         drop(active_kv);
                         if layer.sliding {
                             for state in &mut states {
@@ -4632,6 +4667,7 @@ impl Inkling2LoopStage {
             };
 
             // 5. Batched MoE input depth-mix + loop gate 3 + RMS norm -> [B, H].
+            super::profiling::mark_region(&self.device, "ink2.attn_out");
             let moe_in = {
                 #[cfg(any(target_os = "macos", feature = "cuda"))]
                 let use_fused_moe_in = fused_layers(&self.device)
@@ -4706,6 +4742,7 @@ impl Inkling2LoopStage {
             };
 
             // 6. Batched MoE across all B lanes, then batched moe_post_conv (+ route sum) + residual.
+            super::profiling::mark_region(&self.device, "ink2.moe_prep");
             let (moe_routed, moe_summed, _held_activations) =
                 self.moe_batch_output(layer, &moe_in)?;
             hidden = {
@@ -4791,6 +4828,7 @@ impl Inkling2LoopStage {
                     Tensor::cat(&moe_out_rows, 0)?
                 }
             };
+            super::profiling::mark_region(&self.device, "ink2.moe_post");
         }
 
         // Commit updated caches for all lanes.
@@ -4805,7 +4843,9 @@ impl Inkling2LoopStage {
 
         // 7. Batched final depth-mix + output head -> [B, vocab_size].
         let final_normed = blocks.mix_normed(&hidden, &self.final_query, &self.output_norm, eps)?;
+        super::profiling::mark_region(&self.device, "ink2.final_norm");
         let all_logits = self.head_logits(&final_normed)?;
+        super::profiling::mark_region(&self.device, "ink2.head");
 
         let mut results = Vec::with_capacity(batch);
         for lane in 0..batch {
@@ -4818,6 +4858,7 @@ impl Inkling2LoopStage {
                 } else {
                     inner_iter
                         .next()
+                        .and_then(|slot| slot.as_ref())
                         .context("Inkling 2 batch feature missing")?
                         .narrow(0, lane, 1)?
                         .contiguous()?
@@ -5021,7 +5062,9 @@ impl Inkling2LoopStage {
                 outputs,
             ));
         }
+        super::profiling::mark_region(&self.device, "ink2.final_norm");
         let logits = self.head_logits(&normed)?;
+        super::profiling::mark_region(&self.device, "ink2.head");
         let logits = if all_logits {
             logits
         } else {
@@ -6494,14 +6537,7 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     fn metal_device() -> Option<Device> {
-        match Device::new_metal(0) {
-            Ok(device) => Some(device),
-            Err(error) if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none() => {
-                eprintln!("Metal unavailable: {error}");
-                None
-            }
-            Err(error) => panic!("Metal required: {error}"),
-        }
+        crate::test_metal_device()
     }
 
     #[cfg(any(target_os = "macos", feature = "cuda"))]

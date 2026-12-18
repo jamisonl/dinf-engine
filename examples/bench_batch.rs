@@ -88,9 +88,21 @@ fn bench_scalar_decode(
 
     let measured_steps = decode_tokens.saturating_sub(2);
     let profile = std::env::var_os("DINF_BENCH_PROFILE").is_some();
+    let regions = std::env::var_os("DINF_PROFILE_REGIONS").is_some();
     if profile {
         dinf_engine::architectures::qwen4exp::reset_layer_profile();
         dinf_engine::architectures::profiling::set_layer_profiling(true);
+    }
+    if regions {
+        dinf_engine::architectures::profiling::reset_regions();
+        dinf_engine::architectures::profiling::set_region_profiling(true);
+    }
+    #[cfg(target_os = "macos")]
+    let gpu_timing = std::env::var_os("DINF_BENCH_GPU_TIMING").is_some();
+    #[cfg(target_os = "macos")]
+    if gpu_timing {
+        candle_metal_kernels::metal::set_command_buffer_timing_enabled(true);
+        candle_metal_kernels::metal::reset_command_buffer_timing();
     }
     let started = Instant::now();
     for _ in 0..measured_steps {
@@ -106,6 +118,23 @@ fn bench_scalar_decode(
     }
     stage.device().synchronize()?;
     let elapsed = started.elapsed().as_secs_f64();
+    #[cfg(target_os = "macos")]
+    if gpu_timing {
+        let snap = candle_metal_kernels::metal::command_buffer_timing_snapshot();
+        candle_metal_kernels::metal::set_command_buffer_timing_enabled(false);
+        let steps = measured_steps.max(1) as f64;
+        eprintln!(
+            "[gpu B={batch} batched={batched}] cbs={:.1}/step gpu_busy={:.3}ms/step wall={:.3}ms/step",
+            snap.drained_buffers as f64 / steps,
+            snap.gpu_elapsed_ns as f64 / 1e6 / steps,
+            elapsed * 1e3 / steps,
+        );
+    }
+    if regions {
+        dinf_engine::architectures::profiling::set_region_profiling(false);
+        eprintln!("[regions B={batch} batched={batched} ({measured_steps} steps)]");
+        dinf_engine::architectures::profiling::report_regions();
+    }
     if profile {
         dinf_engine::architectures::profiling::set_layer_profiling(false);
         eprintln!("[profile B={batch} batched={batched}]");

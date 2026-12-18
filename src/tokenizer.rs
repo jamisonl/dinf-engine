@@ -478,6 +478,7 @@ const MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES: usize = 64;
 const MAX_CHAT_TEMPLATE_TOOL_ID_BYTES: usize = 256;
 const MAX_CHAT_TEMPLATE_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_CHAT_TEMPLATE_SCHEMA_BYTES: usize = 256 * 1024;
+const MAX_CHAT_TEMPLATE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHAT_TEMPLATE_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_CHAT_TEMPLATE_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1319,9 +1320,11 @@ impl GgufTokenizer {
         let guarded = messages
             .iter()
             .map(|(role, content)| {
+                ensure_no_literal_guard(role, "chat message role")?;
                 let content = if literal_roles.contains(&role.as_str()) {
                     self.guard_literal(content)?
                 } else {
+                    ensure_no_literal_guard(content, "chat message content")?;
                     content.clone()
                 };
                 Ok((role.clone(), content))
@@ -1343,9 +1346,19 @@ impl GgufTokenizer {
         literal_roles: &[&str],
     ) -> Result<Vec<u32>> {
         let marker = options.image_marker.as_deref();
+        ensure_options_no_literal_guard(options)?;
+        if self.chat_style == ChatStyle::DeepSeekV41 {
+            for message in messages {
+                ensure_message_no_literal_guard(message)?;
+            }
+            self.validate_chat_template_request(messages, options)?;
+            let prompt = deepseek41::format_chat_with_spans(messages, options)?;
+            return self.encode_prompt_with_spans(&prompt.text, &prompt.special_spans);
+        }
         let guarded = messages
             .iter()
             .map(|message| {
+                ensure_message_no_literal_guard(message)?;
                 let mut message = message.clone();
                 if literal_roles.contains(&message.role.as_str()) {
                     message.content = self.guard_literal_preserving(&message.content, marker)?;
@@ -1355,6 +1368,39 @@ impl GgufTokenizer {
             .collect::<Result<Vec<_>>>()?;
         let text = self.format_chat_with_tool_options(&guarded, options)?;
         self.encode_inner(&text, true)
+    }
+
+    /// Encode text where only the given sorted, non-overlapping byte spans
+    /// retain special/control token IDs and all surrounding text is tokenized
+    /// as plain BPE tokens without matching added/special tokens.
+    fn encode_prompt_with_spans(
+        &self,
+        text: &str,
+        special_spans: &[(usize, usize)],
+    ) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        let mut plain_start = 0usize;
+        let mut prev_end = 0usize;
+        for &(start, end) in special_spans {
+            anyhow::ensure!(
+                start >= prev_end && end <= text.len() && start <= end,
+                "invalid control token span ({start}..{end}) for prompt of length {}",
+                text.len()
+            );
+            prev_end = end;
+            let token = &text[start..end];
+            if let Some(&id) = self.vocab_to_id.get(token) {
+                if start > plain_start {
+                    ids.extend(self.encode_plain(&text[plain_start..start])?);
+                }
+                ids.push(id);
+                plain_start = end;
+            }
+        }
+        if plain_start < text.len() {
+            ids.extend(self.encode_plain(&text[plain_start..])?);
+        }
+        Ok(ids)
     }
 
     /// [`Self::encode_chat_with_image_marker`] with the content of messages
@@ -1380,9 +1426,11 @@ impl GgufTokenizer {
         let guarded = messages
             .iter()
             .map(|(role, content)| {
+                ensure_no_literal_guard(role, "chat message role")?;
                 let content = if literal_roles.contains(&role.as_str()) {
                     self.guard_literal_preserving(content, Some(marker))?
                 } else {
+                    ensure_no_literal_guard(content, "chat message content")?;
                     content.clone()
                 };
                 Ok((role.clone(), content))
@@ -2238,20 +2286,18 @@ impl GgufTokenizer {
     /// Format a conversation with function declarations, history, and the
     /// OpenAI tool-selection controls.  Native tool syntax and turn/reasoning framing follow the model family.
     /// Older families retain the bounded JSON call envelope.
-    pub fn format_chat_with_tool_options(
+    fn validate_chat_template_request(
         &self,
         messages: &[ChatTemplateMessage],
         options: &ChatTemplateOptions,
-    ) -> Result<String> {
-        validate_chat_template_input(
-            messages,
-            &options.tools,
-            self.chat_style == ChatStyle::DeepSeekV41,
-        )?;
+    ) -> Result<()> {
+        validate_chat_template_input(messages, &options.tools)?;
         if let Some(effort) = options.reasoning_effort.as_deref() {
             let supported = match self.chat_style {
                 ChatStyle::Glm5 => matches!(effort, "low" | "high" | "max"),
-                ChatStyle::DeepSeekV41 => matches!(effort, "none" | "low" | "high" | "max"),
+                ChatStyle::DeepSeekV41 => {
+                    matches!(effort, "default" | "none" | "low" | "high" | "max")
+                }
                 ChatStyle::MuseSpark => matches!(effort, "low" | "medium" | "high" | "xhigh"),
                 ChatStyle::Inkling2 => inkling_effort_level(effort).is_some(),
                 ChatStyle::Qwen4 => {
@@ -2270,15 +2316,7 @@ impl GgufTokenizer {
         }
         if let ChatTemplateToolChoice::Named(name) = &options.tool_choice {
             anyhow::ensure!(
-                name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES
-                    && if self.chat_style == ChatStyle::DeepSeekV41 {
-                        deepseek41::valid_name(name)
-                    } else {
-                        !name.is_empty()
-                            && name.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                            })
-                    },
+                name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES && deepseek41::valid_name(name),
                 "named tool choice is invalid"
             );
             anyhow::ensure!(
@@ -2306,6 +2344,17 @@ impl GgufTokenizer {
             call_count <= MAX_CHAT_TEMPLATE_TOTAL_TOOL_CALLS,
             "tool-capable chat exceeds {MAX_CHAT_TEMPLATE_TOTAL_TOOL_CALLS} tool calls"
         );
+        Ok(())
+    }
+
+    /// Format a chat conversation into a model prompt string with tool and
+    /// reasoning options applied.
+    pub fn format_chat_with_tool_options(
+        &self,
+        messages: &[ChatTemplateMessage],
+        options: &ChatTemplateOptions,
+    ) -> Result<String> {
+        self.validate_chat_template_request(messages, options)?;
         if self.chat_style == ChatStyle::MuseSpark {
             return format_muse_chat(messages, options, self.add_bos);
         }
@@ -2902,10 +2951,55 @@ fn muse_json(value: &serde_json::Value) -> String {
     }
 }
 
+fn ensure_no_literal_guard(text: &str, field: &str) -> Result<()> {
+    anyhow::ensure!(
+        !text.contains(LITERAL_GUARD),
+        "{field} contains the reserved character U+FDD0"
+    );
+    Ok(())
+}
+
+fn ensure_message_no_literal_guard(message: &ChatTemplateMessage) -> Result<()> {
+    ensure_no_literal_guard(&message.role, "chat message role")?;
+    ensure_no_literal_guard(&message.content, "chat message content")?;
+    if let Some(reasoning) = message.reasoning_content.as_deref() {
+        ensure_no_literal_guard(reasoning, "chat message reasoning_content")?;
+    }
+    if let Some(name) = message.name.as_deref() {
+        ensure_no_literal_guard(name, "chat message name")?;
+    }
+    if let Some(id) = message.tool_call_id.as_deref() {
+        ensure_no_literal_guard(id, "tool call ID")?;
+    }
+    for call in &message.tool_calls {
+        ensure_no_literal_guard(&call.name, "tool call name")?;
+        ensure_no_literal_guard(&call.arguments_json, "tool call arguments")?;
+        if let Some(id) = call.id.as_deref() {
+            ensure_no_literal_guard(id, "tool call ID")?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_options_no_literal_guard(options: &ChatTemplateOptions) -> Result<()> {
+    if let ChatTemplateToolChoice::Named(name) = &options.tool_choice {
+        ensure_no_literal_guard(name, "named tool choice")?;
+    }
+    for tool in &options.tools {
+        ensure_no_literal_guard(&tool.name, "tool name")?;
+        if let Some(description) = tool.description.as_deref() {
+            ensure_no_literal_guard(description, "tool description")?;
+        }
+        if let Some(schema) = tool.parameters_json.as_deref() {
+            ensure_no_literal_guard(schema, "tool parameters schema")?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_chat_template_input(
     messages: &[ChatTemplateMessage],
     tools: &[ChatTemplateTool],
-    deepseek41: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         !messages.is_empty(),
@@ -2932,7 +3026,7 @@ fn validate_chat_template_input(
             "chat message role contains NUL"
         );
         anyhow::ensure!(
-            message.content.len() <= MAX_CHAT_TEMPLATE_ARGUMENT_BYTES,
+            message.content.len() <= MAX_CHAT_TEMPLATE_CONTENT_BYTES,
             "chat message content is too large"
         );
         anyhow::ensure!(
@@ -2950,11 +3044,7 @@ fn validate_chat_template_input(
         }
         if let Some(name) = message.name.as_deref() {
             anyhow::ensure!(
-                name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES
-                    && !name.is_empty()
-                    && name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                    }),
+                name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES && deepseek41::valid_name(name),
                 "chat message name is invalid"
             );
         }
@@ -2968,14 +3058,7 @@ fn validate_chat_template_input(
         for call in &message.tool_calls {
             anyhow::ensure!(
                 call.name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES
-                    && if deepseek41 {
-                        deepseek41::valid_name(&call.name)
-                    } else {
-                        !call.name.is_empty()
-                            && call.name.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                            })
-                    },
+                    && deepseek41::valid_name(&call.name),
                 "tool call name is invalid"
             );
             if let Some(id) = call.id.as_deref() {
@@ -3007,15 +3090,7 @@ fn validate_chat_template_input(
     for tool in tools {
         anyhow::ensure!(
             tool.name.len() <= MAX_CHAT_TEMPLATE_TOOL_NAME_BYTES
-                && if deepseek41 {
-                    deepseek41::valid_name(&tool.name)
-                } else {
-                    !tool.name.is_empty()
-                        && tool
-                            .name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                },
+                && deepseek41::valid_name(&tool.name),
             "tool name is invalid"
         );
         if let Some(description) = tool.description.as_deref() {

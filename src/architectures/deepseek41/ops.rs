@@ -22,6 +22,7 @@ enum Operation {
     },
     Gather {
         chunks: Vec<Tensor>,
+        raw: Option<Tensor>,
         width: usize,
         rows: usize,
     },
@@ -118,15 +119,80 @@ pub fn topk(scores: &Tensor, keep: usize) -> Result<Tensor> {
     })
 }
 
+#[cfg(test)]
 pub fn gather(ids: &Tensor, chunks: &[Tensor], width: usize, rows: usize) -> Result<Tensor> {
     validate_gather(ids, chunks, width, rows)?;
     ids.apply_op1_no_bwd(&Op {
         operation: Operation::Gather {
             chunks: chunks.to_vec(),
+            raw: None,
             width,
             rows,
         },
         shape: Shape::from(vec![ids.elem_count(), width]),
+    })
+}
+
+/// Fused raw-window copy + compressed-page gather into `[raw_rows + ids.len(), width]`.
+pub(crate) fn gather_with_raw(
+    raw: &Tensor,
+    ids: &Tensor,
+    chunks: &[Tensor],
+    width: usize,
+    rows: usize,
+) -> Result<Tensor> {
+    validate_gather(ids, chunks, width, rows)?;
+    if raw.dtype() != DType::F32
+        || !raw.is_contiguous()
+        || !ids.device().same_device(raw.device())
+        || raw.rank() != 2
+        || raw.dims()[1] != width
+        || raw.dims()[0] == 0
+        || raw.dims()[0] > u32::MAX as usize
+    {
+        candle_core::bail!("invalid Maya raw gather prefix");
+    }
+    let raw_rows = raw.dims()[0];
+    let total_rows = raw_rows
+        .checked_add(ids.elem_count())
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(|| candle_core::Error::Msg("Maya gather raw row overflow".into()))?;
+    if total_rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .is_none()
+    {
+        candle_core::bail!("Maya gather raw output overflow");
+    }
+    {
+        let (s, l) = raw.storage_and_layout();
+        let end = l
+            .start_offset()
+            .checked_add(raw.elem_count())
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| candle_core::Error::Msg("Maya gather raw offset overflow".into()))?;
+        let bytes = match &*s {
+            candle_core::Storage::Cpu(s) => {
+                s.as_slice::<f32>()?.len().checked_mul(4).ok_or_else(|| {
+                    candle_core::Error::Msg("Maya gather raw storage overflow".into())
+                })?
+            }
+            #[cfg(target_os = "macos")]
+            candle_core::Storage::Metal(s) => s.buffer().length(),
+            _ => candle_core::bail!("unsupported Maya gather device"),
+        };
+        if end > bytes {
+            candle_core::bail!("Maya gather raw view exceeds storage");
+        }
+    }
+    ids.apply_op1_no_bwd(&Op {
+        operation: Operation::Gather {
+            chunks: chunks.to_vec(),
+            raw: Some(raw.clone()),
+            width,
+            rows,
+        },
+        shape: Shape::from(vec![total_rows, width]),
     })
 }
 
@@ -264,11 +330,35 @@ pub(crate) fn index_scores_many(
     pins.extend(pages.iter().cloned());
     #[cfg(target_os = "macos")]
     if q.device().is_metal() {
-        let output = super::cache::private_f32((t, n).into(), q.device())
-            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-        pins.push(output.clone()); // Own output BEFORE the first scoring enqueue.
-        super::cache::require_bounded_loan(&output)
-            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let output = if t == 1
+            && !crate::architectures::deepseek4_qmatmul::bounded_prefill_output(
+                q.device().as_metal_device()?,
+            ) {
+            let md = q.device().as_metal_device()?;
+            let buf = md
+                .new_buffer_builder()
+                .with_size_for(n, DType::F32)
+                .with_label("maya-index-scores-decode")
+                .build()?;
+            Tensor::from_storage(
+                candle_core::Storage::Metal(candle_core::MetalStorage::new(
+                    buf,
+                    md.clone(),
+                    n,
+                    DType::F32,
+                )),
+                (1, n),
+                candle_core::op::BackpropOp::none(),
+                false,
+            )
+        } else {
+            let output = super::cache::private_f32((t, n).into(), q.device())
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            pins.push(output.clone()); // Own output BEFORE the first scoring enqueue.
+            super::cache::require_bounded_loan(&output)
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            output
+        };
         metal::index_scores_into(q, weights, pages, visible, &output)?;
         return Ok(output);
     }
@@ -300,6 +390,87 @@ pub(crate) fn index_scores_many(
     Ok(output)
 }
 
+/// Whole-tile candidate scorer without the 32-row constant-buffer cap, for
+/// Coder prompt tiles on Metal. Returns `None` on CPU so callers fall back.
+#[cfg(target_os = "macos")]
+pub(crate) fn index_scores_tile(
+    q: &Tensor,
+    weights: &Tensor,
+    pages: &[Tensor],
+    visible: &[usize],
+    pins: &mut Vec<Tensor>,
+) -> Result<Option<Tensor>> {
+    if !q.device().is_metal() {
+        return Ok(None);
+    }
+    let t = visible.len();
+    let n = pages.iter().try_fold(0usize, |sum, p| {
+        sum.checked_add(p.dims().first().copied().unwrap_or(0))
+            .ok_or_else(|| candle_core::Error::Msg("Maya tile index row overflow".into()))
+    })?;
+    if t == 0
+        || q.dims() != [t, 32, 128]
+        || weights.dims() != [t, 32]
+        || n == 0
+        || n > 1_048_576
+        || visible.iter().any(|&v| v > n)
+        || t.checked_mul(n).and_then(|x| x.checked_mul(4)).is_none()
+    {
+        candle_core::bail!("invalid Maya tile index geometry");
+    }
+    pins.push(q.clone());
+    pins.push(weights.clone());
+    pins.extend(pages.iter().cloned());
+    let output = super::cache::private_f32((t, n).into(), q.device())
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+    pins.push(output.clone());
+    metal::index_scores_tile_into(q, weights, pages, visible, &output)?;
+    Ok(Some(output))
+}
+
+/// Batched top-k selection for a tile where every row has `visible[r] <= 16384`.
+/// Returns packed selected IDs `[total_selected]` matching per-row `ops::topk`.
+#[cfg(target_os = "macos")]
+pub(crate) fn topk_rows(
+    scores: &Tensor,
+    visible: &[usize],
+    keep: usize,
+) -> Result<(Option<Tensor>, Vec<u32>)> {
+    let t = visible.len();
+    let width = scores.dim(1)?;
+    if !scores.device().is_metal()
+        || scores.dtype() != DType::F32
+        || !scores.is_contiguous()
+        || scores.dims() != [t, width]
+        || width == 0
+        || width > 16384
+        || keep == 0
+        || keep > 1024
+        || (width > 1024 && keep > 512)
+    {
+        candle_core::bail!("invalid Maya batched topk_rows geometry");
+    }
+    let mut rows = Vec::with_capacity(2 * t);
+    let mut meta = Vec::with_capacity(2 * t);
+    let mut total = 0u32;
+    for &v in visible {
+        if v > width {
+            candle_core::bail!("Maya topk_rows visible exceeds score width");
+        }
+        let count = v.min(keep) as u32;
+        rows.extend([total, count]);
+        meta.extend([total, v as u32]);
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| candle_core::Error::Msg("Maya topk_rows total overflow".into()))?;
+    }
+    if total == 0 {
+        return Ok((None, rows));
+    }
+    let ids = metal::topk_rows(scores, &meta, total as usize, keep)?;
+    Ok((Some(ids), rows))
+}
+
 #[cfg(test)]
 #[path = "gather_tests.rs"]
 mod gather_tests;
@@ -329,17 +500,17 @@ fn slice<'a>(s: &'a CpuStorage, l: &Layout) -> Result<&'a [f32]> {
     Ok(&s.as_slice::<f32>()?[l.start_offset()..l.start_offset() + l.shape().elem_count()])
 }
 
-// Source small rows use strict-comparison bitonic runs, then left-first merges.
-// The source radix selector switches wide rows to (score desc, id asc).
+// Canonical total-order top-k selection: (score desc, id asc), shared across
+// CPU ops::topk, Metal maya_sort_runs/maya_merge, maya_topk_rows, and
+// maya_topk_rows_wide so selection is invariant to tile size and visible width.
 fn select(scores: &[f32], keep: usize) -> Vec<f32> {
     let n = scores.len();
-    let wide = n >= 16384;
     let run = n.next_power_of_two().min(1024);
     let mut runs = Vec::new();
     for base in (0..n).step_by(run) {
         let mut ids: Vec<usize> = (base..base + run).collect();
         let better = |a: usize, b: usize| {
-            a < n && (b >= n || scores[a] > scores[b] || (wide && scores[a] == scores[b] && a < b))
+            a < n && (b >= n || scores[a] > scores[b] || (scores[a] == scores[b] && a < b))
         };
         let mut k = 2;
         while k <= run {
@@ -381,7 +552,7 @@ fn select(scores: &[f32], keep: usize) -> Vec<f32> {
                     let left = j == b.len()
                         || (i < a.len()
                             && (scores[a[i]] > scores[b[j]]
-                                || (scores[a[i]] == scores[b[j]] && (!wide || a[i] < b[j]))));
+                                || (scores[a[i]] == scores[b[j]] && a[i] < b[j])));
                     if left {
                         out.push(a[i]);
                         i += 1;
@@ -421,6 +592,7 @@ impl CustomOp1 for Op {
             Operation::Topk { keep } => select(slice(s, l)?, *keep),
             Operation::Gather {
                 chunks,
+                raw,
                 width,
                 rows,
             } => {
@@ -429,7 +601,11 @@ impl CustomOp1 for Op {
                 for chunk in chunks {
                     all.extend(chunk.flatten_all()?.to_vec1::<f32>()?);
                 }
-                let mut out = Vec::with_capacity(ids.len() * width);
+                let raw_rows = raw.as_ref().map_or(0, |r| r.dims()[0]);
+                let mut out = Vec::with_capacity((raw_rows + ids.len()) * width);
+                if let Some(raw) = raw {
+                    out.extend(raw.flatten_all()?.to_vec1::<f32>()?);
+                }
                 for &id in ids {
                     if id < 0.0 || id as usize >= *rows {
                         candle_core::bail!("Maya gather index out of range");
@@ -489,8 +665,7 @@ mod metal {
     use candle_core::{DType, Layout, MetalStorage, Result, Shape, Storage, Tensor};
     use candle_metal_kernels::metal::{ComputePipeline, Library};
     use objc2_metal::{
-        MTLCompileOptions, MTLComputePipelineState, MTLLanguageVersion, MTLMathMode, MTLResource,
-        MTLSize,
+        MTLCompileOptions, MTLComputePipelineState, MTLMathMode, MTLResource, MTLSize,
     };
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
@@ -513,7 +688,6 @@ mod metal {
         }
         if p.library.is_none() {
             let options = MTLCompileOptions::new();
-            options.setLanguageVersion(MTLLanguageVersion::Version4_0);
             options.setMathMode(MTLMathMode::Safe);
             #[cfg(not(test))]
             let source = include_str!("ops.metal");
@@ -693,6 +867,132 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
         Ok(())
     }
 
+    pub(super) fn index_scores_tile_into(
+        q: &Tensor,
+        weights: &Tensor,
+        pages: &[Tensor],
+        visible: &[usize],
+        output: &Tensor,
+    ) -> Result<()> {
+        let (qs, qo) = tensor_storage(q)?;
+        let (ws, wo) = tensor_storage(weights)?;
+        let (os, oo) = tensor_storage(output)?;
+        let (Storage::Metal(qs), Storage::Metal(ws), Storage::Metal(os)) = (&*qs, &*ws, &*os)
+        else {
+            candle_core::bail!("Maya tile index requires Metal storage");
+        };
+        let d = qs.device();
+        let p = pipeline(d, "maya_index_tile")?;
+        if p.max_total_threads_per_threadgroup() < 32 || p.as_ref().threadExecutionWidth() != 32 {
+            candle_core::bail!("Maya tile index requires SIMD width 32");
+        }
+        let sources = pages
+            .iter()
+            .map(tensor_storage)
+            .collect::<Result<Vec<_>>>()?;
+        let mut buffers = Vec::with_capacity(sources.len());
+        for (storage, offset) in &sources {
+            let Storage::Metal(storage) = &**storage else {
+                candle_core::bail!("Maya tile index page device");
+            };
+            buffers.push((storage.buffer(), *offset));
+        }
+        let vis_u32: Vec<u32> = visible.iter().map(|&v| v as u32).collect();
+        let vis_buf = d.new_buffer_with_data(&vis_u32)?;
+        let mut a = Args {
+            n: visible.len() as u32,
+            width: output.dims()[1] as u32,
+            ..Default::default()
+        };
+        let enc = d.command_encoder()?;
+        let enc = enc.as_ref();
+        enc.set_compute_pipeline_state(&p);
+        enc.set_input_buffer(0, Some(qs.buffer()), qo);
+        enc.set_input_buffer(1, Some(ws.buffer()), wo);
+        enc.set_output_buffer(3, Some(os.buffer()), oo);
+        enc.set_input_buffer(5, Some(&*vis_buf), 0);
+        for ((buffer, offset), page) in buffers.iter().zip(pages) {
+            a.count = page.dims()[0] as u32;
+            enc.set_input_buffer(2, Some(buffer), *offset);
+            enc.set_bytes(4, &a);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: a.count as usize,
+                    height: visible.len(),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            a.base += a.count;
+        }
+        Ok(())
+    }
+
+    pub(super) fn topk_rows(
+        scores: &Tensor,
+        meta: &[u32],
+        total: usize,
+        keep: usize,
+    ) -> Result<Tensor> {
+        let (ss, so) = tensor_storage(scores)?;
+        let Storage::Metal(ss) = &*ss else {
+            candle_core::bail!("Maya topk_rows requires Metal storage");
+        };
+        let d = ss.device();
+        let rows = scores.dim(0)?;
+        let width = scores.dim(1)?;
+        let (kernel, threads, run) = if width > 1024 {
+            ("maya_topk_rows_wide", 512usize, 512usize)
+        } else {
+            let run = width.next_power_of_two().min(1024);
+            ("maya_topk_rows", run, run)
+        };
+        let p = pipeline(d, kernel)?;
+        if p.max_total_threads_per_threadgroup() < threads {
+            candle_core::bail!("Maya {kernel} requires {threads} Metal threads");
+        }
+        let meta_buf = d.new_buffer_with_data(meta)?;
+        let out = d
+            .new_buffer_builder()
+            .with_size_for(total, DType::F32)
+            .with_label("maya-topk-rows")
+            .build()?;
+        let a = Args {
+            n: rows as u32,
+            keep: keep as u32,
+            run: run as u32,
+            width: width as u32,
+            ..Default::default()
+        };
+        let enc = d.command_encoder()?;
+        let enc = enc.as_ref();
+        enc.set_compute_pipeline_state(&p);
+        enc.set_input_buffer(0, Some(ss.buffer()), so);
+        enc.set_input_buffer(1, Some(&*meta_buf), 0);
+        enc.set_output_buffer(2, Some(&out), 0);
+        enc.set_bytes(3, &a);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: threads,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(Tensor::from((
+            Storage::Metal(MetalStorage::new(out, d.clone(), total, DType::F32)),
+            Shape::from(total),
+        )))
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct Span {
@@ -704,18 +1004,35 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
         s: &MetalStorage,
         l: &Layout,
         chunks: &[Tensor],
+        raw: Option<&Tensor>,
         width: usize,
         rows: usize,
         out: &candle_metal_kernels::metal::Buffer,
     ) -> Result<()> {
         let d = s.device();
+        let has_raw = raw.is_some();
+        let raw_rows = raw.map_or(0usize, |r| r.dims()[0]);
         let p = if chunks.len() > 1 {
-            Some(pipeline(d, "maya_gather_pages")?)
+            Some(pipeline(
+                d,
+                if has_raw {
+                    "maya_gather_pages_raw"
+                } else {
+                    "maya_gather_pages"
+                },
+            )?)
         } else {
             None
         };
         let single = if chunks.len() % GATHER_PAGES == 1 {
-            Some(pipeline(d, "maya_gather_page")?)
+            Some(pipeline(
+                d,
+                if has_raw {
+                    "maya_gather_page_raw"
+                } else {
+                    "maya_gather_page"
+                },
+            )?)
         } else {
             None
         };
@@ -724,14 +1041,29 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
                 candle_core::bail!("Maya gather requires 256 Metal threads");
             }
         }
+        let raw_binding = raw.map(tensor_storage).transpose()?;
+        let raw_buf = match &raw_binding {
+            Some((storage, offset)) => {
+                let Storage::Metal(storage) = &**storage else {
+                    unreachable!("preflight validated Metal raw prefix");
+                };
+                Some((storage.buffer(), *offset))
+            }
+            None => None,
+        };
         let mut base = 0u32;
+        let n_ids = l.shape().elem_count();
         let mut a = Args {
-            n: l.shape().elem_count() as u32,
+            n: n_ids as u32,
             width: width as u32,
             keep: rows as u32,
+            stride: raw_rows as u32,
             ..Default::default()
         };
-        for batch in chunks.chunks(GATHER_PAGES) {
+        for (batch_idx, batch) in chunks.chunks(GATHER_PAGES).enumerate() {
+            let copy_raw = if batch_idx == 0 { raw_rows } else { 0 };
+            a.run = copy_raw as u32;
+            let groups = copy_raw + n_ids;
             if batch.len() == 1 {
                 let chunk = &batch[0];
                 a.base = base;
@@ -748,9 +1080,12 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
                 enc.set_input_buffer(1, Some(storage.buffer()), layout.start_offset() * 4);
                 enc.set_output_buffer(2, Some(out), 0);
                 enc.set_bytes(3, &a);
+                if let Some((rbuf, roff)) = raw_buf {
+                    enc.set_input_buffer(4, Some(rbuf), roff);
+                }
                 enc.dispatch_thread_groups(
                     MTLSize {
-                        width: a.n as usize,
+                        width: groups,
                         height: 1,
                         depth: 1,
                     },
@@ -788,9 +1123,12 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
                 };
                 enc.set_input_buffer(4 + page, Some(storage.buffer()), layout.start_offset() * 4);
             }
+            if let Some((rbuf, roff)) = raw_buf {
+                enc.set_input_buffer(4 + GATHER_PAGES, Some(rbuf), roff);
+            }
             enc.dispatch_thread_groups(
                 MTLSize {
-                    width: a.n as usize,
+                    width: groups,
                     height: 1,
                     depth: 1,
                 },
@@ -825,7 +1163,7 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
             candle_core::bail!("Metal output required");
         };
         if !legacy {
-            return gather_into(s, l, chunks, width, rows, o.buffer());
+            return gather_into(s, l, chunks, None, width, rows, o.buffer());
         }
         let d = s.device();
         let p = pipeline(d, "maya_gather_legacy")?;
@@ -999,10 +1337,11 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
             }
             Operation::Gather {
                 chunks,
+                raw,
                 width,
                 rows,
             } => {
-                gather_into(s, l, chunks, *width, *rows, &out)?;
+                gather_into(s, l, chunks, raw.as_ref(), *width, *rows, &out)?;
             }
             Operation::Topk { keep } => {
                 let run = n.next_power_of_two().min(1024);
@@ -1020,7 +1359,7 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
                 a.run = run as u32;
                 a.keep = *keep as u32;
                 a.stride = stride as u32;
-                a.wide = u32::from(n >= 16384);
+                a.wide = 1;
                 encode(
                     "maya_sort_runs",
                     &a,
@@ -1070,4 +1409,107 @@ kernel void coder_embedding_q5(device const uchar *bytes [[buffer(0)]],
             op.shape.clone(),
         ))
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn maya_topk_rows_wide_matches_exact_topk() -> anyhow::Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    let visible = [
+        0usize, 1, 511, 512, 513, 1024, 1025, 2049, 4096, 8193, 16384,
+    ];
+    let width = 16384usize;
+    let rows = visible.len();
+    let mut host = vec![0f32; rows * width];
+    for (r, &v) in visible.iter().enumerate() {
+        for c in 0..width {
+            // Mix distinct values, ties, and negative scores; fill invisible
+            // tail with +1e6 to prove causal bounds never leak.
+            host[r * width + c] = if c < v {
+                if c % 97 == 0 {
+                    42.5
+                } else {
+                    (((c * 2654435761usize + r * 40503) % 100_003) as f32) * 1e-3 - 50.0
+                }
+            } else {
+                1e6
+            };
+        }
+    }
+    let scores = Tensor::from_vec(host.clone(), (rows, width), &device)?;
+    let (ids_opt, meta) = topk_rows(&scores, &visible, 512)?;
+    let ids = ids_opt
+        .expect("non-empty wide topk_rows")
+        .to_vec1::<f32>()?;
+    for (r, &v) in visible.iter().enumerate() {
+        let offset = meta[2 * r] as usize;
+        let count = meta[2 * r + 1] as usize;
+        assert_eq!(count, v.min(512), "row {r} count mismatch");
+        let got: Vec<usize> = ids[offset..offset + count]
+            .iter()
+            .map(|&x| x as usize)
+            .collect();
+        let mut expected: Vec<usize> = (0..v).collect();
+        expected.sort_by(|&a, &b| {
+            host[r * width + b]
+                .total_cmp(&host[r * width + a])
+                .then_with(|| a.cmp(&b))
+        });
+        expected.truncate(count);
+        assert_eq!(got, expected, "row {r} (visible={v}) top-512 mismatch");
+    }
+    device.synchronize()?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn maya_topk_tie_breaking_unified_across_all_kernels() -> anyhow::Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    // Explicit tie counterexample: scores = [0.0, 0.0, 0.0, 1.0], keep = 3
+    // must yield [3, 0, 1] identically across CPU ops::topk, Metal ops::topk,
+    // maya_topk_rows (width <= 1024), and maya_topk_rows_wide (width > 1024).
+    let tiny = [0.0f32, 0.0, 0.0, 1.0];
+    let cpu_tiny = topk(&Tensor::new(&tiny, &candle_core::Device::Cpu)?, 3)?.to_vec1::<f32>()?;
+    let metal_tiny = topk(&Tensor::new(&tiny, &device)?, 3)?.to_vec1::<f32>()?;
+    assert_eq!(cpu_tiny, vec![3.0, 0.0, 1.0]);
+    assert_eq!(metal_tiny, cpu_tiny);
+
+    // Tile-size invariance: the exact same row (visible = 600 with heavy ties)
+    // placed inside a narrow tile (width = 1024 -> maya_topk_rows) vs a wide
+    // tile (width = 2048 -> maya_topk_rows_wide) must match per-row ops::topk.
+    let vis = 600usize;
+    let row_scores: Vec<f32> = (0..vis)
+        .map(|i| match i % 7 {
+            0..=2 => 0.0,
+            3 | 4 => 1.5,
+            _ => 3.0,
+        })
+        .collect();
+    let expected = topk(&Tensor::new(row_scores.as_slice(), &device)?, 512)?.to_vec1::<f32>()?;
+    let expected_cpu = topk(
+        &Tensor::new(row_scores.as_slice(), &candle_core::Device::Cpu)?,
+        512,
+    )?
+    .to_vec1::<f32>()?;
+    assert_eq!(expected, expected_cpu);
+
+    for width in [1024usize, 2048usize] {
+        let mut host = vec![1e6f32; width];
+        host[..vis].copy_from_slice(&row_scores);
+        let scores = Tensor::from_vec(host, (1, width), &device)?;
+        let (ids, meta) = topk_rows(&scores, &[vis], 512)?;
+        assert_eq!(meta, vec![0, 512]);
+        let got = ids.expect("non-empty ids").to_vec1::<f32>()?;
+        assert_eq!(
+            got, expected,
+            "topk_rows width={width} diverged from ops::topk on tied scores"
+        );
+    }
+    device.synchronize()?;
+    Ok(())
 }

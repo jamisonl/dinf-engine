@@ -975,6 +975,11 @@ pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+#[inline]
+pub(super) fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Enable bounded cache snapshots independently of synchronized timing.
 /// Snapshots are published under the existing whole-forward cache lock.
 pub fn set_cache_diagnostics_enabled(enabled: bool) {

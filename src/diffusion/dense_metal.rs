@@ -6,7 +6,35 @@ use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::DeviceId;
 use candle_core::{CpuStorage, CustomOp2, DType, Layout, MetalStorage, Result, Shape, Tensor};
 use candle_metal_kernels::metal::ComputePipeline;
-use objc2_metal::{MTLCompileOptions, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLSize};
+use objc2_metal::{
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
+    MTLSize,
+};
+
+const TILE_ROWS: usize = 128;
+const TILE_COLS: usize = 64;
+/// Maximum `inner` dimension so a `TILE_ROWS x inner` BF16 tile tensor stays
+/// within signed `int32_t` byte addressing (`TILE_ROWS * inner * 2 <= i32::MAX`).
+const MAX_INNER_DIM: usize = (i32::MAX as usize) / (TILE_ROWS * 2);
+
+fn supports_dims(rows: usize, columns: usize, inner: usize, max_buffer_bytes: usize) -> bool {
+    if rows == 0
+        || columns == 0
+        || inner == 0
+        || !inner.is_multiple_of(32)
+        || inner > MAX_INNER_DIM
+        || rows > (u32::MAX as usize) - TILE_ROWS
+        || columns > (u32::MAX as usize) - TILE_COLS
+    {
+        return false;
+    }
+    let fits_buffer = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .and_then(|elems| elems.checked_mul(2))
+            .is_some_and(|bytes| bytes <= max_buffer_bytes)
+    };
+    fits_buffer(rows, inner) && fits_buffer(columns, inner) && fits_buffer(rows, columns)
+}
 
 fn pipeline(device: &candle_core::MetalDevice) -> Result<Option<ComputePipeline>> {
     static CACHE: OnceLock<Mutex<HashMap<DeviceId, Option<ComputePipeline>>>> = OnceLock::new();
@@ -41,7 +69,12 @@ fn pipeline(device: &candle_core::MetalDevice) -> Result<Option<ComputePipeline>
             .map_err(candle_core::Error::wrap)
     })();
     let pipeline = match compiled {
-        Ok(pipeline) if pipeline.max_total_threads_per_threadgroup() >= 128 => Some(pipeline),
+        Ok(pipeline)
+            if pipeline.max_total_threads_per_threadgroup() >= 128
+                && pipeline.as_ref().threadExecutionWidth() == 32 =>
+        {
+            Some(pipeline)
+        }
         Ok(_) => None,
         Err(error) => {
             tracing::warn!(%error, "BF16 Metal 4 diffusion matmul unavailable; using Candle");
@@ -72,11 +105,16 @@ pub(super) fn try_linear(input: &Tensor, weight: &Tensor) -> Result<Option<Tenso
         || columns == 0
         || !inner.is_multiple_of(32)
         || input.dim(candle_core::D::Minus1)? != inner
-        || input.elem_count() / inner < 16
     {
         return Ok(None);
     }
-    let Some(pipeline) = pipeline(input.device().as_metal_device()?)? else {
+    let rows = input.elem_count() / inner;
+    let metal = input.device().as_metal_device()?;
+    let max_buffer_bytes = metal.metal_device().as_ref().maxBufferLength();
+    if rows < 16 || !supports_dims(rows, columns, inner, max_buffer_bytes) {
+        return Ok(None);
+    }
+    let Some(pipeline) = pipeline(metal)? else {
         return Ok(None);
     };
     Ok(Some(input.contiguous()?.apply_op2_no_bwd(
@@ -99,7 +137,6 @@ fn checked_offset(storage: &MetalStorage, layout: &Layout) -> Result<usize> {
     if storage.dtype() != DType::BF16
         || !layout.is_contiguous()
         || count == 0
-        || count > i32::MAX as usize
         || end > storage.buffer().length()
     {
         candle_core::bail!("invalid BF16 diffusion dense buffer");
@@ -138,11 +175,14 @@ impl CustomOp2 for Dense {
             candle_core::bail!("invalid diffusion dense shapes or devices");
         }
         let rows = il.shape().elem_count() / inner;
+        let device = input.device();
+        let max_buffer_bytes = device.metal_device().as_ref().maxBufferLength();
+        if !supports_dims(rows, columns, inner, max_buffer_bytes) {
+            candle_core::bail!("diffusion dense shape exceeds kernel or buffer bounds");
+        }
         let count = rows
             .checked_mul(columns)
-            .filter(|n| *n <= i32::MAX as usize)
             .ok_or_else(|| candle_core::Error::Msg("diffusion dense output too large".into()))?;
-        let device = input.device();
         let output = device
             .new_buffer_builder()
             .with_size_for(count, DType::BF16)
@@ -255,6 +295,24 @@ mod tests {
         assert!(try_linear(&x.to_dtype(DType::F32)?, &w.to_dtype(DType::F32)?)?.is_none());
         assert!(try_linear(&x.narrow(0, 0, 1)?, &w)?.is_none());
         assert!(try_linear(&x, &cpu_w)?.is_none());
+        // Bounds checks must reject oversized shapes cleanly before contiguous copies.
+        assert!(supports_dims(131_072, 4096, 12_288, 8 * 1024 * 1024 * 1024));
+        assert!(!supports_dims(
+            131_072,
+            4096,
+            12_288,
+            2 * 1024 * 1024 * 1024
+        ));
+        assert!(!supports_dims(
+            16,
+            32,
+            (MAX_INNER_DIM + 32) & !31,
+            usize::MAX
+        ));
+        let huge_inner = (MAX_INNER_DIM + 32) & !31;
+        let huge_x = Tensor::zeros((1, 1), DType::BF16, &device)?.broadcast_as((16, huge_inner))?;
+        let huge_w = Tensor::zeros((1, 1), DType::BF16, &device)?.broadcast_as((32, huge_inner))?;
+        assert!(try_linear(&huge_x, &huge_w)?.is_none());
         if !supports_device(device.as_metal_device()?) {
             return Ok(());
         }

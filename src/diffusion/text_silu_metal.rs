@@ -3,48 +3,58 @@ use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::DeviceId;
 use candle_core::{CpuStorage, CustomOp1, DType, Layout, MetalStorage, Result, Shape, Tensor};
 use candle_metal_kernels::metal::{ComputeCommandEncoder, ComputePipeline};
-use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode, MTLSize};
+use objc2_metal::{
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLMathFloatingPointFunctions,
+    MTLMathMode, MTLSize,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
 };
 const SOURCE: &str = include_str!("text_silu_metal.metal");
 const MAX_VALUES: usize = 4 * 1024 * 1024;
-const MAX_CHUNKED_VALUES: usize = 16 * 1024 * 1024;
 fn admitted(n: usize) -> bool {
     n > 0 && n <= MAX_VALUES
 }
 
-fn chunked_admitted(n: usize) -> bool {
-    n > 0 && n <= MAX_CHUNKED_VALUES
+fn chunked_admitted(n: usize, max_buffer_bytes: usize) -> bool {
+    n > 0
+        && n.checked_mul(DType::BF16.size_in_bytes())
+            .is_some_and(|bytes| bytes <= max_buffer_bytes)
 }
 
-// Image gates can exceed one text-sized dispatch. Bound the whole BF16 input
-// and output to 32 MiB each before copying; keep every F32 dispatch at the
-// unchanged four-million-value limit. The scalar formula is unchanged.
+// Image and long-prompt gates exceed one 4M-element dispatch. Chunk in 4M-element
+// slices directly in BF16 (no F32 intermediate buffers) bounded only by Metal's
+// device buffer limit.
 pub(super) fn try_silu_chunked(x: &Tensor) -> Result<Option<Tensor>> {
     if x.dtype() != DType::BF16
         || !(1..=4).contains(&x.rank())
-        || !chunked_admitted(x.elem_count())
         || !super::text_linear_mps::supported_device(x.device())
     {
         return Ok(None);
     }
-    if admitted(x.elem_count()) {
+    let n = x.elem_count();
+    let dev = x.device().as_metal_device()?;
+    if !chunked_admitted(n, dev.metal_device().as_ref().maxBufferLength()) {
+        return Ok(None);
+    }
+    if admitted(n) {
         return try_silu(x);
     }
+    let Some(pipe) = pipeline(dev)? else {
+        return Ok(None);
+    };
     let flat = x.contiguous()?.flatten_all()?;
-    let mut chunks = Vec::with_capacity(x.elem_count().div_ceil(MAX_VALUES));
-    for start in (0..x.elem_count()).step_by(MAX_VALUES) {
-        let chunk = flat.narrow(0, start, MAX_VALUES.min(x.elem_count() - start))?;
-        let output = try_silu(&chunk)?
-            .ok_or_else(|| candle_core::Error::Msg("admitted BF16 SiLU chunk declined".into()))?;
-        chunks.push(output);
+    let mut chunks = Vec::with_capacity(n.div_ceil(MAX_VALUES));
+    let op = Silu { pipe };
+    for start in (0..n).step_by(MAX_VALUES) {
+        let chunk = flat.narrow(0, start, MAX_VALUES.min(n - start))?;
+        chunks.push(chunk.apply_op1_no_bwd(&op)?);
     }
     Ok(Some(Tensor::cat(&chunks, 0)?.reshape(x.dims())?))
 }
-static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, ComputePipeline>>> = OnceLock::new();
-fn pipeline(device: &candle_core::MetalDevice) -> Result<ComputePipeline> {
+static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, Option<ComputePipeline>>>> = OnceLock::new();
+fn pipeline(device: &candle_core::MetalDevice) -> Result<Option<ComputePipeline>> {
     let mut cache = PIPELINES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -66,6 +76,11 @@ fn pipeline(device: &candle_core::MetalDevice) -> Result<ComputePipeline> {
         .metal_device()
         .new_compute_pipeline_state_with_function(&f)
         .map_err(candle_core::Error::wrap)?;
+    let max_tg_mem = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    let p = (p.max_total_threads_per_threadgroup() >= 256
+        && p.as_ref().threadExecutionWidth() == 32
+        && p.as_ref().staticThreadgroupMemoryLength() <= max_tg_mem)
+        .then_some(p);
     if cache.len() >= 16 {
         cache.clear();
     }
@@ -82,14 +97,15 @@ pub(super) fn try_silu(x: &Tensor) -> Result<Option<Tensor>> {
     if !admitted(x.elem_count()) {
         return Ok(None);
     }
-    // The input stays BF16; evaluate the scalar expression in F32 and round once.
-    let y = x
-        .contiguous()?
-        .to_dtype(DType::F32)?
-        .apply_op1_no_bwd(&Silu)?;
-    Ok(Some(y.to_dtype(DType::BF16)?))
+    let Some(pipe) = pipeline(x.device().as_metal_device()?)? else {
+        return Ok(None);
+    };
+    // Read and write BF16 directly while evaluating the scalar expression in F32.
+    Ok(Some(x.contiguous()?.apply_op1_no_bwd(&Silu { pipe })?))
 }
-struct Silu;
+struct Silu {
+    pipe: ComputePipeline,
+}
 fn grid(n: usize) -> MTLSize {
     MTLSize {
         width: n,
@@ -108,27 +124,26 @@ impl CustomOp1 for Silu {
         let n = l.shape().elem_count();
         let offset = l
             .start_offset()
-            .checked_mul(4)
+            .checked_mul(2)
             .ok_or_else(|| candle_core::Error::Msg("text silu offset".into()))?;
-        if x.dtype() != DType::F32
+        if x.dtype() != DType::BF16
             || !l.is_contiguous()
             || !admitted(n)
             || offset
-                .checked_add(n * 4)
+                .checked_add(n * 2)
                 .is_none_or(|end| end > x.buffer().length())
         {
             candle_core::bail!("text silu span");
         }
         let dev = x.device();
-        let p = pipeline(dev)?;
         let out = dev
             .new_buffer_builder()
-            .with_size_for(n, DType::F32)
-            .with_label("text-silu-f32")
+            .with_size_for(n, DType::BF16)
+            .with_label("text-silu-bf16")
             .build()?;
         {
             let encoder = dev.command_encoder()?;
-            encoder.set_compute_pipeline_state(&p);
+            encoder.set_compute_pipeline_state(&self.pipe);
             let e: &ComputeCommandEncoder = encoder.as_ref();
             e.set_input_buffer(0, Some(x.buffer()), offset);
             e.set_output_buffer(1, Some(&out), 0);
@@ -136,7 +151,7 @@ impl CustomOp1 for Silu {
             e.dispatch_thread_groups(grid(n.div_ceil(256)), grid(256));
         }
         Ok((
-            MetalStorage::new(out, dev.clone(), n, DType::F32),
+            MetalStorage::new(out, dev.clone(), n, DType::BF16),
             l.shape().clone(),
         ))
     }
@@ -156,8 +171,7 @@ mod tests {
     #[test]
     fn views_f64_and_declines() -> Result<()> {
         assert!(try_silu(&Tensor::zeros((2, 3), DType::BF16, &Device::Cpu)?)?.is_none());
-        let Ok(dev) = Device::new_metal(0) else {
-            assert!(std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none());
+        let Some(dev) = crate::test_metal_device() else {
             return Ok(());
         };
         if !super::super::text_linear_mps::supported_device(&dev) {
@@ -192,20 +206,27 @@ mod chunked_tests {
 
     #[test]
     fn whole_bounds_and_declines() -> Result<()> {
-        assert!(!chunked_admitted(0));
-        assert!(chunked_admitted(MAX_VALUES));
-        assert!(chunked_admitted(MAX_CHUNKED_VALUES));
-        assert!(!chunked_admitted(MAX_CHUNKED_VALUES + 1));
-        assert!(!chunked_admitted(usize::MAX));
+        let cap_1gib = 1024 * 1024 * 1024;
+        assert!(!chunked_admitted(0, cap_1gib));
+        assert!(chunked_admitted(MAX_VALUES, cap_1gib));
+        // 1024x1024 (4096 * 12288) and 2048x2048 (16384 * 12288) SwiGLU gates must be admitted.
+        assert!(chunked_admitted(4096 * 12288, cap_1gib));
+        assert!(chunked_admitted(16384 * 12288, cap_1gib));
+        assert!(!chunked_admitted(cap_1gib / 2 + 1, cap_1gib));
+        assert!(!chunked_admitted(usize::MAX, cap_1gib));
         assert!(try_silu_chunked(&Tensor::zeros((2, 3), DType::BF16, &Device::Cpu)?)?.is_none());
         let Some(dev) = crate::test_metal_device() else {
             return Ok(());
         };
         assert!(try_silu_chunked(&Tensor::zeros((2, 3), DType::F32, &dev)?)?.is_none());
         assert!(try_silu_chunked(&Tensor::zeros((), DType::BF16, &dev)?)?.is_none());
-        assert!(
-            try_silu_chunked(&Tensor::zeros(MAX_CHUNKED_VALUES + 1, DType::BF16, &dev)?)?.is_none()
-        );
+        let max_buf = dev
+            .as_metal_device()?
+            .metal_device()
+            .as_ref()
+            .maxBufferLength();
+        let oversized = Tensor::zeros(1, DType::BF16, &dev)?.broadcast_as(max_buf / 2 + 1)?;
+        assert!(try_silu_chunked(&oversized)?.is_none());
         Ok(())
     }
 

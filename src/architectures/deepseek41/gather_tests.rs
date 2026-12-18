@@ -390,3 +390,37 @@ fn deepseek41_metal_paged_gather_completion_and_fork_lifetime() -> Result<()> {
     println!("gather lifetime evidence: {evidence}");
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deepseek41_metal_gather_with_raw_exact() -> Result<()> {
+    let d = Device::new_metal(0)?;
+    for width in [129, 512] {
+        for rows in [17usize, 512, 24 * 256 + 17] {
+            let f = Fixture::new(&sizes(rows), width, &d, true)?;
+            let raw_rows = 128usize;
+            let raw_host = (0..raw_rows * width)
+                .map(|i| {
+                    if i == 3 {
+                        -0.0f32
+                    } else if i == 7 {
+                        f32::from_bits(0x7fc0_1234)
+                    } else {
+                        ((i * 19 + 5) % 997) as f32 * 0.125
+                    }
+                })
+                .collect::<Vec<_>>();
+            let raw = Tensor::from_vec(raw_host.clone(), (raw_rows, width), &d)?;
+            let combined = super::gather_with_raw(&raw, &f.ids, &f.chunks, width, f.rows)?;
+            let gathered = gather(&f.ids, &f.chunks, width, f.rows)?;
+            let expected = Tensor::cat(&[&raw, &gathered], 0)?;
+            assert_eq!(
+                bits(&combined)?,
+                bits(&expected)?,
+                "gather_with_raw mismatch width={width} rows={rows}"
+            );
+        }
+    }
+    d.synchronize()?;
+    Ok(())
+}

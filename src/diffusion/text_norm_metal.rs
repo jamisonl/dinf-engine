@@ -3,7 +3,10 @@ use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::DeviceId;
 use candle_core::{CpuStorage, CustomOp2, DType, Layout, MetalStorage, Result, Shape, Tensor};
 use candle_metal_kernels::metal::{Buffer, ComputeCommandEncoder, ComputePipeline};
-use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode, MTLSize};
+use objc2_metal::{
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLMathFloatingPointFunctions,
+    MTLMathMode, MTLSize,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -44,8 +47,8 @@ fn plan(rows: usize, width: usize) -> Option<Plan> {
     Some(p)
 }
 type Pipelines = [ComputePipeline; 4];
-static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, Pipelines>>> = OnceLock::new();
-fn pipelines(device: &candle_core::MetalDevice) -> Result<Pipelines> {
+static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, Option<Pipelines>>>> = OnceLock::new();
+fn pipelines(device: &candle_core::MetalDevice) -> Result<Option<Pipelines>> {
     let mut cache = PIPELINES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -60,26 +63,61 @@ fn pipelines(device: &candle_core::MetalDevice) -> Result<Pipelines> {
         .metal_device()
         .new_library_with_source(SOURCE, Some(&options))
         .map_err(candle_core::Error::wrap)?;
-    let make = |name| -> Result<ComputePipeline> {
+    let max_tg_mem = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    let make = |name| -> Result<Option<ComputePipeline>> {
         let f = lib
             .get_function(name, None)
             .map_err(candle_core::Error::wrap)?;
-        device
+        let p = device
             .metal_device()
             .new_compute_pipeline_state_with_function(&f)
-            .map_err(candle_core::Error::wrap)
+            .map_err(candle_core::Error::wrap)?;
+        if p.max_total_threads_per_threadgroup() < 256
+            || p.as_ref().threadExecutionWidth() != 32
+            || p.as_ref().staticThreadgroupMemoryLength() > max_tg_mem
+        {
+            return Ok(None);
+        }
+        Ok(Some(p))
     };
-    let p = [
+    let p = match (
         make("square_input")?,
         make("mean_row")?,
         make("mean_chunk")?,
         make("finish_norm")?,
-    ];
+    ) {
+        (Some(a), Some(b), Some(c), Some(d)) => Some([a, b, c, d]),
+        _ => None,
+    };
     if cache.len() >= 16 {
         cache.clear();
     }
     cache.insert(device.id(), p.clone());
     Ok(p)
+}
+fn chunk_row_splits(total_rows: usize, width: usize) -> Option<Vec<usize>> {
+    if total_rows < 2 || !matches!(width, 128 | 4096) {
+        return None;
+    }
+    let max_chunk_rows = MAX_VALUES / width;
+    if total_rows <= max_chunk_rows {
+        return Some(vec![total_rows]);
+    }
+    // Keep every chunk >= 512 rows so multi-chunk dispatches preserve the same
+    // reduction tree (lanes/segments) as single-dispatch Cached steps.
+    let mut splits = Vec::with_capacity(total_rows.div_ceil(max_chunk_rows));
+    let mut remaining = total_rows;
+    while remaining > max_chunk_rows {
+        let take = if remaining <= max_chunk_rows + 512 {
+            remaining / 2
+        } else {
+            max_chunk_rows
+        };
+        splits.push(take);
+        remaining -= take;
+    }
+    splits.push(remaining);
+    Some(splits)
 }
 pub(super) fn try_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Option<Tensor>> {
     if x.dtype() != DType::BF16
@@ -90,17 +128,49 @@ pub(super) fn try_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Option<Tensor
         || !eps.is_finite()
         || eps <= 0.0
         || !(eps as f32).is_finite()
+        || (eps as f32) <= 0.0
     {
         return Ok(None);
     }
     let width = *x.dims().last().unwrap();
-    if width == 0 || w.dims() != [width] || plan(x.elem_count() / width, width).is_none() {
+    if width == 0 || w.dims() != [width] {
         return Ok(None);
     }
-    Ok(Some(x.contiguous()?.apply_op2_no_bwd(
-        &w.contiguous()?,
-        &Norm { eps: eps as f32 },
-    )?))
+    let total_rows = x.elem_count() / width;
+    let Some(splits) = chunk_row_splits(total_rows, width) else {
+        return Ok(None);
+    };
+    let dev = x.device().as_metal_device()?;
+    let max_buf = dev.metal_device().as_ref().maxBufferLength();
+    if x.elem_count()
+        .checked_mul(2)
+        .is_none_or(|bytes| bytes > max_buf)
+    {
+        return Ok(None);
+    }
+    let Some(pipes) = pipelines(dev)? else {
+        return Ok(None);
+    };
+    let norm = Norm {
+        eps: eps as f32,
+        pipes,
+    };
+    if splits.len() == 1 {
+        return Ok(Some(
+            x.contiguous()?.apply_op2_no_bwd(&w.contiguous()?, &norm)?,
+        ));
+    }
+    let orig_dims = x.dims().to_vec();
+    let flat = x.contiguous()?.reshape((total_rows, width))?;
+    let w_contig = w.contiguous()?;
+    let mut chunks = Vec::with_capacity(splits.len());
+    let mut row_start = 0;
+    for chunk_rows in splits {
+        let slice = flat.narrow(0, row_start, chunk_rows)?;
+        chunks.push(slice.apply_op2_no_bwd(&w_contig, &norm)?);
+        row_start += chunk_rows;
+    }
+    Ok(Some(Tensor::cat(&chunks, 0)?.reshape(orig_dims)?))
 }
 fn span(x: &MetalStorage, l: &Layout) -> Result<usize> {
     let offset = l
@@ -151,6 +221,7 @@ fn reduce(
 }
 struct Norm {
     eps: f32,
+    pipes: Pipelines,
 }
 impl CustomOp2 for Norm {
     fn name(&self) -> &'static str {
@@ -185,7 +256,7 @@ impl CustomOp2 for Norm {
         let p = plan(n / width, width)
             .ok_or_else(|| candle_core::Error::Msg("text norm dimensions".into()))?;
         let dev = x.device();
-        let pipes = pipelines(dev)?;
+        let pipes = &self.pipes;
         let square = dev
             .new_buffer_builder()
             .with_size_for(n, DType::F32)
@@ -276,6 +347,29 @@ mod tests {
         for (rows, width) in [(0, 128), (1, 128), (2, 127), (usize::MAX, 4096)] {
             assert!(plan(rows, width).is_none());
         }
+        // Step-0 1024x1024 (32 * 4097 = 131,104 rows of width 128) and 2048x2048
+        // chunk cleanly with every chunk >= 512 rows (matching Cached reduction plan).
+        let splits_1k = chunk_row_splits(32 * 4097, 128).unwrap();
+        assert_eq!(splits_1k.iter().sum::<usize>(), 32 * 4097);
+        assert!(
+            splits_1k
+                .iter()
+                .all(|&r| r >= 512 && plan(r, 128).unwrap().chunk)
+        );
+        let splits_2k = chunk_row_splits(32 * 20480, 128).unwrap();
+        assert_eq!(splits_2k.iter().sum::<usize>(), 32 * 20480);
+        assert!(
+            splits_2k
+                .iter()
+                .all(|&r| r >= 512 && plan(r, 128).unwrap().chunk)
+        );
+        let splits_4k = chunk_row_splits(4097, 4096).unwrap();
+        assert_eq!(splits_4k.iter().sum::<usize>(), 4097);
+        assert!(
+            splits_4k
+                .iter()
+                .all(|&r| r >= 512 && !plan(r, 4096).unwrap().chunk)
+        );
     }
     #[test]
     fn views_f64_and_declines() -> Result<()> {
@@ -332,7 +426,30 @@ mod tests {
             assert!(try_norm(&x.to_dtype(DType::F32)?, &w.to_dtype(DType::F32)?, 1e-6)?.is_none());
             assert!(try_norm(&x, &w, f64::NAN)?.is_none());
             assert!(try_norm(&x, &w, 0.0)?.is_none());
+            // Positive f64 eps that underflows to 0.0f32 must be declined to avoid 1/sqrt(0).
+            assert!(try_norm(&x, &w, 1e-50_f64)?.is_none());
             assert!(try_norm(&x, &w.narrow(0, 0, width - 1)?, 1e-6)?.is_none());
+        }
+        // Exercise the >16M multi-chunk path (Step-0 1024x1024 shape: 4097 x 4096).
+        let row_vals = [0.125f32, 0.375, 0.625, 0.875].repeat(4096 / 4);
+        let weights = [0.75f32, 1.0, 1.25, 1.5].repeat(4096 / 4);
+        let row = Tensor::from_vec(row_vals, (1, 4096), &device)?.to_dtype(DType::BF16)?;
+        let w = Tensor::from_vec(weights, 4096, &device)?.to_dtype(DType::BF16)?;
+        let two_row = Tensor::cat(&[&row, &row], 0)?;
+        let ref_row = try_norm(&two_row, &w, 1e-6)?
+            .unwrap()
+            .narrow(0, 0, 1)?
+            .flatten_all()?
+            .to_vec1::<bf16>()?;
+        let chunked_in = row.broadcast_as((4097, 4096))?;
+        let chunked_out = try_norm(&chunked_in, &w, 1e-6)?.unwrap();
+        assert_eq!(chunked_out.dims(), &[4097, 4096]);
+        for check_row in [0, 2047, 2048, 4096] {
+            let got = chunked_out
+                .narrow(0, check_row, 1)?
+                .flatten_all()?
+                .to_vec1::<bf16>()?;
+            assert_eq!(got, ref_row, "chunked row {check_row} diverged");
         }
         Ok(())
     }

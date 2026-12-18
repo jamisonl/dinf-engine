@@ -1126,7 +1126,8 @@ extern "C" __global__ void q4_route_topk(
         return;
     }
     const float *l = logits + (long long) token * stride;
-    const float logit = tid < experts ? l[tid] : Q4_NEG_INF;
+    const float raw_logit = tid < experts ? l[tid] : Q4_NEG_INF;
+    const float logit = isfinite(raw_logit) ? raw_logit : Q4_NEG_INF;
     float peak = q4_warp_max(logit);
     if (lane == 0) {
         partials[tid >> 5] = peak;
@@ -1137,7 +1138,7 @@ extern "C" __global__ void q4_route_topk(
         peak = fmaxf(peak, partials[warp]);
     }
     __syncthreads();
-    const float e = tid < experts ? expf(logit - peak) : 0.0f;
+    const float e = (tid < experts && isfinite(peak)) ? expf(logit - peak) : 0.0f;
     float sum = q4_warp_sum(e);
     if (lane == 0) {
         partials[tid >> 5] = sum;
@@ -1147,7 +1148,8 @@ extern "C" __global__ void q4_route_topk(
     for (int warp = 0; warp < 8; ++warp) {
         sum += partials[warp];
     }
-    const float p = e / sum;
+    const float raw_p = (tid < experts && isfinite(sum) && sum > 0.0f) ? (e / sum) : 0.0f;
+    const float p = isfinite(raw_p) ? raw_p : 0.0f;
     prob[tid] = p;
     __syncthreads();
     if (tid < 32) {
@@ -1180,16 +1182,22 @@ extern "C" __global__ void q4_route_topk(
                     best_i = o_i;
                 }
             }
+            const int safe_i = (best_i >= 0 && best_i < experts)
+                ? best_i
+                : (k < experts ? k : 0);
+            const float safe_p = (best_i >= 0 && best_i < experts && isfinite(best_p) && best_p >= 0.0f)
+                ? best_p
+                : 0.0f;
             if (tid == 0) {
-                ids[(long long) token * top_k + k] = (unsigned int) best_i;
-                total += best_p;
+                ids[(long long) token * top_k + k] = (unsigned int) safe_i;
+                total += safe_p;
             }
             if (tid == k) {
-                sel_val = best_p;
+                sel_val = safe_p;
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                if (tid + 32 * j == best_i) {
+                if (tid + 32 * j == safe_i) {
                     p_reg[j] = -1.0f;
                 }
             }
@@ -1507,8 +1515,21 @@ extern "C" __global__ void q4_attn_gate(
 }
 
 // One block per query: the n_top highest-scoring pools among the query's
+// Order-preserving float -> u32 key: NaN sorts lowest (0u), -0.0f maps to +0.0f,
+// and all finite/infinite values map monotonically into [1u, 0xff800000u].
+__device__ __forceinline__ unsigned int q4_float_to_sortable_u32(float v) {
+    if (isnan(v)) {
+        return 0u;
+    }
+    if (v == 0.0f) {
+        v = 0.0f;
+    }
+    const unsigned int bits = __float_as_uint(v);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
 // first `visible` pools (ties to the lower pool), written in ascending pool
-// order. Scores are non-negative, so their bit patterns order like the values.
+// order.
 extern "C" __global__ void q4_qsa_select(
     const float *scores, long long score_stride, unsigned int *selected,
     int queries, int n_top, int kpool, long long first_rank) {
@@ -1521,18 +1542,19 @@ extern "C" __global__ void q4_qsa_select(
     if (query >= queries) {
         return;
     }
-    const int visible = (int) ((first_rank + query + 1) / kpool);
-    const unsigned int *row = (const unsigned int *) (scores + (long long) query * score_stride);
+    const int visible = max(0, (int) ((first_rank + query + 1) / kpool));
+    const float *row = scores + (long long) query * score_stride;
     const int chunk = (visible + (int) blockDim.x - 1) / (int) blockDim.x;
     const int begin = min(tid * chunk, visible);
     const int end = min(begin + chunk, visible);
     unsigned int low = 0u;
-    unsigned int high = 0x7f800000u;
+    unsigned int high = 0xffffffffu;
     while (low < high) {
-        const unsigned int middle = low + (high - low + 1u) / 2u;
+        const unsigned int diff = high - low;
+        const unsigned int middle = low + (diff >> 1) + (diff & 1u);
         int count = 0;
         for (int pool = begin; pool < end; ++pool) {
-            count += row[pool] >= middle ? 1 : 0;
+            count += q4_float_to_sortable_u32(row[pool]) >= middle ? 1 : 0;
         }
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
@@ -1556,8 +1578,9 @@ extern "C" __global__ void q4_qsa_select(
     int greater = 0;
     int equal = 0;
     for (int pool = begin; pool < end; ++pool) {
-        greater += row[pool] > low ? 1 : 0;
-        equal += row[pool] == low ? 1 : 0;
+        const unsigned int bits = q4_float_to_sortable_u32(row[pool]);
+        greater += bits > low ? 1 : 0;
+        equal += bits == low ? 1 : 0;
     }
     greater_count[tid] = greater;
     equal_count[tid] = equal;
@@ -1572,17 +1595,23 @@ extern "C" __global__ void q4_qsa_select(
         }
         greater_total += greater_count[other];
     }
-    const int equal_taken = n_top - greater_total;
+    const int equal_taken = max(0, n_top - greater_total);
     int position = greater_before + min(equal_before, equal_taken);
     int equal_seen = equal_before;
     unsigned int *out = selected + (long long) query * n_top;
     for (int pool = begin; pool < end; ++pool) {
-        const unsigned int bits = row[pool];
+        const unsigned int bits = q4_float_to_sortable_u32(row[pool]);
         if (bits > low) {
-            out[position++] = (unsigned int) pool;
+            if (position >= 0 && position < n_top) {
+                out[position] = (unsigned int) pool;
+            }
+            ++position;
         } else if (bits == low) {
             if (equal_seen < equal_taken) {
-                out[position++] = (unsigned int) pool;
+                if (position >= 0 && position < n_top) {
+                    out[position] = (unsigned int) pool;
+                }
+                ++position;
             }
             ++equal_seen;
         }

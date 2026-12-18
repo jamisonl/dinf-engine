@@ -2127,3 +2127,227 @@ fn attention_v2_metal_full_tile_prior_interval_short_slice_and_loan_rejection() 
     drop(leases);
     Ok(())
 }
+
+#[test]
+fn deepseek41_embedding_row_dispatches_by_dtype_and_rejects_bf16() -> Result<()> {
+    use candle_core::quantized::{GgmlDType, QTensor};
+
+    let width = 256usize;
+    let vals: Vec<f32> = (0..2 * width)
+        .map(|i| ((i * 29 % 127) as f32 - 63.0) / 32.0)
+        .collect();
+    let src = Tensor::from_vec(vals, (2, width), &Device::Cpu)?;
+
+    let q8 = QTensor::quantize(&src, GgmlDType::Q8_0)?;
+    let q8_raw = RawTensor::new(
+        vec![2, width],
+        DeepSeek4DType::Q8_0,
+        Tensor::from_vec(q8.data()?.to_vec(), q8.data()?.len(), &Device::Cpu)?,
+    )?;
+    let got_q8 = super::embedding_row(&q8_raw, 1, width)?.to_vec2::<f32>()?;
+    let want_q8 = ops::embedding(q8_raw.bytes(), 1, width)?.to_vec2::<f32>()?;
+    assert_eq!(got_q8, want_q8);
+
+    // BF16 token_embd.weight must fail explicitly instead of silently decoding
+    // bytes as Q5_K or Q8_0 (M11 regression).
+    let bf16_bytes = vec![0u8; 2 * width * 2];
+    let bf16_raw = RawTensor::new(
+        vec![2, width],
+        DeepSeek4DType::BF16,
+        Tensor::from_vec(bf16_bytes, 2 * width * 2, &Device::Cpu)?,
+    )?;
+    let err = super::embedding_row(&bf16_raw, 0, width)
+        .err()
+        .context("BF16 embedding must be rejected")?;
+    assert!(err.to_string().contains("BF16"), "{err:#}");
+
+    #[cfg(target_os = "macos")]
+    if let Some(device) = crate::test_metal_device() {
+        let q5 = QTensor::quantize(&src, GgmlDType::Q5K)?;
+        let q5_raw = RawTensor::new(
+            vec![2, width],
+            DeepSeek4DType::Q5K,
+            Tensor::from_vec(q5.data()?.to_vec(), q5.data()?.len(), &device)?,
+        )?;
+        let got_q5 = super::embedding_row(&q5_raw, 1, width)?.to_vec2::<f32>()?;
+        let want_q5 = ops::embedding_q5(q5_raw.bytes(), 1, width)?.to_vec2::<f32>()?;
+        assert_eq!(got_q5, want_q5);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deepseek41_prefill_scratch_reuses_private_buffer_under_bounded_scope() -> Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    let metal = device.as_metal_device()?;
+    let _scratch =
+        crate::architectures::deepseek4_qmatmul::prefill_mm::PrefillScratchScope::enter(&device)?;
+    let _bounded =
+        crate::architectures::deepseek4_qmatmul::BoundedPrefillScope::enter(&device, true)?;
+
+    // 64 MiB exact power-of-two buffer (matching attend_tile's [512*64, 512]
+    // RoPE q/heads tensors) must reuse the same StorageModePrivate scratch
+    // buffer even while BoundedPrefillScope is active (M03 regression).
+    let elems = 512 * 64 * 512;
+    let first = crate::architectures::deepseek4_qmatmul::prefill_mm::try_alloc_prefill_scratch(
+        metal,
+        elems,
+        DType::F32,
+        "test-64m",
+    )?
+    .context("expected 64 MiB scratch allocation")?;
+    let first_ptr = std::sync::Arc::as_ptr(&first);
+    drop(first);
+    let second = crate::architectures::deepseek4_qmatmul::prefill_mm::try_alloc_prefill_scratch(
+        metal,
+        elems,
+        DType::F32,
+        "test-64m",
+    )?
+    .context("expected 64 MiB scratch reuse")?;
+    assert_eq!(
+        std::sync::Arc::as_ptr(&second),
+        first_ptr,
+        "PrefillScratchScope must reuse exact-size 64 MiB scratch under BoundedPrefillScope"
+    );
+    assert_eq!(second.length(), elems * 4);
+    Ok(())
+}
+
+#[test]
+fn deepseek41_speculative_cache_rollback_exact_across_raw_ring_and_odd_even_pairs() -> Result<()> {
+    let assert_caches_equal = |got: &DeepSeek41Cache, want: &DeepSeek41Cache| -> Result<()> {
+        got.validate_frontier()?;
+        want.validate_frontier()?;
+        assert_eq!(got.position(), want.position());
+        assert_eq!(
+            got.history.compressed_tail(),
+            want.history.compressed_tail()
+        );
+        for l in 0..40 {
+            assert_eq!(
+                got.raw[l].as_ref().map(|t| t.to_vec2::<f32>().unwrap()),
+                want.raw[l].as_ref().map(|t| t.to_vec2::<f32>().unwrap()),
+                "raw mismatch at layer {l} pos {}",
+                want.position()
+            );
+        }
+        for owner in 0..4 {
+            assert_eq!(
+                got.compressed[owner].kv.len(),
+                want.compressed[owner].kv.len()
+            );
+            assert_eq!(
+                got.compressed[owner].index.len(),
+                want.compressed[owner].index.len()
+            );
+            assert_eq!(
+                got.compressed[owner].kv.chunks.len(),
+                want.compressed[owner].kv.chunks.len()
+            );
+            for (g, w) in got.compressed[owner]
+                .kv
+                .chunks
+                .iter()
+                .zip(want.compressed[owner].kv.chunks.iter())
+            {
+                assert_eq!(g.to_vec2::<f32>()?, w.to_vec2::<f32>()?);
+            }
+            for (g, w) in got.compressed[owner]
+                .index
+                .chunks
+                .iter()
+                .zip(want.compressed[owner].index.chunks.iter())
+            {
+                assert_eq!(g.to_vec2::<f32>()?, w.to_vec2::<f32>()?);
+            }
+            match (
+                &got.compressed[owner].pending,
+                &want.compressed[owner].pending,
+            ) {
+                (Some((ga, gb)), Some((wa, wb))) => {
+                    assert_eq!(ga.to_vec2::<f32>()?, wa.to_vec2::<f32>()?);
+                    assert_eq!(gb.to_vec2::<f32>()?, wb.to_vec2::<f32>()?);
+                }
+                (None, None) => {}
+                _ => anyhow::bail!("pending presence mismatch at owner {owner}"),
+            }
+        }
+        Ok(())
+    };
+
+    let mut base = DeepSeek41Cache::default();
+    let targets = [0usize, 1, 2, 125, 126, 127, 128, 255, 256, 511, 512];
+    let mut cur = 0usize;
+    for &start_pos in &targets {
+        while cur < start_pos {
+            advance(&mut base, (cur + 1) as f32)?;
+            base.history = engram::History::from_compressed([
+                (cur as i32) % 97,
+                ((cur as i32) + 1) % 97,
+                ((cur as i32) + 2) % 97,
+            ])?;
+            cur += 1;
+        }
+        let batch = 5usize;
+        let pre_raw = base.raw.clone();
+        let mut verified = base.clone();
+        let mut step_pending: [Vec<Option<(Tensor, Tensor)>>; 3] =
+            [Vec::new(), Vec::new(), Vec::new()];
+        let mut step_histories = Vec::with_capacity(batch);
+        for r in 0..batch {
+            let val = (start_pos + r + 1000) as f32;
+            advance(&mut verified, val)?;
+            verified.history = engram::History::from_compressed([
+                ((start_pos + r) as i32) % 97,
+                ((start_pos + r + 1) as i32) % 97,
+                ((start_pos + r + 2) as i32) % 97,
+            ])?;
+            step_histories.push(verified.history.clone());
+            for (owner, pending_slot) in step_pending.iter_mut().enumerate() {
+                pending_slot.push(verified.compressed[owner].pending.clone());
+            }
+        }
+        verified.speculative_rollback = Some(Box::new(cache::SpeculativeRollback {
+            start_pos,
+            total_rows: batch,
+            pre_raw,
+            step_pending,
+            step_histories,
+        }));
+
+        for committed_row in 0..batch {
+            let discarded = batch - (committed_row + 1);
+            let rolled = verified.clone();
+            let mut slot = LayerCache::DeepSeek41(Box::new(rolled));
+            super::super::commit_speculative_layer_cache(&mut slot, committed_row, discarded)?;
+            let LayerCache::DeepSeek41(mut committed) = slot else {
+                unreachable!()
+            };
+
+            let mut reference = base.clone();
+            for r in 0..=committed_row {
+                let val = (start_pos + r + 1000) as f32;
+                advance(&mut reference, val)?;
+                reference.history = engram::History::from_compressed([
+                    ((start_pos + r) as i32) % 97,
+                    ((start_pos + r + 1) as i32) % 97,
+                    ((start_pos + r + 2) as i32) % 97,
+                ])?;
+            }
+            assert_caches_equal(&committed, &reference)?;
+
+            // Advance 3 more scalar steps after commit to prove post-rollback continuity.
+            for extra in 0..3 {
+                let v = (start_pos + committed_row + 5000 + extra) as f32;
+                advance(&mut committed, v)?;
+                advance(&mut reference, v)?;
+            }
+            assert_caches_equal(&committed, &reference)?;
+        }
+    }
+    Ok(())
+}

@@ -343,6 +343,229 @@ template [[host_name("dinf_sdpa_f16kv_prefill_64")]] kernel decltype(dinf_sdpa_f
 template [[host_name("dinf_sdpa_f16kv_prefill_128")]] kernel decltype(dinf_sdpa_f16kv_prefill<128>) dinf_sdpa_f16kv_prefill<128>;
 "#;
 
+const SDPA_F16KV_GQA_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+template <int D, int GQA_TILE, int SG>
+[[kernel]] void dinf_sdpa_f16kv_gqa_pass1(
+    const device float* queries [[buffer(0)]],
+    const device half* keys [[buffer(1)]],
+    const device half* values [[buffer(2)]],
+    device float* partials [[buffer(3)]],
+    device float* sums [[buffer(4)]],
+    device float* maxs [[buffer(5)]],
+    constant uint& kv_seq [[buffer(6)]],
+    constant uint& gqa_factor [[buffer(7)]],
+    constant uint& q_heads [[buffer(8)]],
+    constant uint& k_head_stride [[buffer(9)]],
+    constant uint& v_head_stride [[buffer(10)]],
+    constant uint& k_batch_stride [[buffer(11)]],
+    constant uint& v_batch_stride [[buffer(12)]],
+    constant uint& num_splits [[buffer(13)]],
+    constant float& scale [[buffer(14)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr int VECS = D / 128;
+
+  const uint split = tid.x;
+  const uint q_head_base = tid.y * uint(GQA_TILE);
+  const uint batch_idx = tid.z;
+  const uint kv_head_idx = q_head_base / gqa_factor;
+  const float scale_log2 = scale * M_LOG2E_F;
+
+  half4 qh[GQA_TILE][VECS];
+  float4 o[GQA_TILE][VECS];
+  float m[GQA_TILE];
+  float l[GQA_TILE];
+
+  #pragma unroll
+  for (int g = 0; g < GQA_TILE; ++g) {
+    const ulong q_row = ulong(batch_idx) * ulong(q_heads) + ulong(q_head_base + uint(g));
+    device const float* qp = queries + q_row * ulong(D) + ulong(lane) * 4ul;
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+      qh[g][v] = half4(float4(*(device const packed_float4*)(qp + v * 128)));
+      o[g][v] = float4(0.0f);
+    }
+    m[g] = -INFINITY;
+    l[g] = 0.0f;
+  }
+
+  const uint chunk = (kv_seq + num_splits - 1u) / num_splits;
+  const uint k_begin = split * chunk;
+  const uint k_end = min(kv_seq, k_begin + chunk);
+  device const half* k_base = keys
+      + ulong(batch_idx) * ulong(k_batch_stride)
+      + ulong(kv_head_idx) * ulong(k_head_stride);
+  device const half* v_base = values
+      + ulong(batch_idx) * ulong(v_batch_stride)
+      + ulong(kv_head_idx) * ulong(v_head_stride);
+
+  for (uint idx = k_begin + uint(sg); idx < k_end; idx += uint(SG)) {
+    device const half* kp = k_base + ulong(idx) * ulong(D) + ulong(lane) * 4ul;
+    half4 kv[VECS];
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+      kv[v] = half4(*(device const packed_half4*)(kp + v * 128));
+    }
+
+    float scores[GQA_TILE];
+    #pragma unroll
+    for (int g = 0; g < GQA_TILE; ++g) {
+      float4 acc = float4(0.0f);
+      #pragma unroll
+      for (int v = 0; v < VECS; ++v) {
+        acc = fma(float4(qh[g][v]), float4(kv[v]), acc);
+      }
+      const float s = (acc.x + acc.y) + (acc.z + acc.w);
+      scores[g] = simd_sum(s) * scale_log2;
+    }
+
+    device const half* vp = v_base + ulong(idx) * ulong(D) + ulong(lane) * 4ul;
+    half4 vv[VECS];
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+      vv[v] = half4(*(device const packed_half4*)(vp + v * 128));
+    }
+
+    #pragma unroll
+    for (int g = 0; g < GQA_TILE; ++g) {
+      const float sc = scores[g];
+      if (l[g] == 0.0f) {
+        m[g] = sc;
+        l[g] = 1.0f;
+        #pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+          o[g][v] = float4(vv[v]);
+        }
+      } else if (sc > m[g]) {
+        const float factor = exp2(m[g] - sc);
+        m[g] = sc;
+        l[g] = l[g] * factor + 1.0f;
+        #pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+          o[g][v] = fma(o[g][v], factor, float4(vv[v]));
+        }
+      } else {
+        const float w = exp2(sc - m[g]);
+        l[g] += w;
+        #pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+          o[g][v] = fma(float4(vv[v]), w, o[g][v]);
+        }
+      }
+    }
+  }
+
+  threadgroup float tg_m[SG][GQA_TILE];
+  threadgroup float tg_l[SG][GQA_TILE];
+  threadgroup float tg_o[SG][D];
+
+  if (lane == 0) {
+    #pragma unroll
+    for (int g = 0; g < GQA_TILE; ++g) {
+      tg_m[sg][g] = m[g];
+      tg_l[sg][g] = l[g];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint flat_tid = uint(sg) * 32u + uint(lane);
+  #pragma unroll
+  for (int g = 0; g < GQA_TILE; ++g) {
+    const float s_l = (lane < SG) ? tg_l[lane][g] : 0.0f;
+    const float s_m = (s_l > 0.0f) ? tg_m[lane][g] : -INFINITY;
+    const float split_m = simd_max(s_m);
+    const float s_w = (s_l > 0.0f) ? exp2(s_m - split_m) : 0.0f;
+    const float split_l = simd_sum(s_l * s_w);
+    const float my_scale = (l[g] > 0.0f) ? exp2(m[g] - split_m) : 0.0f;
+
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+      const float4 scaled = o[g][v] * my_scale;
+      const uint col = uint(v) * 128u + uint(lane) * 4u;
+      tg_o[sg][col + 0u] = scaled.x;
+      tg_o[sg][col + 1u] = scaled.y;
+      tg_o[sg][col + 2u] = scaled.z;
+      tg_o[sg][col + 3u] = scaled.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong row = ulong(batch_idx) * ulong(q_heads) + ulong(q_head_base + uint(g));
+    if (num_splits == 1u) {
+      const float inv = (split_l > 0.0f) ? (1.0f / split_l) : 0.0f;
+      device float* out_row = partials + row * ulong(D);
+      for (uint col = flat_tid; col < uint(D); col += uint(SG * 32)) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < SG; ++s) {
+          sum += tg_o[s][col];
+        }
+        out_row[col] = sum * inv;
+      }
+    } else {
+      if (sg == 0 && lane == 0) {
+        sums[row * ulong(num_splits) + ulong(split)] = split_l;
+        maxs[row * ulong(num_splits) + ulong(split)] = (split_l > 0.0f) ? split_m : 0.0f;
+      }
+      device float* part_row = partials + (row * ulong(num_splits) + ulong(split)) * ulong(D);
+      for (uint col = flat_tid; col < uint(D); col += uint(SG * 32)) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < SG; ++s) {
+          sum += tg_o[s][col];
+        }
+        part_row[col] = sum;
+      }
+    }
+    if (g + 1 < GQA_TILE) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template <int D>
+[[kernel]] void dinf_sdpa_f16kv_gqa_combine(
+    const device float* partials [[buffer(0)]],
+    const device float* sums [[buffer(1)]],
+    const device float* maxs [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint& num_splits [[buffer(4)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  const ulong row = ulong(tid.y);
+  device const float* r_sums = sums + row * ulong(num_splits);
+  device const float* r_maxs = maxs + row * ulong(num_splits);
+  const float my_l = (uint(lane) < num_splits) ? r_sums[lane] : 0.0f;
+  const float my_m = (my_l > 0.0f) ? r_maxs[lane] : -INFINITY;
+  const float total_m = simd_max(my_m);
+  const float my_w = (my_l > 0.0f) ? exp2(my_m - total_m) : 0.0f;
+  const float total_l = simd_sum(my_l * my_w);
+  const float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+
+  device const float* r_parts = partials + row * ulong(num_splits) * ulong(D);
+  device float* out_row = out + row * ulong(D);
+  const uint flat_tid = uint(sg) * 32u + uint(lane);
+  for (uint col = flat_tid; col < uint(D); col += 128u) {
+    float acc = 0.0f;
+    for (uint s = 0u; s < num_splits; ++s) {
+      const float w = simd_shuffle(my_w, ushort(s));
+      acc = fma(r_parts[ulong(s) * ulong(D) + ulong(col)], w, acc);
+    }
+    out_row[col] = acc * inv_l;
+  }
+}
+
+template [[host_name("dinf_sdpa_f16kv_gqa_pass1_256_g2")]] [[kernel]] decltype(dinf_sdpa_f16kv_gqa_pass1<256, 2, 8>) dinf_sdpa_f16kv_gqa_pass1<256, 2, 8>;
+template [[host_name("dinf_sdpa_f16kv_gqa_pass1_512_g2")]] [[kernel]] decltype(dinf_sdpa_f16kv_gqa_pass1<512, 2, 4>) dinf_sdpa_f16kv_gqa_pass1<512, 2, 4>;
+template [[host_name("dinf_sdpa_f16kv_gqa_pass1_512_g4")]] [[kernel]] decltype(dinf_sdpa_f16kv_gqa_pass1<512, 4, 4>) dinf_sdpa_f16kv_gqa_pass1<512, 4, 4>;
+template [[host_name("dinf_sdpa_f16kv_gqa_combine_256")]] [[kernel]] decltype(dinf_sdpa_f16kv_gqa_combine<256>) dinf_sdpa_f16kv_gqa_combine<256>;
+template [[host_name("dinf_sdpa_f16kv_gqa_combine_512")]] [[kernel]] decltype(dinf_sdpa_f16kv_gqa_combine<512>) dinf_sdpa_f16kv_gqa_combine<512>;
+"#;
+
 const BLOCKS: usize = 32;
 
 static PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
@@ -598,6 +821,290 @@ impl CustomOp3 for DecodeSdpa {
                 },
                 objc2_metal::MTLSize {
                     width: 32 * 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Ok((
+            MetalStorage::new(output, device.clone(), out_elems, DType::F32),
+            Shape::from((batch, q_heads, 1, head_dim)),
+        ))
+    }
+}
+
+fn gqa_pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<ComputePipeline> {
+    use objc2_metal::{MTLCompileOptions, MTLMathMode};
+    static GQA_PIPELINES: OnceLock<Mutex<HashMap<(DeviceId, &'static str), ComputePipeline>>> =
+        OnceLock::new();
+    let cache = GQA_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(pipeline) = cache.lock().unwrap().get(&(device.id(), name)) {
+        return Ok(pipeline.clone());
+    }
+    let options = MTLCompileOptions::new();
+    options.setMathMode(MTLMathMode::Safe);
+    let library = device
+        .metal_device()
+        .new_library_with_source(SDPA_F16KV_GQA_MSL, Some(&options))
+        .map_err(candle_core::Error::wrap)?;
+    let function = library
+        .get_function(name, None)
+        .map_err(candle_core::Error::wrap)?;
+    let compiled = device
+        .metal_device()
+        .new_compute_pipeline_state_with_function(&function)
+        .map_err(candle_core::Error::wrap)?;
+    let mut cache = cache.lock().unwrap();
+    Ok(cache.entry((device.id(), name)).or_insert(compiled).clone())
+}
+
+fn gqa_kernel_spec(
+    head_dim: usize,
+    gqa: usize,
+) -> Option<(&'static str, &'static str, usize, usize)> {
+    match head_dim {
+        256 if gqa.is_multiple_of(2) => Some((
+            "dinf_sdpa_f16kv_gqa_pass1_256_g2",
+            "dinf_sdpa_f16kv_gqa_combine_256",
+            2,
+            8,
+        )),
+        512 if gqa.is_multiple_of(4) => Some((
+            "dinf_sdpa_f16kv_gqa_pass1_512_g4",
+            "dinf_sdpa_f16kv_gqa_combine_512",
+            4,
+            4,
+        )),
+        512 if gqa.is_multiple_of(2) => Some((
+            "dinf_sdpa_f16kv_gqa_pass1_512_g2",
+            "dinf_sdpa_f16kv_gqa_combine_512",
+            2,
+            4,
+        )),
+        _ => None,
+    }
+}
+
+/// GQA-grouped single-query decode attention over an F16 KV cache for wide
+/// head dims (`D = 256` and `D = 512`), reading each KV row once per query-head
+/// tile and emitting F32 `[batch, q_heads, 1, D]` directly.
+pub(crate) fn try_decode_gqa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    if !q.device().is_metal()
+        || !q.device().same_device(k.device())
+        || !q.device().same_device(v.device())
+        || k.dtype() != DType::F16
+        || v.dtype() != DType::F16
+        || !matches!(q.dtype(), DType::F32 | DType::F16)
+        || [q, k, v].iter().any(|t| t.rank() != 4)
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return Ok(None);
+    }
+    let (batch, q_heads, q_seq, head_dim) = q.dims4()?;
+    let (k_batch, kv_heads, kv_seq, k_dim) = k.dims4()?;
+    if batch == 0
+        || q_heads == 0
+        || q_seq != 1
+        || kv_seq == 0
+        || k.dims4()? != v.dims4()?
+        || k_batch != batch
+        || k_dim != head_dim
+        || kv_heads == 0
+        || !q_heads.is_multiple_of(kv_heads)
+        || gqa_kernel_spec(head_dim, q_heads / kv_heads).is_none()
+        || u32::try_from(kv_seq).is_err()
+        || u32::try_from(q_heads).is_err()
+        || u32::try_from(k.stride()[0]).is_err()
+        || u32::try_from(k.stride()[1]).is_err()
+        || u32::try_from(v.stride()[0]).is_err()
+        || u32::try_from(v.stride()[1]).is_err()
+    {
+        return Ok(None);
+    }
+    for t in [k, v] {
+        let stride = t.stride();
+        if stride[3] != 1 || stride[2] != head_dim {
+            return Ok(None);
+        }
+    }
+    let q = q.to_dtype(DType::F32)?.contiguous()?;
+    let output = q.apply_op3_no_bwd(
+        k,
+        v,
+        &DecodeSdpaGqa {
+            scale,
+            k_strides: [k.stride()[0], k.stride()[1]],
+            v_strides: [v.stride()[0], v.stride()[1]],
+        },
+    )?;
+    Ok(Some(output))
+}
+
+struct DecodeSdpaGqa {
+    scale: f32,
+    k_strides: [usize; 2],
+    v_strides: [usize; 2],
+}
+
+impl CustomOp3 for DecodeSdpaGqa {
+    fn name(&self) -> &'static str {
+        "dinf-sdpa-f16kv-gqa-decode"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("GQA F16-cache decode attention is only dispatched on Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        q: &MetalStorage,
+        q_layout: &Layout,
+        k: &MetalStorage,
+        k_layout: &Layout,
+        v: &MetalStorage,
+        v_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let (batch, q_heads, _, head_dim) = q_layout.shape().dims4()?;
+        let (_, kv_heads, kv_seq, _) = k_layout.shape().dims4()?;
+        if q.dtype() != DType::F32
+            || k.dtype() != DType::F16
+            || v.dtype() != DType::F16
+            || !q_layout.is_contiguous()
+            || k_layout.stride()[..2] != self.k_strides
+            || v_layout.stride()[..2] != self.v_strides
+            || k_layout.stride()[2..] != [head_dim, 1]
+            || v_layout.stride()[2..] != [head_dim, 1]
+            || q.device().id() != k.device().id()
+            || q.device().id() != v.device().id()
+        {
+            candle_core::bail!("GQA F16-cache decode attention tensor metadata changed")
+        }
+        let gqa = q_heads / kv_heads;
+        let (pass1_name, combine_name, gqa_tile, sg) = gqa_kernel_spec(head_dim, gqa)
+            .ok_or_else(|| candle_core::Error::Msg("unsupported GQA decode geometry".into()))?;
+        let to_u32 = |value: usize| {
+            u32::try_from(value).map_err(|_| {
+                candle_core::Error::Msg("GQA decode attention geometry exceeds u32".into())
+            })
+        };
+        let keys_per_split = if head_dim == 256 { 128usize } else { 64usize };
+        let num_splits = kv_seq.div_ceil(keys_per_split).clamp(1, 32);
+        let rows = batch
+            .checked_mul(q_heads)
+            .ok_or_else(|| candle_core::Error::Msg("GQA decode row count overflow".into()))?;
+        let out_elems = rows
+            .checked_mul(head_dim)
+            .ok_or_else(|| candle_core::Error::Msg("GQA decode output buffer overflow".into()))?;
+        let device = q.device();
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(out_elems, DType::F32)
+            .with_label("dinf-sdpa-f16kv-gqa-output")
+            .build()?;
+        let (partials, sums, maxs) = if num_splits > 1 {
+            let partial_elems = out_elems
+                .checked_mul(num_splits)
+                .ok_or_else(|| candle_core::Error::Msg("GQA partials overflow".into()))?;
+            let stat_elems = rows
+                .checked_mul(num_splits)
+                .ok_or_else(|| candle_core::Error::Msg("GQA stats overflow".into()))?;
+            (
+                Some(
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(partial_elems, DType::F32)
+                        .with_label("dinf-sdpa-f16kv-gqa-partials")
+                        .build()?,
+                ),
+                Some(
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(stat_elems, DType::F32)
+                        .with_label("dinf-sdpa-f16kv-gqa-sums")
+                        .build()?,
+                ),
+                Some(
+                    device
+                        .new_buffer_builder()
+                        .with_size_for(stat_elems, DType::F32)
+                        .with_label("dinf-sdpa-f16kv-gqa-maxs")
+                        .build()?,
+                ),
+            )
+        } else {
+            (None, None, None)
+        };
+        let f16 = DType::F16.size_in_bytes();
+        let q_offset_bytes = q_layout.start_offset() * DType::F32.size_in_bytes();
+        let k_offset_bytes = k_layout.start_offset() * f16;
+        let v_offset_bytes = v_layout.start_offset() * f16;
+        {
+            let pipeline = gqa_pipeline(device, pass1_name)?;
+            let encoder = device.command_encoder()?;
+            encoder.set_label("dinf-sdpa-f16kv-gqa-pass1");
+            encoder.set_compute_pipeline_state(&pipeline);
+            let e: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+            e.set_input_buffer(0, Some(q.buffer()), q_offset_bytes);
+            e.set_input_buffer(1, Some(k.buffer()), k_offset_bytes);
+            e.set_input_buffer(2, Some(v.buffer()), v_offset_bytes);
+            e.set_output_buffer(3, Some(partials.as_ref().unwrap_or(&output)), 0);
+            e.set_output_buffer(4, Some(sums.as_ref().unwrap_or(&output)), 0);
+            e.set_output_buffer(5, Some(maxs.as_ref().unwrap_or(&output)), 0);
+            e.set_bytes(6, &to_u32(kv_seq)?);
+            e.set_bytes(7, &to_u32(gqa)?);
+            e.set_bytes(8, &to_u32(q_heads)?);
+            e.set_bytes(9, &to_u32(self.k_strides[1])?);
+            e.set_bytes(10, &to_u32(self.v_strides[1])?);
+            e.set_bytes(11, &to_u32(self.k_strides[0])?);
+            e.set_bytes(12, &to_u32(self.v_strides[0])?);
+            e.set_bytes(13, &to_u32(num_splits)?);
+            e.set_bytes(14, &self.scale);
+            e.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: num_splits,
+                    height: q_heads / gqa_tile,
+                    depth: batch,
+                },
+                objc2_metal::MTLSize {
+                    width: sg * 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        if let (Some(partials), Some(sums), Some(maxs)) = (&partials, &sums, &maxs) {
+            let pipeline = gqa_pipeline(device, combine_name)?;
+            let encoder = device.command_encoder()?;
+            encoder.set_label("dinf-sdpa-f16kv-gqa-combine");
+            encoder.set_compute_pipeline_state(&pipeline);
+            let e: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+            e.set_input_buffer(0, Some(partials), 0);
+            e.set_input_buffer(1, Some(sums), 0);
+            e.set_input_buffer(2, Some(maxs), 0);
+            e.set_output_buffer(3, Some(&output), 0);
+            e.set_bytes(4, &to_u32(num_splits)?);
+            e.dispatch_thread_groups(
+                objc2_metal::MTLSize {
+                    width: 1,
+                    height: rows,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 128,
                     height: 1,
                     depth: 1,
                 },
@@ -3079,6 +3586,72 @@ mod tests {
             out.iter().all(|v| v.is_finite()),
             "large negative scores must produce finite output"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn metal_f16kv_gqa_decode_matches_reference_for_256_and_512() -> anyhow::Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        for &(batch, q_heads, kv_heads, kv_seq, head_dim, scale) in &[
+            (1usize, 32, 16, 64, 256, 1.0f32),
+            (1, 32, 16, 1024, 256, 1.0f32),
+            (2, 8, 4, 317, 256, 0.0625f32),
+            (1, 32, 4, 48, 512, 1.0f32),
+            (1, 32, 4, 1537, 512, 1.0f32),
+            (1, 8, 4, 513, 512, 0.044f32),
+        ] {
+            let q = Tensor::from_vec(
+                (0..batch * q_heads * head_dim)
+                    .map(|i| ((i * 7 % 97) as f32 - 48.0) * 0.025)
+                    .collect::<Vec<_>>(),
+                (batch, q_heads, 1, head_dim),
+                &device,
+            )?;
+            let cap = kv_seq + 19;
+            let k = Tensor::from_vec(
+                (0..batch * kv_heads * cap * head_dim)
+                    .map(|i| ((i * 13 % 89) as f32 - 44.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                (batch, kv_heads, cap, head_dim),
+                &device,
+            )?
+            .to_dtype(DType::F16)?
+            .narrow(2, 0, kv_seq)?;
+            let v = Tensor::from_vec(
+                (0..batch * kv_heads * cap * head_dim)
+                    .map(|i| ((i * 11 % 83) as f32 - 41.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                (batch, kv_heads, cap, head_dim),
+                &device,
+            )?
+            .to_dtype(DType::F16)?
+            .narrow(2, 0, kv_seq)?;
+            let expected = f32_reference_sdpa(
+                &q.to_dtype(DType::F16)?.to_dtype(DType::F32)?,
+                &k,
+                &v,
+                false,
+                scale,
+            )?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+            let actual = try_decode_gqa(&q, &k, &v, scale)?
+                .expect("GQA F16 decode should dispatch")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(actual.len(), expected.len());
+            let max_abs = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs < 5e-4,
+                "GQA F16 decode drifted for ({batch},{q_heads},{kv_heads},{kv_seq},{head_dim}): max_abs={max_abs}"
+            );
+        }
         Ok(())
     }
 }

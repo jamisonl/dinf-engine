@@ -27,18 +27,22 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
 use half::f16;
+use half::vec::HalfBitsVecExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::architectures::deepseek41::DeepSeek41Cache;
 use crate::architectures::dflash2::DFlash2Cache;
 use crate::architectures::dspark::DSparkCache;
 use crate::architectures::inkling2_loop::Inkling2Cache;
@@ -239,34 +243,110 @@ fn user_cache_dir() -> Option<PathBuf> {
 
 // ===== Tensor layout =====
 
-/// One key or value tensor shaped `[1, heads, tokens, head_dim]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum RowDType {
+    #[default]
+    F16,
+    F32,
+}
+
+impl RowDType {
+    fn elem_bytes(self) -> usize {
+        match self {
+            Self::F16 => size_of::<f16>(),
+            Self::F32 => size_of::<f32>(),
+        }
+    }
+
+    fn candle_dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            Self::F32 => DType::F32,
+        }
+    }
+}
+
+fn is_default_row_dtype(dtype: &RowDType) -> bool {
+    *dtype == RowDType::F16
+}
+
+fn default_row_ratio() -> usize {
+    1
+}
+
+fn is_default_row_ratio(ratio: &usize) -> bool {
+    *ratio == 1
+}
+
+/// One key, value, or compressed-row tensor shaped
+/// `[1, heads, tokens / ratio, head_dim]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct RowShape {
     heads: usize,
     head_dim: usize,
+    #[serde(default, skip_serializing_if = "is_default_row_dtype")]
+    dtype: RowDType,
+    #[serde(
+        default = "default_row_ratio",
+        skip_serializing_if = "is_default_row_ratio"
+    )]
+    ratio: usize,
 }
 
 impl RowShape {
-    fn checked_values_per_token(self) -> Option<usize> {
-        if self.heads == 0 || self.head_dim == 0 {
+    fn f16(heads: usize, head_dim: usize) -> Self {
+        Self {
+            heads,
+            head_dim,
+            dtype: RowDType::F16,
+            ratio: 1,
+        }
+    }
+
+    fn f32_strided(heads: usize, head_dim: usize, ratio: usize) -> Self {
+        Self {
+            heads,
+            head_dim,
+            dtype: RowDType::F32,
+            ratio,
+        }
+    }
+
+    fn checked_values_per_row(self) -> Option<usize> {
+        if self.heads == 0 || self.head_dim == 0 || !matches!(self.ratio, 1 | 2) {
             return None;
         }
         self.heads.checked_mul(self.head_dim)
     }
 
-    fn checked_bytes_per_token(self) -> Option<u64> {
-        let bytes = self
-            .checked_values_per_token()?
-            .checked_mul(size_of::<f16>())?;
-        u64::try_from(bytes).ok()
+    fn checked_row_bytes(self) -> Option<usize> {
+        self.checked_values_per_row()?
+            .checked_mul(self.dtype.elem_bytes())
     }
 
-    fn values_per_token(self) -> usize {
-        self.heads * self.head_dim
+    fn checked_bytes_per_token(self) -> Option<u64> {
+        let row_bytes = self.checked_row_bytes()?;
+        if !row_bytes.is_multiple_of(self.ratio) {
+            return None;
+        }
+        u64::try_from(row_bytes / self.ratio).ok()
+    }
+
+    fn rows_for_tokens(self, tokens: usize) -> usize {
+        tokens / self.ratio
+    }
+
+    fn checked_bytes_for_tokens(self, tokens: usize) -> Option<usize> {
+        self.checked_row_bytes()?
+            .checked_mul(self.rows_for_tokens(tokens))
+    }
+
+    fn bytes_for_tokens(self, tokens: usize) -> usize {
+        self.rows_for_tokens(tokens) * self.heads * self.head_dim * self.dtype.elem_bytes()
     }
 
     fn bytes_per_token(self) -> u64 {
-        (self.values_per_token() * size_of::<f16>()) as u64
+        ((self.heads * self.head_dim * self.dtype.elem_bytes()) / self.ratio) as u64
     }
 }
 
@@ -322,6 +402,7 @@ enum LayerLayout {
         layers: Vec<Qwen4DiskLayerLayout>,
         ple_states: Vec<Option<Qwen4DiskPleLayout>>,
     },
+    DeepSeek41,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +519,15 @@ impl Layout {
                         }
                     }
                 }
+                LayerLayout::DeepSeek41 => {
+                    // 4 compressed owners (ratios 2, 2, 2, 1), each with (kv [512], index [128]) F32.
+                    for ratio in [2usize, 2, 2, 1] {
+                        all.push(Slot::Rows(RowShape::f32_strided(1, 512, ratio)));
+                        all.push(Slot::Rows(RowShape::f32_strided(1, 128, ratio)));
+                    }
+                    // 40 sliding raw windows + 3 pending pairs (6 slots) + 1 Engram history tensor.
+                    all.extend(std::iter::repeat_n(Slot::Fixed, 40 + 6 + 1));
+                }
             }
         }
         let target = all.len();
@@ -483,8 +573,9 @@ fn supports_layer(layer: &LayerCache) -> bool {
         LayerCache::DeltaNet(_)
         | LayerCache::Mamba2(_)
         | LayerCache::Inkling2(_)
-        | LayerCache::Qwen4(_) => true,
-        LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_) => false,
+        | LayerCache::Qwen4(_)
+        | LayerCache::DeepSeek41(_) => true,
+        LayerCache::DeepSeek4(_) => false,
     }
 }
 
@@ -661,16 +752,27 @@ fn parse_block_trailer(trailer: &[u8], slot_count: usize, name: &str) -> Result<
         .collect())
 }
 
-fn hash_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Option<()> {
+fn hash_file_handle_fingerprint(hasher: &mut Sha256, file: &mut File) -> Option<()> {
     const WINDOW_BYTES: usize = 64 * 1024;
     const WINDOWS: u64 = 5;
-    let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     hasher.update(len.to_le_bytes());
+    let read_at = |file: &mut File, offset: u64, buf: &mut [u8]| -> Option<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(buf, offset).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(buf).ok()
+        }
+    };
     if len <= WINDOW_BYTES as u64 * WINDOWS {
         let mut buf = vec![0u8; len as usize];
         if !buf.is_empty() {
-            file.read_exact(&mut buf).ok()?;
+            read_at(file, 0, &mut buf)?;
             hasher.update(&buf);
         }
     } else {
@@ -684,13 +786,36 @@ fn hash_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Option<()> {
         ];
         let mut buf = vec![0u8; WINDOW_BYTES];
         for offset in offsets {
-            file.seek(SeekFrom::Start(offset)).ok()?;
-            file.read_exact(&mut buf).ok()?;
+            read_at(file, offset, &mut buf)?;
             hasher.update(offset.to_le_bytes());
             hasher.update(&buf);
         }
     }
     Some(())
+}
+
+fn hash_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Option<()> {
+    let mut file = File::open(path).ok()?;
+    hash_file_handle_fingerprint(hasher, &mut file)
+}
+
+fn finish_fingerprint_hex(hasher: Sha256) -> String {
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Content fingerprint of an already-opened single-file model descriptor using
+/// the exact same size + five 64 KiB window algorithm as [`file_fingerprint`],
+/// without reopening any filesystem path.
+pub(crate) fn file_handle_fingerprint(file: &mut File) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hash_file_handle_fingerprint(&mut hasher, file)?;
+    Some(finish_fingerprint_hex(hasher))
 }
 
 /// Fast content fingerprint of a model, draft, or vision-projector file (size +
@@ -713,13 +838,7 @@ pub fn file_fingerprint(path: &Path) -> Option<String> {
             hash_file_fingerprint(&mut hasher, shard)?;
         }
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Some(hex)
+    Some(finish_fingerprint_hex(hasher))
 }
 
 fn classify_kv(k: &Tensor, v: &Tensor, position: usize, sliding: bool) -> KvLayout {
@@ -730,7 +849,7 @@ fn classify_kv(k: &Tensor, v: &Tensor, position: usize, sliding: bool) -> KvLayo
         Ok((1, heads, tokens, head_dim))
             if tokens == position && tensor.dtype() == DType::F16 && heads * head_dim > 0 =>
         {
-            Some(RowShape { heads, head_dim })
+            Some(RowShape::f16(heads, head_dim))
         }
         _ => None,
     };
@@ -753,6 +872,10 @@ fn push_kv(
 
 fn empty_f16_placeholder() -> Result<Tensor> {
     Tensor::zeros((0, 0), DType::F16, &Device::Cpu).map_err(Into::into)
+}
+
+fn empty_f32_placeholder() -> Result<Tensor> {
+    Tensor::zeros((0, 0), DType::F32, &Device::Cpu).map_err(Into::into)
 }
 
 fn push_qsa_exported(
@@ -892,7 +1015,39 @@ fn collect(
                     ple_states: ple_layouts,
                 })
             }
-            Some(LayerCache::DeepSeek4(_) | LayerCache::DeepSeek41(_)) => {
+            Some(LayerCache::DeepSeek41(cache)) => {
+                let exported = cache.export_tensors()?;
+                anyhow::ensure!(
+                    exported.position == position,
+                    "DeepSeek41 cache position {} does not match the prompt {position}",
+                    exported.position
+                );
+                for (kv, index) in exported.compressed_rows {
+                    tensors.push(kv);
+                    tensors.push(index);
+                }
+                tensors.extend(exported.raw);
+                for pair in exported.pending {
+                    match pair {
+                        Some((pkv, pidx)) => {
+                            tensors.push(pkv);
+                            tensors.push(pidx);
+                        }
+                        None => {
+                            tensors.push(empty_f32_placeholder()?);
+                            tensors.push(empty_f32_placeholder()?);
+                        }
+                    }
+                }
+                let history_vals: Vec<f32> = exported
+                    .history_tail
+                    .iter()
+                    .map(|&id| (id + 1) as f32)
+                    .collect();
+                tensors.push(Tensor::from_vec(history_vals, 3, &Device::Cpu)?);
+                Some(LayerLayout::DeepSeek41)
+            }
+            Some(LayerCache::DeepSeek4(_)) => {
                 anyhow::bail!("unsupported layer cache for disk persistence")
             }
         };
@@ -1069,6 +1224,55 @@ fn assemble(
                     restored_ple,
                     mrope_positions,
                 )?)))
+            }
+            Some(LayerLayout::DeepSeek41) => {
+                let compressed_rows = [
+                    (take(tensors)?, take(tensors)?),
+                    (take(tensors)?, take(tensors)?),
+                    (take(tensors)?, take(tensors)?),
+                    (take(tensors)?, take(tensors)?),
+                ];
+                let mut raw = Vec::with_capacity(40);
+                for _ in 0..40 {
+                    raw.push(take(tensors)?);
+                }
+                let mut take_pending = || -> Result<Option<(Tensor, Tensor)>> {
+                    let pkv = take(tensors)?;
+                    let pidx = take(tensors)?;
+                    if pkv.elem_count() == 0 && pidx.elem_count() == 0 {
+                        Ok(None)
+                    } else {
+                        Ok(Some((pkv, pidx)))
+                    }
+                };
+                let pending = [take_pending()?, take_pending()?, take_pending()?];
+                let hist_vals = take(tensors)?.to_vec1::<f32>()?;
+                anyhow::ensure!(
+                    hist_vals.len() == 3,
+                    "invalid restored DeepSeek41 history length"
+                );
+                let mut history_tail = [0i32; 3];
+                for (dst, &v) in history_tail.iter_mut().zip(&hist_vals) {
+                    anyhow::ensure!(
+                        v.is_finite()
+                            && v.fract() == 0.0
+                            && (0.0
+                                ..=crate::architectures::deepseek41::engram::COMPRESSED_VOCAB_SIZE
+                                    as f32)
+                                .contains(&v),
+                        "invalid restored DeepSeek41 history element {v}"
+                    );
+                    *dst = (v as i32) - 1;
+                }
+                Some(LayerCache::DeepSeek41(Box::new(
+                    DeepSeek41Cache::import_tensors(
+                        position,
+                        raw,
+                        compressed_rows,
+                        pending,
+                        history_tail,
+                    )?,
+                )))
             }
         });
     }
@@ -1362,14 +1566,18 @@ impl Manifest {
             if record.checkpoint_interval == 0 {
                 return None;
             }
-            let row_bytes = record
-                .layout
-                .slots()
-                .rows(true)
-                .into_iter()
-                .try_fold(0u64, |acc, shape| {
-                    acc.checked_add(shape.checked_bytes_per_token()?)
-                })?;
+            let row_bytes =
+                record
+                    .layout
+                    .slots()
+                    .rows(true)
+                    .into_iter()
+                    .try_fold(0u64, |acc, shape| {
+                        if !manifest.block_tokens.is_multiple_of(shape.ratio) {
+                            return None;
+                        }
+                        acc.checked_add(shape.checked_bytes_per_token()?)
+                    })?;
             if row_bytes != record.row_bytes_per_token {
                 return None;
             }
@@ -1490,6 +1698,34 @@ fn write_f16(
         scratch.clear();
         for value in chunk {
             scratch.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        crc.update(scratch);
+        writer.write_all(scratch)?;
+    }
+    Ok(())
+}
+
+fn with_f32<R>(tensor: &Tensor, read: impl FnOnce(&[f32]) -> R) -> Result<R> {
+    let (storage, layout) = tensor.storage_and_layout();
+    let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(values)) = &*storage else {
+        anyhow::bail!("KV rows must be f32 on the CPU");
+    };
+    let (start, end) = layout
+        .contiguous_offsets()
+        .context("KV rows must be contiguous")?;
+    Ok(read(&values[start..end]))
+}
+
+fn write_f32(
+    writer: &mut impl Write,
+    values: &[f32],
+    scratch: &mut Vec<u8>,
+    crc: &mut Crc32Hasher,
+) -> Result<()> {
+    for chunk in values.chunks(1 << 15) {
+        scratch.clear();
+        for value in chunk {
+            scratch.extend_from_slice(&value.to_le_bytes());
         }
         crc.update(scratch);
         writer.write_all(scratch)?;
@@ -1618,6 +1854,15 @@ static PENDING_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 fn in_flight() -> &'static Mutex<HashSet<PathBuf>> {
     static FILES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     FILES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Coordinates foreground snapshot restores (shared read guards) against
+/// background pruning, superseded-checkpoint deletion, and scope purges
+/// (exclusive write guards), so active `load_snapshot_inner` / `RowStream`
+/// readers never see blocks or checkpoints unlinked mid-restore.
+fn restore_gc_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
 }
 
 static WRITER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
@@ -1845,24 +2090,52 @@ fn write_rows(
         .context("KV rows for this block were not copied")?;
     let mut slot_crcs = Vec::with_capacity(shapes.len());
     for (shape, tensor) in shapes.iter().zip(&run.tensors) {
-        let slot_crc = with_f16(tensor, |values| -> Result<u32> {
-            let head_len = run.tokens * shape.head_dim;
-            anyhow::ensure!(
-                values.len() == shape.heads * head_len,
-                "KV rows have an unexpected size"
-            );
-            let mut crc = Crc32Hasher::new();
-            for head in 0..shape.heads {
-                let from = head * head_len + (start - run.start) * shape.head_dim;
-                write_f16(
-                    writer,
-                    &values[from..from + tokens * shape.head_dim],
-                    scratch,
-                    &mut crc,
-                )?;
-            }
-            Ok(crc.finalize())
-        })??;
+        let run_row_start = run.start / shape.ratio;
+        let run_rows = (run.start + run.tokens) / shape.ratio - run_row_start;
+        let slice_row_start = start / shape.ratio;
+        let slice_rows = (start + tokens) / shape.ratio - slice_row_start;
+        if slice_rows == 0 {
+            slot_crcs.push(0);
+            continue;
+        }
+        let head_len = run_rows * shape.head_dim;
+        let row_offset = slice_row_start - run_row_start;
+        let slot_crc = match shape.dtype {
+            RowDType::F16 => with_f16(tensor, |values| -> Result<u32> {
+                anyhow::ensure!(
+                    values.len() == shape.heads * head_len,
+                    "KV rows have an unexpected size"
+                );
+                let mut crc = Crc32Hasher::new();
+                for head in 0..shape.heads {
+                    let from = head * head_len + row_offset * shape.head_dim;
+                    write_f16(
+                        writer,
+                        &values[from..from + slice_rows * shape.head_dim],
+                        scratch,
+                        &mut crc,
+                    )?;
+                }
+                Ok(crc.finalize())
+            })??,
+            RowDType::F32 => with_f32(tensor, |values| -> Result<u32> {
+                anyhow::ensure!(
+                    values.len() == shape.heads * head_len,
+                    "KV rows have an unexpected size"
+                );
+                let mut crc = Crc32Hasher::new();
+                for head in 0..shape.heads {
+                    let from = head * head_len + row_offset * shape.head_dim;
+                    write_f32(
+                        writer,
+                        &values[from..from + slice_rows * shape.head_dim],
+                        scratch,
+                        &mut crc,
+                    )?;
+                }
+                Ok(crc.finalize())
+            })??,
+        };
         slot_crcs.push(slot_crc);
     }
     Ok(slot_crcs)
@@ -1943,8 +2216,11 @@ impl SaveJob {
                             meta.tail_tokens,
                             &mut scratch,
                         )?;
-                        offset += self.shapes.iter().map(|s| s.bytes_per_token()).sum::<u64>()
-                            * meta.tail_tokens as u64;
+                        offset += self
+                            .shapes
+                            .iter()
+                            .map(|s| s.bytes_for_tokens(meta.tail_tokens) as u64)
+                            .sum::<u64>();
                     }
                     if let Some(logits) = &checkpoint.logits {
                         meta.logits = Some(encode_tensor(logits, &mut crc_writer, &mut offset)?);
@@ -1963,7 +2239,8 @@ impl SaveJob {
                 wrote_checkpoint = true;
             }
         }
-        if wrote_checkpoint {
+        if wrote_checkpoint && !self.superseded.is_empty() {
+            let _gc_guard = restore_gc_lock().write().unwrap_or_else(|e| e.into_inner());
             for stem in &self.superseded {
                 let _ = fs::remove_file(self.dir.join(format!("{stem}.json")));
                 let _ = fs::remove_file(self.dir.join(format!("{stem}.bin")));
@@ -2011,8 +2288,11 @@ impl SaveJob {
                 );
             }
             Err(error) => {
-                for name in &names {
-                    let _ = fs::remove_file(self.dir.join(name));
+                {
+                    let _gc_guard = restore_gc_lock().write().unwrap_or_else(|e| e.into_inner());
+                    for name in &names {
+                        let _ = fs::remove_file(self.dir.join(name));
+                    }
                 }
                 tracing::warn!(%error, "Failed to persist KV snapshot to disk");
             }
@@ -2179,8 +2459,11 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         .copied()
         .filter(|tag| tag.tokens > 0 && tag.tokens <= position)
         .collect();
-    let checkpoint_bytes =
-        fixed_bytes + tail_tokens as u64 * row_bytes + logits.map_or(0, tensor_bytes);
+    let tail_bytes: u64 = shapes
+        .iter()
+        .map(|s| s.bytes_for_tokens(tail_tokens) as u64)
+        .sum();
+    let checkpoint_bytes = fixed_bytes + tail_bytes + logits.map_or(0, tensor_bytes);
     let same_position: Vec<(&StoredCheckpoint, Option<CheckpointMeta>)> = on_chain
         .iter()
         .copied()
@@ -2292,7 +2575,21 @@ pub(crate) fn save_snapshot(dir: &Path, max_bytes: u64, source: SnapshotSource<'
         .map(|(start, end)| {
             let tensors = rows
                 .iter()
-                .map(|tensor| cpu_copy(&tensor.narrow(2, start, end - start)?))
+                .zip(&shapes)
+                .map(|(tensor, shape)| {
+                    let row_start = start / shape.ratio;
+                    let row_end = end / shape.ratio;
+                    let row_count = row_end - row_start;
+                    if row_count == 0 {
+                        Ok(Tensor::zeros(
+                            (1, shape.heads, 0, shape.head_dim),
+                            shape.dtype.candle_dtype(),
+                            &Device::Cpu,
+                        )?)
+                    } else {
+                        cpu_copy(&tensor.narrow(2, row_start, row_count)?)
+                    }
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(RowRun {
                 start,
@@ -2443,6 +2740,7 @@ fn prune_root(root: &Path, max_bytes: u64, current: Option<(&Path, usize)>) {
 }
 
 fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
+    let _gc_guard = restore_gc_lock().write().unwrap_or_else(|e| e.into_inner());
     struct Item {
         dir: PathBuf,
         modified: SystemTime,
@@ -2452,14 +2750,31 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
         stem: Option<String>,
         names: Vec<String>,
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OrphanKind {
+        Live,
+        Orphaned,
+        EvictedLayout,
+    }
     let now = SystemTime::now();
     let mut blocks: Vec<Item> = Vec::new();
     let mut live_blocks_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut active_layouts_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut checkpoints: HashMap<(PathBuf, String), Item> = HashMap::new();
     let mut total = 0u64;
     let (mut legacy_files, mut legacy_bytes) = (0usize, 0u64);
     for (dir, block_tokens) in dirs {
         let live_blocks = live_blocks_by_dir.entry(dir.clone()).or_default();
+        let layouts = Manifest::load(dir)
+            .map(|manifest| {
+                manifest
+                    .layouts
+                    .into_iter()
+                    .map(|record| record.id)
+                    .collect::<HashSet<String>>()
+            })
+            .unwrap_or_default();
+        active_layouts_by_dir.insert(dir.clone(), layouts);
         for (name, info) in list_dir(dir) {
             if is_legacy_snapshot(&name) {
                 if fs::remove_file(dir.join(&name)).is_ok() {
@@ -2524,8 +2839,9 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
             "Removed disk KV snapshots in the previous format"
         );
     }
-    // Checkpoints whose required blocks are already gone are unusable; remove
-    // them before pruning valid files so stranded blobs never waste space.
+    // Checkpoints that are unreadable/corrupt, stranded without `.json`/`.bin`,
+    // belong to a layout evicted from `store.json`, or are missing required
+    // blocks are unusable; sweep them before LRU pruning valid files.
     let mut in_flight_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     for path in in_flight().lock().unwrap().iter() {
         if let (Some(parent), Some(name)) = (
@@ -2538,27 +2854,66 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
                 .insert(name.to_owned());
         }
     }
-    let is_orphaned =
-        |dir: &Path, stem: &str, live_by_dir: &HashMap<PathBuf, HashSet<String>>| -> bool {
-            let Ok(raw) = fs::read(dir.join(format!("{stem}.json"))) else {
-                return false;
-            };
-            let Ok(meta) = serde_json::from_slice::<CheckpointMeta>(&raw) else {
-                return false;
-            };
-            if meta.version != FORMAT_VERSION {
-                return true;
-            }
-            let live = live_by_dir.get(dir);
-            let pending = in_flight_by_dir.get(dir);
-            meta.required_blocks().into_iter().any(|block| {
-                !live.is_some_and(|set| set.contains(block))
-                    && !pending.is_some_and(|set| set.contains(block))
-            })
+    let is_in_flight = |dir: &Path, name: &str| -> bool {
+        in_flight_by_dir
+            .get(dir)
+            .is_some_and(|pending| pending.contains(name))
+    };
+    let classify_checkpoint = |dir: &Path,
+                               stem: &str,
+                               live_by_dir: &HashMap<PathBuf, HashSet<String>>|
+     -> (OrphanKind, Vec<String>) {
+        let json_name = format!("{stem}.json");
+        let bin_name = format!("{stem}.bin");
+        if is_in_flight(dir, &json_name) || is_in_flight(dir, &bin_name) {
+            return (OrphanKind::Live, Vec::new());
+        }
+        let Ok(raw) = fs::read(dir.join(&json_name)) else {
+            return (OrphanKind::Orphaned, Vec::new());
         };
+        let Ok(meta) = serde_json::from_slice::<CheckpointMeta>(&raw) else {
+            return (OrphanKind::Orphaned, Vec::new());
+        };
+        if meta.version != FORMAT_VERSION {
+            return (OrphanKind::Orphaned, Vec::new());
+        }
+        let bin_len = fs::metadata(dir.join(&bin_name)).ok().map(|m| m.len());
+        if bin_len != Some(meta.bin_bytes) {
+            return (OrphanKind::Orphaned, Vec::new());
+        }
+        let layout_active = active_layouts_by_dir
+            .get(dir)
+            .is_some_and(|layouts| layouts.contains(&meta.layout));
+        if !layout_active {
+            let evicted_blocks = meta
+                .required_blocks()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            return (OrphanKind::EvictedLayout, evicted_blocks);
+        }
+        let live = live_by_dir.get(dir);
+        let pending = in_flight_by_dir.get(dir);
+        let missing_block = meta.required_blocks().into_iter().any(|block| {
+            !live.is_some_and(|set| set.contains(block))
+                && !pending.is_some_and(|set| set.contains(block))
+        });
+        if missing_block {
+            (OrphanKind::Orphaned, Vec::new())
+        } else {
+            (OrphanKind::Live, Vec::new())
+        }
+    };
     let mut deleted_any = false;
+    let mut evicted_layout_blocks: HashSet<(PathBuf, String)> = HashSet::new();
     checkpoints.retain(|(dir, stem), item| {
-        if is_orphaned(dir, stem, &live_blocks_by_dir) {
+        let (status, blocks_to_reclaim) = classify_checkpoint(dir, stem, &live_blocks_by_dir);
+        if status != OrphanKind::Live {
+            if status == OrphanKind::EvictedLayout {
+                for block in blocks_to_reclaim {
+                    evicted_layout_blocks.insert((dir.clone(), block));
+                }
+            }
             for name in &item.names {
                 let _ = fs::remove_file(dir.join(name));
             }
@@ -2569,6 +2924,27 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
             true
         }
     });
+    if !evicted_layout_blocks.is_empty() {
+        blocks.retain(|item| {
+            let should_delete = item.names.iter().all(|name| {
+                evicted_layout_blocks.contains(&(item.dir.clone(), name.clone()))
+                    && !is_in_flight(&item.dir, name)
+            });
+            if should_delete {
+                for name in &item.names {
+                    if let Some(live) = live_blocks_by_dir.get_mut(&item.dir) {
+                        live.remove(name);
+                    }
+                    let _ = fs::remove_file(item.dir.join(name));
+                }
+                total = total.saturating_sub(item.size);
+                deleted_any = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
     if total > max_bytes {
         let mut items: Vec<Item> = blocks
             .into_iter()
@@ -2586,7 +2962,7 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
         let mut remaining_checkpoints: Vec<Item> = Vec::new();
         let mut deleted_block_dirs: HashSet<PathBuf> = HashSet::new();
         for item in items {
-            if total <= max_bytes {
+            if total <= max_bytes || item.names.iter().any(|name| is_in_flight(&item.dir, name)) {
                 if item.is_checkpoint {
                     remaining_checkpoints.push(item);
                 }
@@ -2608,7 +2984,8 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
             for item in remaining_checkpoints {
                 if deleted_block_dirs.contains(&item.dir)
                     && let Some(stem) = item.stem.as_deref()
-                    && is_orphaned(&item.dir, stem, &live_blocks_by_dir)
+                    && classify_checkpoint(&item.dir, stem, &live_blocks_by_dir).0
+                        != OrphanKind::Live
                 {
                     for name in &item.names {
                         let _ = fs::remove_file(item.dir.join(name));
@@ -2627,6 +3004,7 @@ fn prune_dirs(dirs: &[(PathBuf, usize)], max_bytes: u64) {
 /// from `dir`.
 pub(crate) fn purge_scope(dir: &Path, scope: &str) {
     flush_disk_kv_cache();
+    let _gc_guard = restore_gc_lock().write().unwrap_or_else(|e| e.into_inner());
     let names = list_names(dir);
     let mut removed = false;
     for checkpoint in stored_checkpoints(&names) {
@@ -2666,9 +3044,22 @@ pub(crate) struct RestoredDiskSnapshot {
     pub(crate) fixed_cache_allocation_tokens: usize,
 }
 
+/// Phase passed to the disk-restore admission callback so candidate selection
+/// stays non-destructive and RAM eviction happens only after checkpoint CRCs
+/// and block trailers have been verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreAdmitPhase {
+    /// Non-destructive check used while selecting the longest fitting candidate.
+    Check,
+    /// Final admission right before allocating accelerator tensors (may evict
+    /// unpinned idle RAM prompt snapshots).
+    Commit,
+}
+
 struct ResumePoint<'a> {
     record: &'a ManifestLayout,
     position: usize,
+    fixed_slots: usize,
     blocks: Vec<String>,
     checkpoint: Option<(String, CheckpointMeta)>,
 }
@@ -2731,10 +3122,10 @@ impl<'a> RowStream<'a> {
             .checked_sub(whole_tokens)
             .context("disk KV cache block count exceeds position")?;
         let total_block_bytes = all_shapes.iter().try_fold(0u64, |acc, shape| {
-            let slot_bytes = shape
-                .checked_values_per_token()?
-                .checked_mul(2)?
-                .checked_mul(block_tokens)?;
+            if !block_tokens.is_multiple_of(shape.ratio) {
+                return None;
+            }
+            let slot_bytes = shape.checked_bytes_for_tokens(block_tokens)?;
             acc.checked_add(u64::try_from(slot_bytes).ok()?)
         });
         let total_block_bytes = total_block_bytes.context("disk KV cache block size overflow")?;
@@ -2743,10 +3134,7 @@ impl<'a> RowStream<'a> {
             .checked_add(trailer_bytes)
             .context("disk KV cache block file size overflow")?;
         let total_tail_bytes = active_shapes.iter().try_fold(0usize, |acc, shape| {
-            let slot_bytes = shape
-                .checked_values_per_token()?
-                .checked_mul(2)?
-                .checked_mul(tail_tokens)?;
+            let slot_bytes = shape.checked_bytes_for_tokens(tail_tokens)?;
             acc.checked_add(slot_bytes)
         });
         let total_tail_bytes = total_tail_bytes.context("disk KV cache tail size overflow")?;
@@ -2809,7 +3197,7 @@ impl<'a> RowStream<'a> {
         })
     }
 
-    fn decode_parts(bytes: &[u8], parts: Vec<&mut [u16]>) -> Result<()> {
+    fn decode_parts_u16(bytes: &[u8], parts: Vec<&mut [u16]>) -> Result<()> {
         let mut bytes = bytes;
         for part in parts {
             let byte_len = part
@@ -2821,6 +3209,24 @@ impl<'a> RowStream<'a> {
                 .context("disk KV cache rows are truncated")?;
             for (value, pair) in part.iter_mut().zip(head.chunks_exact(2)) {
                 *value = u16::from_le_bytes([pair[0], pair[1]]);
+            }
+            bytes = rest;
+        }
+        Ok(())
+    }
+
+    fn decode_parts_f32(bytes: &[u8], parts: Vec<&mut [f32]>) -> Result<()> {
+        let mut bytes = bytes;
+        for part in parts {
+            let byte_len = part
+                .len()
+                .checked_mul(4)
+                .context("disk KV cache row length overflow")?;
+            let (head, rest) = bytes
+                .split_at_checked(byte_len)
+                .context("disk KV cache rows are truncated")?;
+            for (value, quad) in part.iter_mut().zip(head.chunks_exact(4)) {
+                *value = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
             }
             bytes = rest;
         }
@@ -2854,24 +3260,33 @@ impl<'a> RowStream<'a> {
         Ok(())
     }
 
-    fn next_slot(&mut self, shape: RowShape) -> Result<Vec<u16>> {
-        let values_per_token = shape
-            .checked_values_per_token()
+    fn next_typed_slot<T, F>(&mut self, shape: RowShape, decode_parts: F) -> Result<Vec<T>>
+    where
+        T: Copy + Default + Send,
+        F: Fn(&[u8], Vec<&mut [T]>) -> Result<()> + Sync,
+    {
+        let values_per_row = shape
+            .checked_values_per_row()
             .context("disk KV cache row shape is invalid")?;
+        let row_bytes = shape
+            .checked_row_bytes()
+            .context("disk KV cache row byte width overflow")?;
         anyhow::ensure!(
-            self.block_tokens > 0 && self.position > 0,
+            self.block_tokens > 0
+                && self.block_tokens.is_multiple_of(shape.ratio)
+                && self.position > 0,
             "disk KV cache geometry must be non-empty"
         );
         let slot_idx = self.slot_index;
         self.slot_index += 1;
-        let bytes_per_token = values_per_token
-            .checked_mul(2)
-            .context("disk KV cache row byte width overflow")?;
-        let slot_block_bytes = bytes_per_token
-            .checked_mul(self.block_tokens)
+        let block_rows = shape.rows_for_tokens(self.block_tokens);
+        let tail_rows = shape.rows_for_tokens(self.tail_tokens);
+        let total_rows = shape.rows_for_tokens(self.position);
+        let slot_block_bytes = row_bytes
+            .checked_mul(block_rows)
             .context("disk KV cache block slot size overflow")?;
-        let slot_tail_bytes = bytes_per_token
-            .checked_mul(self.tail_tokens)
+        let slot_tail_bytes = row_bytes
+            .checked_mul(tail_rows)
             .context("disk KV cache tail slot size overflow")?;
         let block_offset = self.block_offset;
         let tail_offset = self.tail_offset;
@@ -2884,22 +3299,23 @@ impl<'a> RowStream<'a> {
             .checked_add(slot_tail_bytes)
             .context("disk KV cache tail offset overflow")?;
 
-        let total_values = values_per_token
-            .checked_mul(self.position)
+        if total_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let total_values = values_per_row
+            .checked_mul(total_rows)
             .context("disk KV cache slot value count overflow")?;
-        let mut values = vec![0u16; total_values];
-        let mut per_block: Vec<Vec<&mut [u16]>> = self
+        let mut values = vec![T::default(); total_values];
+        let mut per_block: Vec<Vec<&mut [T]>> = self
             .blocks
             .iter()
             .map(|_| Vec::with_capacity(shape.heads))
             .collect();
         let mut tail_parts = Vec::with_capacity(shape.heads);
-        let head_row_elems = self
-            .position
+        let head_row_elems = total_rows
             .checked_mul(shape.head_dim)
             .context("disk KV cache head row overflow")?;
-        let block_head_elems = self
-            .block_tokens
+        let block_head_elems = block_rows
             .checked_mul(shape.head_dim)
             .context("disk KV cache block head chunk overflow")?;
         let whole_elems = self
@@ -2927,6 +3343,7 @@ impl<'a> RowStream<'a> {
                 .clamp(1, 8)
                 .min(self.blocks.len());
             let reader = &*self;
+            let decode_ref = &decode_parts;
             std::thread::scope(|scope| {
                 for _ in 0..threads {
                     scope.spawn(|| {
@@ -2952,7 +3369,7 @@ impl<'a> RowStream<'a> {
                                         "disk KV block {} slot {slot_idx} checksum mismatch",
                                         reader.blocks[block_idx]
                                     );
-                                    Self::decode_parts(&bytes, parts)
+                                    decode_ref(&bytes, parts)
                                 });
                             if let Err(error) = read {
                                 failure.lock().unwrap().get_or_insert(error);
@@ -2971,9 +3388,36 @@ impl<'a> RowStream<'a> {
                 .tail
                 .get(tail_offset..tail_offset + slot_tail_bytes)
                 .context("disk KV cache rows are truncated")?;
-            Self::decode_parts(slice, tail_parts)?;
+            decode_parts(slice, tail_parts)?;
         }
         Ok(values)
+    }
+
+    fn next_tensor(&mut self, shape: RowShape, device: &Device) -> Result<Tensor> {
+        let total_rows = shape.rows_for_tokens(self.position);
+        let target_shape = (1, shape.heads, total_rows, shape.head_dim);
+        match shape.dtype {
+            RowDType::F16 => {
+                let bits = self.next_typed_slot(shape, Self::decode_parts_u16)?;
+                if total_rows == 0 {
+                    Ok(Tensor::zeros(target_shape, DType::F16, &Device::Cpu)?)
+                } else {
+                    Ok(Tensor::from_vec::<_, f16>(
+                        bits.reinterpret_into(),
+                        target_shape,
+                        device,
+                    )?)
+                }
+            }
+            RowDType::F32 => {
+                let values = self.next_typed_slot(shape, Self::decode_parts_f32)?;
+                if total_rows == 0 {
+                    Ok(Tensor::zeros(target_shape, DType::F32, &Device::Cpu)?)
+                } else {
+                    Ok(Tensor::from_vec::<_, f32>(values, target_shape, device)?)
+                }
+            }
+        }
     }
 }
 
@@ -3117,7 +3561,7 @@ pub(crate) fn load_best_snapshot(
         1,
         true,
         device,
-        |_, _| true,
+        |_, _, _| true,
     )
 }
 
@@ -3141,13 +3585,15 @@ pub(crate) fn load_best_snapshot_with_mrope(
         1,
         true,
         device,
-        |_, _| true,
+        |_, _, _| true,
     )
 }
 
 /// [`load_best_snapshot`] gated by `min_position` (minimum reused tokens before
-/// hashing/admitting) and `admit(reused_tokens, fixed_slots)` before any KV
-/// block bytes are read from disk or allocated on the accelerator.
+/// hashing/admitting) and two-phase `admit(reused_tokens, fixed_slots, phase)`:
+/// `Check` filters candidates non-destructively so shorter fitting checkpoints
+/// or block boundaries are tried, and `Commit` runs only after checkpoint CRCs
+/// and block headers/trailers validate, right before accelerator allocation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_best_snapshot_admitted(
     dir: &Path,
@@ -3159,7 +3605,7 @@ pub(crate) fn load_best_snapshot_admitted(
     min_position: usize,
     require_logits_at_end: bool,
     device: &Device,
-    admit: impl FnMut(usize, usize) -> bool,
+    admit: impl FnMut(usize, usize, RestoreAdmitPhase) -> bool,
 ) -> Result<Option<RestoredDiskSnapshot>> {
     load_snapshot_inner(
         dir,
@@ -3200,12 +3646,11 @@ pub(crate) fn load_snapshot_at(
         target_position,
         require_logits_at_end,
         device,
-        |_, _| true,
+        |_, _, _| true,
     )
 }
 
-/// [`load_snapshot_at`] gated by `admit(reused_tokens, fixed_slots)` before
-/// reading KV blocks or allocating accelerator memory.
+/// [`load_snapshot_at`] gated by two-phase `admit(reused_tokens, fixed_slots, phase)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_snapshot_at_admitted(
     dir: &Path,
@@ -3217,7 +3662,7 @@ pub(crate) fn load_snapshot_at_admitted(
     target_position: usize,
     require_logits_at_end: bool,
     device: &Device,
-    admit: impl FnMut(usize, usize) -> bool,
+    admit: impl FnMut(usize, usize, RestoreAdmitPhase) -> bool,
 ) -> Result<Option<RestoredDiskSnapshot>> {
     if target_position == 0 || target_position > tokens.len() {
         return Ok(None);
@@ -3249,10 +3694,8 @@ fn load_snapshot_inner(
     exact_position: Option<usize>,
     require_logits_at_end: bool,
     device: &Device,
-    mut admit: impl FnMut(usize, usize) -> bool,
+    mut admit: impl FnMut(usize, usize, RestoreAdmitPhase) -> bool,
 ) -> Result<Option<RestoredDiskSnapshot>> {
-    use half::vec::HalfBitsVecExt;
-
     let started = Instant::now();
     let min_position = min_position.max(1);
     if tokens.len() < min_position {
@@ -3266,6 +3709,7 @@ fn load_snapshot_inner(
             tokens.len()
         );
     }
+    let restore_guard = restore_gc_lock().read().unwrap_or_else(|e| e.into_inner());
     let Some(manifest) = Manifest::load(dir) else {
         return Ok(None);
     };
@@ -3299,8 +3743,22 @@ fn load_snapshot_inner(
             .iter()
             .any(|key| key.start < position && position < key.start.saturating_add(key.len))
     };
+    let fixed_slots_for = |record: &ManifestLayout, meta: Option<&CheckpointMeta>| -> usize {
+        let slots = record.layout.slots();
+        // Keep the fixed-slot count identical between `admit()` and the returned
+        // snapshot, and do not charge draft-only fixed state when restoring plain
+        // (`draft == false`) from a drafted layout whose target has no fixed state.
+        if !draft && record.layout.draft.is_some() && slots.fixed(false) == 0 {
+            0
+        } else {
+            meta.map_or(record.fixed_cache_allocation_tokens, |m| {
+                m.fixed_cache_allocation_tokens
+            })
+        }
+    };
 
     let mut best: Option<ResumePoint<'_>> = None;
+    let mut saw_unadmitted_candidate = false;
     for record in &manifest.layouts {
         if draft && record.layout.draft.is_none() {
             continue;
@@ -3328,8 +3786,15 @@ fn load_snapshot_inner(
             }
             blocks.push(name);
         }
-        let mut found: Option<(usize, Option<(String, CheckpointMeta)>)> = None;
+        type MatchedCheckpoint = (usize, usize, Option<(String, CheckpointMeta)>);
+        let mut found: Option<MatchedCheckpoint> = None;
         for checkpoint in &stored {
+            if best
+                .as_ref()
+                .is_some_and(|b| b.position >= checkpoint.position)
+            {
+                break;
+            }
             if chain.at(checkpoint.position) != checkpoint.digest
                 || checkpoint.position / block_tokens > blocks.len()
                 || inside_image(checkpoint.position)
@@ -3346,11 +3811,21 @@ fn load_snapshot_inner(
             {
                 continue;
             }
-            found = Some((checkpoint.position, Some((checkpoint.stem.clone(), meta))));
+            let fixed_slots = fixed_slots_for(record, Some(&meta));
+            if !admit(checkpoint.position, fixed_slots, RestoreAdmitPhase::Check) {
+                saw_unadmitted_candidate = true;
+                continue;
+            }
+            found = Some((
+                checkpoint.position,
+                fixed_slots,
+                Some((checkpoint.stem.clone(), meta)),
+            ));
             break;
         }
         if slots.fixed(draft) == 0 {
             // All of this state is rows: any block boundary is a full state.
+            let fixed_slots = fixed_slots_for(record, None);
             let mut position = match exact_position {
                 Some(target) => {
                     if target.is_multiple_of(block_tokens)
@@ -3368,26 +3843,37 @@ fn load_snapshot_inner(
                     if require_logits_at_end && position >= tokens.len() {
                         position = (tokens.len() - 1) / block_tokens * block_tokens;
                     }
-                    while position > 0 && inside_image(position) {
-                        position -= block_tokens;
-                    }
                     position
                 }
             };
             if require_logits_at_end && position >= tokens.len() {
                 position = 0;
             }
-            if position >= min_position && found.as_ref().is_none_or(|(at, _)| *at < position) {
-                found = Some((position, None));
+            let floor = min_position
+                .max(found.as_ref().map_or(0, |(at, _, _)| at.saturating_add(1)))
+                .max(best.as_ref().map_or(0, |b| b.position.saturating_add(1)));
+            while position >= floor {
+                if !inside_image(position) {
+                    if admit(position, fixed_slots, RestoreAdmitPhase::Check) {
+                        found = Some((position, fixed_slots, None));
+                        break;
+                    }
+                    saw_unadmitted_candidate = true;
+                }
+                if exact_position.is_some() || position < block_tokens {
+                    break;
+                }
+                position -= block_tokens;
             }
         }
-        if let Some((position, checkpoint)) = found
+        if let Some((position, fixed_slots, checkpoint)) = found
             && best.as_ref().is_none_or(|best| best.position < position)
         {
             blocks.truncate(position / block_tokens);
             best = Some(ResumePoint {
                 record,
                 position,
+                fixed_slots,
                 blocks,
                 checkpoint,
             });
@@ -3396,37 +3882,26 @@ fn load_snapshot_inner(
     let Some(ResumePoint {
         record,
         position,
+        fixed_slots,
         blocks,
         checkpoint,
     }) = best
     else {
+        if saw_unadmitted_candidate {
+            tracing::info!(
+                prompt_tokens = tokens.len(),
+                "Skipping disk KV restore: all matching snapshots exceed available KV budget"
+            );
+        }
         return Ok(None);
     };
 
     let slots = record.layout.slots();
-    // Keep the fixed-slot count identical between `admit()` and the returned
-    // snapshot, and do not charge draft-only fixed state when restoring plain
-    // (`draft == false`) from a drafted layout whose target has no fixed state.
-    let fixed_slots = if !draft && record.layout.draft.is_some() && slots.fixed(false) == 0 {
-        0
-    } else {
-        checkpoint
-            .as_ref()
-            .map_or(record.fixed_cache_allocation_tokens, |(_, meta)| {
-                meta.fixed_cache_allocation_tokens
-            })
-    };
-    if !admit(position, fixed_slots) {
-        tracing::info!(
-            reused_prompt_tokens = position,
-            fixed_slots,
-            "Skipping disk KV restore: snapshot exceeds available KV budget"
-        );
-        return Ok(None);
-    }
-
     let all_shapes = slots.rows(true);
     let shapes = slots.rows(draft);
+    // Validate checkpoint bytes/CRC32 and open/validate all block files and
+    // trailers BEFORE calling `RestoreAdmitPhase::Commit`, so damaged files on
+    // disk never evict valid unpinned RAM prompt cache entries.
     let blob = match &checkpoint {
         Some((stem, meta)) => {
             let blob = fs::read(dir.join(format!("{stem}.bin")))?;
@@ -3445,9 +3920,12 @@ fn load_snapshot_inner(
     };
     let tail = match &checkpoint {
         Some((_, meta)) if meta.tail_tokens > 0 => {
-            let tail_bytes = record
-                .row_bytes_per_token
-                .checked_mul(u64::try_from(meta.tail_tokens).context("tail token count overflow")?)
+            let tail_bytes = all_shapes
+                .iter()
+                .try_fold(0u64, |acc, shape| {
+                    let bytes = shape.checked_bytes_for_tokens(meta.tail_tokens)?;
+                    acc.checked_add(u64::try_from(bytes).ok()?)
+                })
                 .context("disk KV cache tail byte length overflow")?;
             blob_range(&blob, meta.tail_offset, tail_bytes)?
         }
@@ -3462,6 +3940,14 @@ fn load_snapshot_inner(
         position,
         tail,
     )?;
+    if !admit(position, fixed_slots, RestoreAdmitPhase::Commit) {
+        tracing::info!(
+            reused_prompt_tokens = position,
+            fixed_slots,
+            "Skipping disk KV restore: snapshot exceeds available KV budget"
+        );
+        return Ok(None);
+    }
     let mut row_shapes = shapes.iter();
     let fixed_descs = checkpoint
         .as_ref()
@@ -3472,12 +3958,7 @@ fn load_snapshot_inner(
             let shape = *row_shapes
                 .next()
                 .context("disk KV cache rows are missing")?;
-            let bits = row_stream.next_slot(shape)?;
-            Ok(Tensor::from_vec::<_, f16>(
-                bits.reinterpret_into(),
-                (1, shape.heads, position, shape.head_dim),
-                device,
-            )?)
+            row_stream.next_tensor(shape, device)
         }
         Slot::Fixed => decode_tensor(
             &blob,
@@ -3500,6 +3981,8 @@ fn load_snapshot_inner(
         .and_then(|(_, meta)| meta.logits.as_ref())
         .map(|desc| decode_tensor(&blob, desc, device))
         .transpose()?;
+    drop(row_stream);
+    drop(restore_guard);
 
     let mut used = blocks;
     if let Some((stem, _)) = &checkpoint {
@@ -4842,29 +5325,12 @@ mod tests {
     fn corrupted_manifest_zero_dim_or_overflow_returns_none_without_panicking() -> Result<()> {
         let cpu = Device::Cpu;
         let tokens: Vec<u32> = (0..2_048).collect();
+        assert!(RowShape::f16(0, 64).checked_values_per_row().is_none());
+        assert!(RowShape::f16(2, 0).checked_values_per_row().is_none());
         assert!(
-            RowShape {
-                heads: 0,
-                head_dim: 64
-            }
-            .checked_values_per_token()
-            .is_none()
-        );
-        assert!(
-            RowShape {
-                heads: 2,
-                head_dim: 0
-            }
-            .checked_values_per_token()
-            .is_none()
-        );
-        assert!(
-            RowShape {
-                heads: usize::MAX,
-                head_dim: 2,
-            }
-            .checked_bytes_per_token()
-            .is_none()
+            RowShape::f16(usize::MAX, 2)
+                .checked_bytes_per_token()
+                .is_none()
         );
 
         let corrupt_manifests = [
@@ -4993,8 +5459,10 @@ mod tests {
             1,
             true,
             &cpu,
-            |pos, fixed| {
-                admitted_draft = Some((pos, fixed));
+            |pos, fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    admitted_draft = Some((pos, fixed));
+                }
                 true
             },
         )?
@@ -5016,8 +5484,10 @@ mod tests {
             1,
             true,
             &cpu,
-            |pos, fixed| {
-                admitted_plain = Some((pos, fixed));
+            |pos, fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    admitted_plain = Some((pos, fixed));
+                }
                 true
             },
         )?
@@ -5040,8 +5510,10 @@ mod tests {
             1,
             true,
             &cpu,
-            |pos, fixed| {
-                admitted_block = Some((pos, fixed));
+            |pos, fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    admitted_block = Some((pos, fixed));
+                }
                 true
             },
         )?
@@ -5066,7 +5538,7 @@ mod tests {
                 tokens.len() + 512,
                 true,
                 &cpu,
-                |_, _| {
+                |_, _, _| {
                     admit_called = true;
                     true
                 },
@@ -5085,7 +5557,7 @@ mod tests {
                 2_049,
                 true,
                 &cpu,
-                |_, _| {
+                |_, _, _| {
                     admit_called = true;
                     true
                 },
@@ -5331,6 +5803,320 @@ mod tests {
         assert_eq!(block_hit.reused, 3_072);
         assert!(block_hit.has_embedded_prompt);
         assert_eq!(block_hit.mrope_decode_delta, Some(-2));
+        Ok(())
+    }
+
+    #[test]
+    fn load_best_snapshot_admitted_falls_back_to_shorter_fitting_checkpoint_and_block() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..3_200).collect();
+
+        // 1. Pure-attention store with 3 blocks (1024, 2048, 3072) and a Turn checkpoint at 3200.
+        let cache = attention(3_200);
+        let logits = Tensor::from_vec(vec![0.1f32, 0.9], (1, 2), &cpu)?;
+        save_snapshot(
+            dir,
+            GIB,
+            source(
+                "alice",
+                &tokens,
+                &cache,
+                Some(&logits),
+                CheckpointKind::Turn,
+            ),
+        )?;
+        wait_for_writes();
+
+        // When budget only admits <= 2048 tokens, candidate selection must fall
+        // back to the 2048-token block boundary instead of returning None, and
+        // Commit must be invoked once for the winning 2048-token snapshot.
+        let mut commits = Vec::new();
+        let restored = load_best_snapshot_admitted(
+            dir,
+            "alice",
+            &tokens,
+            &[],
+            None,
+            false,
+            1,
+            true,
+            &cpu,
+            |pos, _fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    commits.push(pos);
+                }
+                pos <= 2_048
+            },
+        )?
+        .expect("must fall back to shorter fitting block boundary");
+        assert_eq!(restored.reused, 2_048);
+        assert_eq!(commits, vec![2_048]);
+
+        // 2. Fixed-state store with two checkpoints (1200 and 3000): when budget
+        // only admits <= 2000 tokens, must fall back to the 1200-token checkpoint.
+        let fixed_dir = tempfile::tempdir()?;
+        let fixed_dir = fixed_dir.path();
+        let sliding = [false, true];
+        let cache_1200 = vec![
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(1_200, 2, 0.0),
+                v: rows(1_200, 2, 0.5),
+            })),
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(16, 2, 3.0),
+                v: rows(16, 2, 3.5),
+            })),
+        ];
+        save_snapshot(
+            fixed_dir,
+            GIB,
+            SnapshotSource {
+                sliding_layers: &sliding,
+                ..source(
+                    "alice",
+                    &tokens[..1_200],
+                    &cache_1200,
+                    Some(&logits),
+                    CheckpointKind::Shared,
+                )
+            },
+        )?;
+        wait_for_writes();
+        let cache_3000 = vec![
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(3_000, 2, 0.0),
+                v: rows(3_000, 2, 0.5),
+            })),
+            Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(16, 2, 3.0),
+                v: rows(16, 2, 3.5),
+            })),
+        ];
+        save_snapshot(
+            fixed_dir,
+            GIB,
+            SnapshotSource {
+                sliding_layers: &sliding,
+                ..source(
+                    "alice",
+                    &tokens[..3_000],
+                    &cache_3000,
+                    Some(&logits),
+                    CheckpointKind::Turn,
+                )
+            },
+        )?;
+        wait_for_writes();
+
+        let mut fixed_commits = Vec::new();
+        let shorter_ckp = load_best_snapshot_admitted(
+            fixed_dir,
+            "alice",
+            &tokens[..3_000],
+            &[],
+            None,
+            false,
+            1,
+            true,
+            &cpu,
+            |pos, _fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    fixed_commits.push(pos);
+                }
+                pos <= 2_000
+            },
+        )?
+        .expect("must fall back to shorter fitting checkpoint");
+        assert_eq!(shorter_ckp.reused, 1_200);
+        assert_eq!(fixed_commits, vec![1_200]);
+
+        // 3. Corrupting the 3000-token checkpoint `.bin` CRC32 must fail BEFORE
+        // calling `RestoreAdmitPhase::Commit`.
+        let ckp_3000_bin = list_names(fixed_dir)
+            .into_iter()
+            .find(|n| n.starts_with("ckp_000003000_") && n.ends_with(".bin"))
+            .expect("3000 checkpoint bin exists");
+        let ckp_path = fixed_dir.join(&ckp_3000_bin);
+        let mut raw = fs::read(&ckp_path)?;
+        raw[0] ^= 0x01;
+        fs::write(&ckp_path, &raw)?;
+        let mut commit_called_on_corrupt = false;
+        let err = load_best_snapshot_admitted(
+            fixed_dir,
+            "alice",
+            &tokens[..3_000],
+            &[],
+            None,
+            false,
+            1,
+            true,
+            &cpu,
+            |_pos, _fixed, phase| {
+                if phase == RestoreAdmitPhase::Commit {
+                    commit_called_on_corrupt = true;
+                }
+                true
+            },
+        );
+        assert!(err.is_err());
+        assert!(
+            !commit_called_on_corrupt,
+            "RestoreAdmitPhase::Commit must never run before checkpoint CRC validation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prune_sweeps_corrupt_json_stranded_bin_and_evicted_max_layouts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let tokens: Vec<u32> = (0..1_200).collect();
+
+        // Save MAX_LAYOUTS + 1 distinct layouts so the oldest layout (heads = 1)
+        // is evicted from `store.json`.
+        let mut oldest_layout_files: Vec<String> = Vec::new();
+        for heads in 1usize..=(MAX_LAYOUTS + 1) {
+            let cache = vec![Some(LayerCache::Attention(KvCache::F16 {
+                k: rows(1_200, heads, heads as f32),
+                v: rows(1_200, heads, heads as f32 + 0.5),
+            }))];
+            save_snapshot(
+                dir,
+                GIB,
+                source("alice", &tokens, &cache, None, CheckpointKind::Turn),
+            )?;
+            wait_for_writes();
+            if heads == 1 {
+                oldest_layout_files = list_names(dir)
+                    .into_iter()
+                    .filter(|n| n.starts_with("ckp_") || n.starts_with("blk_"))
+                    .collect();
+                assert!(
+                    !oldest_layout_files.is_empty(),
+                    "first layout wrote checkpoint and block"
+                );
+            }
+        }
+        // The oldest layout was evicted from manifest.layouts and its files must
+        // have been swept as orphaned by prune().
+        let manifest = Manifest::load(dir).expect("manifest exists");
+        assert_eq!(manifest.layouts.len(), MAX_LAYOUTS);
+        let remaining_after_evict = list_names(dir);
+        for old_file in &oldest_layout_files {
+            assert!(
+                !remaining_after_evict.contains(old_file),
+                "evicted MAX_LAYOUTS file {old_file} must be cleaned up by prune()"
+            );
+        }
+
+        // Plant a stranded `.bin` (missing `.json`) and a corrupt `.json` (+ `.bin`)
+        // that are NEWER than valid snapshots, and prune with a tight cap equal to
+        // the valid snapshots' size. Both corrupt/stranded entries must be swept
+        // without evicting any valid older snapshot.
+        let valid_before: Vec<String> = list_names(dir).into_iter().collect();
+        let valid_bytes: u64 = list_dir(dir)
+            .iter()
+            .filter(|(name, _)| name.as_str() != MANIFEST_LOCK_FILE)
+            .map(|(_, info)| info.size)
+            .sum();
+
+        let stranded_bin = dir.join("ckp_000001200_t_deadbeef00000001.bin");
+        fs::write(&stranded_bin, vec![0xAAu8; 64 * 1024])?;
+
+        let corrupt_json = dir.join("ckp_000001200_t_deadbeef00000002.json");
+        let corrupt_bin = dir.join("ckp_000001200_t_deadbeef00000002.bin");
+        fs::write(&corrupt_json, b"{not valid json")?;
+        fs::write(&corrupt_bin, vec![0xBBu8; 64 * 1024])?;
+
+        prune(dir, valid_bytes, manifest.block_tokens);
+        assert!(
+            !stranded_bin.exists(),
+            "stranded .bin lacking .json must be swept as orphaned"
+        );
+        assert!(
+            !corrupt_json.exists() && !corrupt_bin.exists(),
+            "corrupt unparseable .json and its .bin must be swept as orphaned"
+        );
+        let after = list_names(dir);
+        for valid_name in &valid_before {
+            if valid_name != MANIFEST_LOCK_FILE {
+                assert!(
+                    after.contains(valid_name),
+                    "valid older file {valid_name} must not be evicted by newer corrupt checkpoints"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_prune_waits_for_active_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let cpu = Device::Cpu;
+        let tokens: Vec<u32> = (0..2_500).collect();
+        let cache = attention(2_500);
+        let logits = Tensor::from_vec(vec![0.3f32, 0.7], (1, 2), &cpu)?;
+        save_snapshot(
+            dir,
+            GIB,
+            source(
+                "alice",
+                &tokens,
+                &cache,
+                Some(&logits),
+                CheckpointKind::Turn,
+            ),
+        )?;
+        wait_for_writes();
+        let block_tokens = Manifest::load(dir).unwrap().block_tokens;
+
+        // Spawn a background pruner requesting `max_bytes = 0` right as the
+        // foreground restore passes `RestoreAdmitPhase::Commit` (mid-restore).
+        // Because `load_snapshot_inner` holds the shared restore lock until
+        // `RowStream` finishes reading blocks, the pruner must wait and the
+        // active restore must succeed cleanly.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (prune_done_tx, prune_done_rx) = mpsc::channel();
+        let dir_owned = dir.to_path_buf();
+        std::thread::scope(|scope| -> Result<()> {
+            let pruner = scope.spawn(move || {
+                entered_rx.recv().unwrap();
+                prune(&dir_owned, 0, block_tokens);
+                prune_done_tx.send(()).unwrap();
+            });
+            let restored = load_best_snapshot_admitted(
+                dir,
+                "alice",
+                &tokens,
+                &[],
+                None,
+                false,
+                1,
+                true,
+                &cpu,
+                |_pos, _fixed, phase| {
+                    if phase == RestoreAdmitPhase::Commit {
+                        let _ = entered_tx.send(());
+                        // Give the pruner time to attempt to enter `prune_dirs`.
+                        std::thread::sleep(Duration::from_millis(25));
+                        assert!(
+                            prune_done_rx.try_recv().is_err(),
+                            "prune_dirs must wait while an active restore holds the restore lock"
+                        );
+                    }
+                    true
+                },
+            )?
+            .expect("active restore must succeed despite concurrent prune(max_bytes = 0)");
+            assert_eq!(restored.reused, tokens.len());
+            pruner.join().unwrap();
+            assert!(prune_done_rx.recv().is_ok());
+            Ok(())
+        })?;
         Ok(())
     }
 }

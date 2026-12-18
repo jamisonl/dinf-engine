@@ -75,8 +75,8 @@ kernel void dinf_ragged_sdpa_f16(
     score = simd_sum(score);
 
     const float next_max = max(max_score, score);
-    const float old_factor = fast::exp(max_score - next_max);
-    const float exp_score = fast::exp(score - next_max);
+    const float old_factor = (sum_exp_score > 0.0f) ? exp(max_score - next_max) : 0.0f;
+    const float exp_score = exp(score - next_max);
     max_score = next_max;
     sum_exp_score = sum_exp_score * old_factor + exp_score;
     for (uint j = 0; j < EPT; ++j) {
@@ -95,14 +95,16 @@ kernel void dinf_ragged_sdpa_f16(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   max_score = max_scores[simd_lid];
+  const float lane_sum = sum_exp_scores[simd_lid];
   const float next_max = simd_max(max_score);
-  const float factor = fast::exp(max_score - next_max);
-  sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
+  const float factor = (lane_sum > 0.0f) ? exp(max_score - next_max) : 0.0f;
+  sum_exp_score = simd_sum(lane_sum * factor);
 
   for (uint j = 0; j < EPT; ++j) {
     outputs[simd_lid * BD + simd_gid] = output[j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    output[j] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
+    const float weighted = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+    output[j] = (sum_exp_score > 0.0f) ? (weighted / sum_exp_score) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
@@ -209,9 +211,12 @@ fn pipeline(device: &candle_core::MetalDevice, head_dim: usize) -> Result<Comput
     }
 
     let source = RAGGED_SDPA_MSL.replace("__HEAD_DIM__", &head_dim.to_string());
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let library = device
         .metal_device()
-        .new_library_with_source(&source, None)
+        .new_library_with_source(&source, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let function = library
         .get_function("dinf_ragged_sdpa_f16", None)

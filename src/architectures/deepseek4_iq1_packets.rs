@@ -9,8 +9,8 @@ use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp1, DType, Layout, MetalStorage, Shape, Storage};
 use candle_metal_kernels::metal::{Buffer, ComputePipeline};
 use objc2_metal::{
-    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
-    MTLMathMode, MTLResource, MTLSize,
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLMathMode, MTLResource,
+    MTLSize,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};
@@ -321,7 +321,6 @@ fn pipeline(
         return Ok(p.clone());
     }
     let options = MTLCompileOptions::new();
-    options.setLanguageVersion(MTLLanguageVersion::Version4_0);
     // Candidate only; the established scalar library/options are unchanged.
     if matrix {
         options.setMathMode(MTLMathMode::Safe);

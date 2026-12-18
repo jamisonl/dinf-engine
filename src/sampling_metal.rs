@@ -132,9 +132,12 @@ fn pipelines(device: &candle_core::MetalDevice) -> Result<(ComputePipeline, Comp
     if let Some(pair) = pipelines.lock().unwrap().get(&device.id()) {
         return Ok(pair.clone());
     }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let library = device
         .metal_device()
-        .new_library_with_source(GREEDY_ARGMAX_MSL, None)
+        .new_library_with_source(GREEDY_ARGMAX_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let build = |name: &str| -> Result<ComputePipeline> {
         let function = library
@@ -418,9 +421,12 @@ fn topk_pipelines(device: &candle_core::MetalDevice) -> Result<TopKPipelines> {
     if let Some(pls) = cache.lock().unwrap().get(&device.id()).cloned() {
         return Ok(pls);
     }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let library = device
         .metal_device()
-        .new_library_with_source(TOPK_RADIX_MSL, None)
+        .new_library_with_source(TOPK_RADIX_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let build = |name: &str| -> Result<ComputePipeline> {
         let function = library
@@ -503,6 +509,13 @@ impl CustomOp1 for GreedyArgmaxFinite {
             groups * 3 * DType::U32.size_in_bytes(),
         )?;
         let (partial_pipeline, merge_pipeline) = pipelines(device)?;
+        if objc2_metal::MTLComputePipelineState::threadExecutionWidth(partial_pipeline.as_ref())
+            != 32
+            || objc2_metal::MTLComputePipelineState::threadExecutionWidth(merge_pipeline.as_ref())
+                != 32
+        {
+            candle_core::bail!("fused greedy argmax requires a 32-lane Metal SIMD width")
+        }
         let encoder = device.command_encoder()?;
         encoder.set_label("dinf-greedy-argmax-finite");
         let encoder_ref: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
@@ -660,16 +673,18 @@ pub(crate) fn try_top_k_batch(
         return Ok(None);
     };
     if [
-        pls.zero.max_total_threads_per_threadgroup(),
-        pls.hist1.max_total_threads_per_threadgroup(),
-        pls.select1.max_total_threads_per_threadgroup(),
-        pls.hist2.max_total_threads_per_threadgroup(),
-        pls.select2.max_total_threads_per_threadgroup(),
-        pls.gather.max_total_threads_per_threadgroup(),
+        &pls.zero,
+        &pls.hist1,
+        &pls.select1,
+        &pls.hist2,
+        &pls.select2,
+        &pls.gather,
     ]
     .into_iter()
-    .any(|m| m < 256)
-    {
+    .any(|p| {
+        p.max_total_threads_per_threadgroup() < 256
+            || objc2_metal::MTLComputePipelineState::threadExecutionWidth(p.as_ref()) != 32
+    }) {
         return Ok(None);
     }
 

@@ -199,6 +199,13 @@ impl ImageShape {
     }
 
     fn token_count(self) -> anyhow::Result<usize> {
+        anyhow::ensure!(
+            self.frame > 0 && self.height > 0 && self.width > 0,
+            "Qwen Image shape dimensions must be positive, got ({}, {}, {})",
+            self.frame,
+            self.height,
+            self.width
+        );
         self.frame
             .checked_mul(self.height)
             .and_then(|value| value.checked_mul(self.width))
@@ -396,6 +403,9 @@ impl QwenImageTransformer {
             || !matches!(hidden_states.dtype(), DType::BF16 | DType::F32)
             || hidden_states.dtype() != encoder_hidden_states.dtype()
             || hidden_states.dtype() != timestep.dtype()
+            || !hidden_states
+                .device()
+                .same_device(encoder_hidden_states.device())
         {
             candle_core::bail!(
                 "invalid Qwen Image transformer input shapes or precision: hidden={:?}, encoder={:?}, timestep={:?}",
@@ -443,34 +453,80 @@ impl QwenImageTransformer {
             );
         }
 
-        let projected_image = self.image_in.forward(hidden_states)?;
-        let projected_text = self.text_out.forward(&text_projection_gelu(
-            &self
-                .text_in
-                .forward(&self.text_norm.forward(encoder_hidden_states)?)?,
-        )?)?;
-        let target_slots = target_tokens / IMAGE_TOKENS_PER_SLOT;
-        let target_zero = Tensor::zeros(
-            (batch, target_slots, self.inner_dim),
-            projected_text.dtype(),
-            projected_text.device(),
-        )?;
-        let pre_expanded = Tensor::cat(&[&projected_text, &target_zero], 1)?;
-        let (joint_hidden_states, image_pad_mask) =
-            expand_joint_sequence(&pre_expanded, &projected_image, image_mask)?;
+        let cached = kv_cache_mode == Some(KvCacheMode::Cached);
+        if cached
+            && !kv_cache
+                .as_deref()
+                .is_some_and(TransformerKvCache::is_populated)
+        {
+            candle_core::bail!("Qwen Image cached forward requires populated KV cache");
+        }
+        let (image_pad_mask, image_token_count) = expand_image_mask(image_mask)?;
+        if hidden_states.dim(1)? != image_token_count {
+            candle_core::bail!(
+                "Qwen Image hidden state count {} does not match {} image slots",
+                hidden_states.dim(1)?,
+                image_token_count / IMAGE_TOKENS_PER_SLOT
+            );
+        }
         let (image_ids, target_token_mask) = build_token_metadata(&image_pad_mask, image_shapes)
             .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
+        let (prefix_len, target_token_mask) = target_prefix(&target_token_mask)?;
         let (frame_pos, height_pos, width_pos) =
             build_rope_positions(&image_pad_mask, image_shapes)
                 .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
-        let (rope_cos, rope_sin) = build_rope_for_dtype(
-            &frame_pos,
-            &height_pos,
-            &width_pos,
-            &self.config.axes_dims_rope,
-            projected_image.dtype(),
-            projected_image.device(),
-        )?;
+
+        let (work_hidden, work_rope_cos, work_rope_sin, work_target_mask) = if cached {
+            // Skip prefix text projection, joint sequence expansion, and prefix RoPE
+            // tables when reusing cached prefix K/V states.
+            let target_hidden =
+                hidden_states.narrow(1, image_token_count - target_tokens, target_tokens)?;
+            let work_hidden = self.image_in.forward(&target_hidden)?;
+            let (work_rope_cos, work_rope_sin) = build_rope_for_dtype(
+                &frame_pos[prefix_len..],
+                &height_pos[prefix_len..],
+                &width_pos[prefix_len..],
+                &self.config.axes_dims_rope,
+                work_hidden.dtype(),
+                work_hidden.device(),
+            )?;
+            (
+                work_hidden,
+                work_rope_cos,
+                work_rope_sin,
+                target_token_mask[prefix_len..].to_vec(),
+            )
+        } else {
+            let projected_image = self.image_in.forward(hidden_states)?;
+            let joint_hidden_states = if encoder_tokens == 0 {
+                projected_image
+            } else {
+                let projected_text = self.text_out.forward(&text_projection_gelu(
+                    &self
+                        .text_in
+                        .forward(&self.text_norm.forward(encoder_hidden_states)?)?,
+                )?)?;
+                let target_slots = target_tokens / IMAGE_TOKENS_PER_SLOT;
+                let target_zero = Tensor::zeros(
+                    (batch, target_slots, self.inner_dim),
+                    projected_text.dtype(),
+                    projected_text.device(),
+                )?;
+                let pre_expanded = Tensor::cat(&[&projected_text, &target_zero], 1)?;
+                let (joint_hidden_states, _) =
+                    expand_joint_sequence(&pre_expanded, &projected_image, image_mask)?;
+                joint_hidden_states
+            };
+            let (rope_cos, rope_sin) = build_rope_for_dtype(
+                &frame_pos,
+                &height_pos,
+                &width_pos,
+                &self.config.axes_dims_rope,
+                joint_hidden_states.dtype(),
+                joint_hidden_states.device(),
+            )?;
+            (joint_hidden_states, rope_cos, rope_sin, target_token_mask)
+        };
         let timestep = timestep.reshape((batch,))?;
         let mut timestep = timestep.to_dtype(hidden_states.dtype())?;
         if self.config.causal_condition {
@@ -482,7 +538,6 @@ impl QwenImageTransformer {
             &self.modulation,
             &candle_nn::Activation::Silu.forward(&temb)?,
         )?;
-        let (prefix_len, target_token_mask) = target_prefix(&target_token_mask)?;
         let key_valid = encoder_key_validity(
             encoder_hidden_states_mask,
             image_mask,
@@ -491,32 +546,6 @@ impl QwenImageTransformer {
             encoder_tokens,
         )?;
 
-        let cached = kv_cache_mode == Some(KvCacheMode::Cached);
-        let (work_hidden, work_rope_cos, work_rope_sin, work_target_mask) = if cached {
-            if !kv_cache
-                .as_deref()
-                .is_some_and(TransformerKvCache::is_populated)
-            {
-                candle_core::bail!("Qwen Image cached forward requires populated KV cache");
-            }
-            (
-                joint_hidden_states.narrow(
-                    1,
-                    prefix_len,
-                    joint_hidden_states.dim(1)? - prefix_len,
-                )?,
-                rope_cos.narrow(0, prefix_len, rope_cos.dim(0)? - prefix_len)?,
-                rope_sin.narrow(0, prefix_len, rope_sin.dim(0)? - prefix_len)?,
-                target_token_mask[prefix_len..].to_vec(),
-            )
-        } else {
-            (
-                joint_hidden_states,
-                rope_cos,
-                rope_sin,
-                target_token_mask.clone(),
-            )
-        };
         let mut block_segments = Vec::new();
         if !cached {
             block_segments = prefix_segments(&image_ids, prefix_len);
@@ -527,11 +556,16 @@ impl QwenImageTransformer {
         let modulation =
             BlockModulation::new(&modulation, &work_target_mask, batch, hidden.dim(1)?)?;
         let query_start_offset = if cached { prefix_len } else { 0 };
+        if kv_cache_mode == Some(KvCacheMode::Extract)
+            && let Some(cache) = kv_cache.as_deref_mut()
+        {
+            cache.clear();
+        }
         for (index, block) in self.blocks.iter().enumerate() {
             let layer_cache = kv_cache
                 .as_deref_mut()
                 .map(|cache| &mut cache.layers[index]);
-            hidden = block.forward(
+            match block.forward(
                 &hidden,
                 &modulation,
                 &work_rope_cos,
@@ -542,7 +576,17 @@ impl QwenImageTransformer {
                 kv_cache_mode,
                 prefix_len,
                 query_start_offset,
-            )?;
+            ) {
+                Ok(next) => hidden = next,
+                Err(error) => {
+                    if kv_cache_mode == Some(KvCacheMode::Extract)
+                        && let Some(cache) = kv_cache.as_deref_mut()
+                    {
+                        cache.clear();
+                    }
+                    return Err(error);
+                }
+            }
         }
         let output = self.norm_out.forward(&hidden, &temb, &work_target_mask)?;
         self.proj_out.forward(&output)
@@ -741,8 +785,14 @@ impl AttentionBlock {
                         "Qwen Image cached prefix length does not match the current layout"
                     );
                 }
-                let key = Tensor::cat(&[cached_key, &key], 2)?;
-                let value = Tensor::cat(&[cached_value, &value], 2)?;
+                let (key, value) = if prefix_len == 0 {
+                    (key, value)
+                } else {
+                    (
+                        Tensor::cat(&[cached_key, &key], 2)?,
+                        Tensor::cat(&[cached_value, &value], 2)?,
+                    )
+                };
                 let key_valid =
                     key_valid.map(|valid| valid.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
                 (query, key, value, key_valid, prefix_len)
@@ -751,8 +801,27 @@ impl AttentionBlock {
                 let cache = layer_cache.ok_or_else(|| {
                     candle_core::Error::Msg("missing Qwen Image layer cache".into())
                 })?;
-                cache.key = Some(key.narrow(2, 0, prefix_len)?.copy()?);
-                cache.value = Some(value.narrow(2, 0, prefix_len)?.copy()?);
+                let (prefix_k, prefix_v) = if prefix_len == 0 {
+                    (
+                        Tensor::zeros(
+                            (batch, self.heads, 0, self.head_dim),
+                            key.dtype(),
+                            key.device(),
+                        )?,
+                        Tensor::zeros(
+                            (batch, self.heads, 0, self.head_dim),
+                            value.dtype(),
+                            value.device(),
+                        )?,
+                    )
+                } else {
+                    (
+                        key.narrow(2, 0, prefix_len)?.contiguous()?,
+                        value.narrow(2, 0, prefix_len)?.contiguous()?,
+                    )
+                };
+                cache.key = Some(prefix_k);
+                cache.value = Some(prefix_v);
                 (
                     query,
                     key,
@@ -999,6 +1068,25 @@ fn select_modulation_rows(
         .broadcast_add(&zero.broadcast_mul(&inverse_mask)?)
 }
 
+fn expand_image_mask(image_mask: &[bool]) -> Result<(Vec<bool>, usize)> {
+    let image_count = image_mask.iter().filter(|value| **value).count();
+    let image_token_count = image_count
+        .checked_mul(IMAGE_TOKENS_PER_SLOT)
+        .ok_or_else(|| candle_core::Error::Msg("Qwen Image token count overflows usize".into()))?;
+    let expanded_capacity = image_mask
+        .len()
+        .checked_add(image_token_count)
+        .ok_or_else(|| {
+            candle_core::Error::Msg("Qwen Image sequence length overflows usize".into())
+        })?;
+    let mut expanded_mask = Vec::with_capacity(expanded_capacity);
+    for &is_image in image_mask {
+        let repeats = if is_image { IMAGE_TOKENS_PER_SLOT } else { 1 };
+        expanded_mask.extend(std::iter::repeat_n(is_image, repeats));
+    }
+    Ok((expanded_mask, image_token_count))
+}
+
 fn expand_joint_sequence(
     pre_expanded: &Tensor,
     image_tokens: &Tensor,
@@ -1080,7 +1168,14 @@ fn build_token_metadata(
             end <= image_positions.len(),
             "Qwen Image shape has more image tokens than its mask"
         );
-        for position in &image_positions[cursor..end] {
+        let block_positions = &image_positions[cursor..end];
+        anyhow::ensure!(
+            block_positions
+                .windows(2)
+                .all(|pair| pair[1] == pair[0] + 1),
+            "Qwen Image block {block} positions are not contiguous in image_mask"
+        );
+        for position in block_positions {
             image_ids[*position] = block as i64;
         }
         cursor = end;
@@ -1155,6 +1250,13 @@ fn build_rope_positions(
         frame.extend((0..block_start - cursor).map(|offset| position + offset as i64));
         position += (block_start - cursor) as i64;
         let block_positions = &image_positions[image_cursor..block_end];
+        anyhow::ensure!(
+            block_positions.first() == Some(&block_start)
+                && block_positions
+                    .windows(2)
+                    .all(|pair| pair[1] == pair[0] + 1),
+            "Qwen Image RoPE image block positions are not contiguous at block_start {block_start}"
+        );
         frame.extend(std::iter::repeat_n(position, block_len));
         let image_height = (-(shape.height as i64 - (shape.height / 2) as i64)
             ..(shape.height / 2) as i64)
@@ -1179,8 +1281,16 @@ fn build_rope_positions(
         position += shape.height.max(shape.width) as i64;
     }
     if cursor < image_mask.len() {
+        anyhow::ensure!(
+            !image_mask[cursor..].iter().any(|&value| value),
+            "Qwen Image mask contains image tokens unaccounted for by image_shapes"
+        );
         frame.extend((0..image_mask.len() - cursor).map(|offset| position + offset as i64));
     }
+    anyhow::ensure!(
+        image_cursor == image_positions.len(),
+        "Qwen Image mask contains image tokens unaccounted for by image_shapes"
+    );
     anyhow::ensure!(
         frame.len() == image_mask.len(),
         "Qwen Image RoPE frame positions length {} != sequence length {}",
@@ -1441,58 +1551,113 @@ fn masked_attention(
     query_start: usize,
     key_valid: &[Vec<bool>],
 ) -> Result<Tensor> {
+    const MASKED_QUERY_TILE: usize = 32;
+    const MASKED_KEY_TILE: usize = 256;
+
     let dtype = q.dtype();
     let (batch, heads, queries, dim) = q.dims4()?;
-    let keys = k.dim(2)?;
-    if key_valid.len() != batch || key_valid.iter().any(|row| row.len() < keys) {
+    let (kb, kh, keys, kd) = k.dims4()?;
+    let (vb, vh, vk, vd) = v.dims4()?;
+    if batch == 0
+        || heads == 0
+        || queries == 0
+        || keys == 0
+        || dim == 0
+        || (kb, kh, kd) != (batch, heads, dim)
+        || (vb, vh, vk, vd) != (batch, heads, keys, dim)
+        || key_valid.len() != batch
+        || key_valid.iter().any(|row| row.len() < keys)
+    {
         candle_core::bail!("invalid Qwen Image key mask");
     }
-    let q = q
-        .to_dtype(DType::F32)?
-        .reshape((batch * heads, queries, dim))?;
-    let k = k
-        .to_dtype(DType::F32)?
-        .reshape((batch * heads, keys, dim))?;
-    let v = v
-        .to_dtype(DType::F32)?
-        .reshape((batch * heads, keys, dim))?;
-    if keys == 0 {
-        candle_core::bail!("Qwen Image attention requires at least one key");
-    }
-    let mut scores = (q.matmul(&k.transpose(1, 2)?)? * (1.0 / (dim as f64).sqrt()))?;
-    let mut mask = Vec::with_capacity(batch * heads * queries * keys);
-    let mut query_valid = Vec::with_capacity(batch * heads * queries);
-    for row in key_valid.iter().take(batch) {
-        for _ in 0..heads {
-            for query_index in 0..queries {
-                let row_start = mask.len();
-                let mut has_valid_key = false;
-                for (key_index, &key_is_valid) in row.iter().take(keys).enumerate() {
-                    let allowed =
-                        key_is_valid && (!causal || key_index <= query_start + query_index);
-                    has_valid_key |= allowed;
-                    mask.push(if allowed { 0.0_f32 } else { f32::NEG_INFINITY });
+    let scale = 1.0 / (dim as f64).sqrt();
+    let device = q.device();
+    let mut outputs = Vec::with_capacity(queries.div_ceil(MASKED_QUERY_TILE));
+    for start in (0..queries).step_by(MASKED_QUERY_TILE) {
+        let rows = MASKED_QUERY_TILE.min(queries - start);
+        let qt = q
+            .narrow(2, start, rows)?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let mut max = Tensor::full(f32::NEG_INFINITY, (batch, heads, rows, 1), device)?;
+        let mut sum = Tensor::zeros((batch, heads, rows, 1), DType::F32, device)?;
+        let mut out = Tensor::zeros((batch, heads, rows, dim), DType::F32, device)?;
+        let mut has_valid = vec![false; batch * rows];
+        let key_end = if causal {
+            (query_start + start + rows).min(keys)
+        } else {
+            keys
+        };
+        for key_start in (0..key_end).step_by(MASKED_KEY_TILE) {
+            let cols = MASKED_KEY_TILE.min(key_end - key_start);
+            let mut mask_values = Vec::with_capacity(batch * rows * cols);
+            let mut tile_any_valid = false;
+            for (b, row_valid) in key_valid.iter().take(batch).enumerate() {
+                for r in 0..rows {
+                    let query_pos = query_start + start + r;
+                    let mut row_any_valid = false;
+                    for (c, &is_valid) in row_valid[key_start..key_start + cols].iter().enumerate()
+                    {
+                        let allowed = is_valid && (!causal || key_start + c <= query_pos);
+                        row_any_valid |= allowed;
+                        mask_values.push(if allowed { 0.0_f32 } else { f32::NEG_INFINITY });
+                    }
+                    if row_any_valid {
+                        has_valid[b * rows + r] = true;
+                        tile_any_valid = true;
+                    }
                 }
-                if !has_valid_key {
-                    // Softmax over all -inf is NaN.  Give the row a finite
-                    // placeholder score, then zero its output below.  This
-                    // matches SDPA's zero result for a fully masked query
-                    // and keeps left-padded conditioning finite.
-                    mask[row_start] = 0.0;
-                }
-                query_valid.push(if has_valid_key { 1.0_f32 } else { 0.0 });
             }
+            if !tile_any_valid {
+                continue;
+            }
+            let kt = k
+                .narrow(2, key_start, cols)?
+                .to_dtype(DType::F32)?
+                .contiguous()?;
+            let vt = v
+                .narrow(2, key_start, cols)?
+                .to_dtype(DType::F32)?
+                .contiguous()?;
+            // Build per-batch mask `(batch, 1, rows, cols)` without duplicating across heads.
+            let mask = Tensor::from_vec(mask_values, (batch, 1, rows, cols), device)?;
+            let scores = (qt.matmul(&kt.transpose(2, 3)?)? * scale)?.broadcast_add(&mask)?;
+            let next_max = max.maximum(&scores.max_keepdim(D::Minus1)?)?;
+            // Guard rows that have not yet seen a valid key so (-inf) - (-inf) never produces NaN.
+            let safe_next_max = if has_valid.iter().all(|&v| v) {
+                next_max.clone()
+            } else {
+                let valid_u8 = has_valid.iter().map(|&v| u8::from(v)).collect::<Vec<_>>();
+                let valid_mask = Tensor::from_vec(valid_u8, (batch, 1, rows, 1), device)?
+                    .broadcast_as((batch, heads, rows, 1))?
+                    .contiguous()?;
+                let zeros = Tensor::zeros((batch, heads, rows, 1), DType::F32, device)?;
+                valid_mask.where_cond(&next_max, &zeros)?
+            };
+            let rescale = (&max - &safe_next_max)?.exp()?;
+            let probability = scores.broadcast_sub(&safe_next_max)?.exp()?;
+            sum = (sum * &rescale)?.add(&probability.sum_keepdim(D::Minus1)?)?;
+            out = out
+                .broadcast_mul(&rescale)?
+                .add(&probability.matmul(&vt)?)?;
+            max = next_max;
+        }
+        let denom = if has_valid.iter().all(|&v| v) {
+            sum
+        } else {
+            // Fully masked queries have sum == 0 and out == 0; match SDPA's zero output.
+            let fix = has_valid
+                .iter()
+                .map(|&v| if v { 0.0_f32 } else { 1.0_f32 })
+                .collect::<Vec<_>>();
+            sum.broadcast_add(&Tensor::from_vec(fix, (batch, 1, rows, 1), device)?)?
+        };
+        outputs.push(out.broadcast_div(&denom)?.to_dtype(dtype)?);
+        if device.is_metal() {
+            device.synchronize()?;
         }
     }
-    let mask = Tensor::from_vec(mask, (batch * heads, queries, keys), q.device())?;
-    scores = scores.broadcast_add(&mask)?;
-    let probabilities = candle_nn::ops::softmax_last_dim(&scores)?;
-    let query_valid = Tensor::from_vec(query_valid, (batch * heads, queries, 1), q.device())?;
-    probabilities
-        .matmul(&v)?
-        .broadcast_mul(&query_valid)?
-        .reshape((batch, heads, queries, dim))?
-        .to_dtype(dtype)
+    Tensor::cat(&outputs, 2)
 }
 
 #[cfg(test)]
@@ -2044,6 +2209,178 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // M24: non-contiguous condition image blocks and zero-area shapes must be rejected.
+        let split_shapes = [ImageShape::new(1, 2, 4), ImageShape::new(1, 2, 2)];
+        let split_expanded_mask = [
+            true, true, true, true, false, true, true, true, true, true, true, true, true,
+        ];
+        assert!(build_token_metadata(&split_expanded_mask, &split_shapes).is_err());
+        assert!(build_rope_positions(&split_expanded_mask, &split_shapes).is_err());
+        let zero_area_shapes = [ImageShape::new(1, 0, 4), ImageShape::new(1, 2, 2)];
+        let zero_area_mask = [false, true, true, true, true];
+        assert!(build_token_metadata(&zero_area_mask, &zero_area_shapes).is_err());
+        assert!(build_rope_positions(&zero_area_mask, &zero_area_shapes).is_err());
+
+        // L09: Cached mode must skip text projection (garbage/NaN encoder states ignored)
+        // and still match Extract target output; Extract with empty prefix (encoder_tokens=0)
+        // must also work cleanly.
+        let mut cache = TransformerKvCache::new(model.num_layers());
+        let extracted = model.forward(
+            &hidden,
+            &encoder,
+            &timestep,
+            &shapes,
+            &image_mask,
+            None,
+            Some(&mut cache),
+            Some(KvCacheMode::Extract),
+        )?;
+        assert!(cache.is_populated());
+        let poisoned_encoder = Tensor::full(f32::NAN, encoder.dims(), &device)?;
+        let cached_out = model.forward(
+            &hidden,
+            &poisoned_encoder,
+            &timestep,
+            &shapes,
+            &image_mask,
+            None,
+            Some(&mut cache),
+            Some(KvCacheMode::Cached),
+        )?;
+        let exp_target = extracted.narrow(1, 3, 4)?.flatten_all()?.to_vec1::<f32>()?;
+        let got_target = cached_out.flatten_all()?.to_vec1::<f32>()?;
+        assert_finite("cached output with poisoned unused encoder", &got_target);
+        assert!(
+            exp_target
+                .iter()
+                .zip(got_target)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
+
+        let empty_encoder = Tensor::zeros((1, 0, 4), DType::F32, &device)?;
+        let mut empty_prefix_cache = TransformerKvCache::new(model.num_layers());
+        let empty_ext = model.forward(
+            &hidden,
+            &empty_encoder,
+            &timestep,
+            &shapes,
+            &[true],
+            None,
+            Some(&mut empty_prefix_cache),
+            Some(KvCacheMode::Extract),
+        )?;
+        assert!(empty_prefix_cache.is_populated());
+        let empty_cached = model.forward(
+            &hidden,
+            &empty_encoder,
+            &timestep,
+            &shapes,
+            &[true],
+            None,
+            Some(&mut empty_prefix_cache),
+            Some(KvCacheMode::Cached),
+        )?;
+        assert!(
+            empty_ext
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .zip(empty_cached.flatten_all()?.to_vec1::<f32>()?)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_masked_attention_matches_dense_across_tiles_and_fully_masked_rows() -> Result<()> {
+        let devices = std::iter::once(Device::Cpu);
+        #[cfg(target_os = "macos")]
+        let devices = devices.chain(crate::test_metal_device());
+        let (batch, heads, queries, keys, dim) = (2, 3, 35, 300, 8);
+        // Batch 0: first 260 keys masked (spans tile 0 completely!), remaining valid.
+        // Batch 1: left-padded first 10 keys masked, then alternating valid keys.
+        let mut key_valid = vec![vec![false; keys]; batch];
+        key_valid[0][260..keys].fill(true);
+        for (k, slot) in key_valid[1].iter_mut().enumerate().take(keys).skip(10) {
+            *slot = k % 3 != 0;
+        }
+        let q_cpu = Tensor::from_vec(
+            (0..batch * heads * queries * dim)
+                .map(|i| (i as f32 * 0.071).sin())
+                .collect::<Vec<_>>(),
+            (batch, heads, queries, dim),
+            &Device::Cpu,
+        )?;
+        let k_cpu = Tensor::from_vec(
+            (0..batch * heads * keys * dim)
+                .map(|i| (i as f32 * 0.029).cos())
+                .collect::<Vec<_>>(),
+            (batch, heads, keys, dim),
+            &Device::Cpu,
+        )?;
+        let v_cpu = (&k_cpu * 0.6)?;
+
+        // Dense CPU reference.
+        let dense_ref = |causal: bool, query_start: usize| -> Result<Vec<f32>> {
+            let q = q_cpu.reshape((batch * heads, queries, dim))?;
+            let k = k_cpu.reshape((batch * heads, keys, dim))?;
+            let v = v_cpu.reshape((batch * heads, keys, dim))?;
+            let mut scores = (q.matmul(&k.transpose(1, 2)?)? * (1.0 / (dim as f64).sqrt()))?;
+            let mut mask = Vec::with_capacity(batch * heads * queries * keys);
+            let mut qvalid = Vec::with_capacity(batch * heads * queries);
+            for row in &key_valid {
+                for _ in 0..heads {
+                    for qi in 0..queries {
+                        let row_start = mask.len();
+                        let mut any = false;
+                        for (ki, &kv) in row.iter().enumerate() {
+                            let allowed = kv && (!causal || ki <= query_start + qi);
+                            any |= allowed;
+                            mask.push(if allowed { 0.0_f32 } else { f32::NEG_INFINITY });
+                        }
+                        if !any {
+                            mask[row_start] = 0.0;
+                        }
+                        qvalid.push(if any { 1.0_f32 } else { 0.0 });
+                    }
+                }
+            }
+            scores = scores.broadcast_add(&Tensor::from_vec(
+                mask,
+                (batch * heads, queries, keys),
+                &Device::Cpu,
+            )?)?;
+            let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+            let qv = Tensor::from_vec(qvalid, (batch * heads, queries, 1), &Device::Cpu)?;
+            probs
+                .matmul(&v)?
+                .broadcast_mul(&qv)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+
+        for device in devices {
+            let q = q_cpu.to_device(&device)?;
+            let k = k_cpu.to_device(&device)?;
+            let v = v_cpu.to_device(&device)?;
+            for (causal, query_start) in [(false, 0), (true, 0), (true, 250)] {
+                let expected = dense_ref(causal, query_start)?;
+                let actual = masked_attention(&q, &k, &v, causal, query_start, &key_valid)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert_finite("tiled masked_attention", &actual);
+                let max_err = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_err < 1e-5,
+                    "device={device:?} causal={causal} offset={query_start} max_err={max_err}"
+                );
+            }
+        }
         Ok(())
     }
 

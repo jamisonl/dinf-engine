@@ -473,6 +473,99 @@ impl Table {
         self.read_rows_with(rows, read_exact_at)
     }
 
+    /// Deduplicated, sorted parallel read for a whole prompt tile's flattened
+    /// row IDs (`<= MAX_BATCHED_READ_ROWS`). Checks file identity once before
+    /// and once after I/O, reads and decodes each unique row once across
+    /// bounded worker threads, and returns flat `[rows.len() * DIM]` floats in
+    /// exact caller order. No rows are retained between calls.
+    pub fn read_rows_flat_parallel(&self, rows: &[u32]) -> Result<Vec<f32>> {
+        ensure!(
+            rows.len() <= MAX_BATCHED_READ_ROWS,
+            "Engram parallel read exceeds row limit"
+        );
+        ensure!(
+            rows.iter().all(|&row| row < self.span.rows),
+            "Engram row ID out of bounds"
+        );
+        self.check_identity()?;
+        if rows.is_empty() {
+            self.check_identity()?;
+            return Ok(Vec::new());
+        }
+        let mut plan: Vec<(u32, u32)> = Vec::new();
+        plan.try_reserve_exact(rows.len())?;
+        for (idx, &row) in rows.iter().enumerate() {
+            plan.push((row, idx as u32));
+        }
+        plan.sort_unstable();
+        let mut unique: Vec<u32> = Vec::new();
+        for &(row, _) in &plan {
+            if unique.last() != Some(&row) {
+                unique.push(row);
+            }
+        }
+        const THREADS: usize = 32;
+        let workers = THREADS.min(unique.len()).max(1);
+        let chunk_len = unique.len().div_ceil(workers);
+        let row_bytes = self.span.row_bytes;
+        let span_offset = self.span.offset;
+        let span_end = self.span.end;
+        let file_len = self.identity.length;
+        let decoded_chunks = std::thread::scope(|scope| {
+            let handles: Vec<_> = unique
+                .chunks(chunk_len)
+                .map(|slice| {
+                    scope.spawn(move || -> Result<Vec<[f32; DIM]>> {
+                        let mut local = Vec::with_capacity(slice.len());
+                        let mut raw = [0u8; ROW_BYTES];
+                        for &row in slice {
+                            let offset = u64::from(row)
+                                .checked_mul(row_bytes as u64)
+                                .and_then(|n| span_offset.checked_add(n))
+                                .context("Engram row offset overflow")?;
+                            let end = offset
+                                .checked_add(row_bytes as u64)
+                                .context("Engram row end overflow")?;
+                            ensure!(
+                                end <= span_end && end <= file_len && end <= i64::MAX as u64,
+                                "Engram row exceeds file/span bounds"
+                            );
+                            read_exact_at(&self.file, &mut raw[..row_bytes], offset)?;
+                            let vals = if row_bytes == 144 {
+                                decode_iq4_row(&raw[..144])?
+                            } else {
+                                decode_row(&raw)?
+                            };
+                            local.push(vals);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("Engram worker thread panicked"))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        self.check_identity()?;
+        let mut flat = Vec::new();
+        flat.try_reserve_exact(rows.len() * DIM)?;
+        flat.resize(rows.len() * DIM, 0.0f32);
+        let mut p_idx = 0usize;
+        for (u_idx, decoded) in decoded_chunks.into_iter().flatten().enumerate() {
+            let row_id = unique[u_idx];
+            while p_idx < plan.len() && plan[p_idx].0 == row_id {
+                let out_pos = plan[p_idx].1 as usize * DIM;
+                flat[out_pos..out_pos + DIM].copy_from_slice(&decoded);
+                p_idx += 1;
+            }
+        }
+        Ok(flat)
+    }
+
     /// Bounded, opt-in candidate; production callers stay on `read_rows` until
     /// native quality/performance qualification authorizes integration.
     ///

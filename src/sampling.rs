@@ -1011,7 +1011,6 @@ fn positive_target_distribution(
             max_logit = logit;
         }
     }
-    let inv_t = 1.0 / params.temperature;
     // Fast head-filtered path for large vocabularies when top_k == 0 and top_p < 1.0.
     if params.top_k == 0 && params.top_p < 1.0 && logits.len() > 2048 && params.temperature > 1e-6 {
         let head_cutoff = max_logit - (20.0 * params.temperature) as f32;
@@ -1022,14 +1021,16 @@ fn positive_target_distribution(
             if logit >= head_cutoff {
                 head.push((id, logit));
             } else if logit >= zero_cutoff {
-                tail_sum += ((f64::from(logit) - f64::from(max_logit)) * inv_t).exp();
+                tail_sum += ((f64::from(logit) - f64::from(max_logit)) / params.temperature).exp();
             }
         }
         if !head.is_empty() && head.len() <= logits.len() / 4 {
             head.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             let mut probs: Vec<f64> = head
                 .iter()
-                .map(|(_, logit)| ((f64::from(*logit) - f64::from(max_logit)) * inv_t).exp())
+                .map(|(_, logit)| {
+                    ((f64::from(*logit) - f64::from(max_logit)) / params.temperature).exp()
+                })
                 .collect();
             let head_sum: f64 = probs.iter().sum();
             let total_sum = head_sum + tail_sum;
@@ -1075,7 +1076,7 @@ fn positive_target_distribution(
     };
     let mut probs: Vec<f64> = candidates
         .iter()
-        .map(|(_, logit)| ((f64::from(*logit) - f64::from(max_logit)) * inv_t).exp())
+        .map(|(_, logit)| ((f64::from(*logit) - f64::from(max_logit)) / params.temperature).exp())
         .collect();
     let sum: f64 = probs.iter().sum();
     if sum > 0.0 {

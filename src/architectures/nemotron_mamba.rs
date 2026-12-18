@@ -291,7 +291,7 @@ kernel void nemotron_mamba2_prefill_parallel4_f32(
     for (uint slot = 0; slot < state_count; ++slot) {
         const uint state_slot = lane + slot * 32;
         const uint state_index = (head * d_state + state_slot) * head_dim + dim;
-        history[slot] = *((device const float4 *)(state + state_index));
+        history[slot] = float4(*((device const packed_float4 *)(state + state_index)));
     }
 
     for (uint token = 0; token < seq_len; ++token) {
@@ -309,8 +309,8 @@ kernel void nemotron_mamba2_prefill_parallel4_f32(
                 dt = dinf_softplus(dt_input);
                 decay = exp(dt * a[head]);
             }
-            x_value = *((device const float4 *)(
-                x + token * conv_stride + vector_offset));
+            x_value = float4(*((device const packed_float4 *)(
+                x + token * conv_stride + vector_offset)));
         }
         dt = simd_broadcast_first(dt);
         decay = simd_broadcast_first(decay);

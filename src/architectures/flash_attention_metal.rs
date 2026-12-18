@@ -57,7 +57,7 @@ struct DinfFlashParams {
 };
 
 constant constexpr int DINF_BQ = 32;
-constant constexpr int DINF_BK = 32;
+constant constexpr int DINF_BK = 64;
 constant constexpr int DINF_KC = 64;
 constant constexpr int DINF_PARTS = 8;
 constant constexpr int DINF_COLS = DINF_BK / DINF_PARTS;
@@ -77,7 +77,7 @@ constant constexpr float DINF_MASKED = -1.0e30f;
         threadgroup_barrier(mem_flags::mem_threadgroup);                        \
     }
 
-template <int D>
+template <int D, bool TOKEN_MAJOR_F16>
 kernel void dinf_flash_attention(
     device half *q [[buffer(0)]],
     device half *k [[buffer(1)]],
@@ -85,10 +85,14 @@ kernel void dinf_flash_attention(
     device float *o [[buffer(3)]],
     constant DinfFlashParams &p [[buffer(4)]],
     device float2 *row_stats [[buffer(5)]],
+    device half *o_f16 [[buffer(6)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_data[DINF_BQ * DINF_BK];
     threadgroup half p_data[DINF_BQ * DINF_BK];
+    threadgroup float row_alpha[DINF_BQ];
+    threadgroup float row_inv_sum[DINF_BQ];
+    threadgroup atomic_uint any_rescale[2];
 
     // Rows are the `pack` query heads' queries in order: row r is query
     // r % q_seq of head first_head + r / q_seq.
@@ -150,88 +154,141 @@ kernel void dinf_flash_attention(
     const int kb_begin = tile_begin + int(split) * per_split * DINF_BK;
     const int kb_end = min(tile_end, kb_begin + per_split * DINF_BK);
 
+    const float scale_log2 = p.scale * M_LOG2E_F;
+    const bool all_rows_valid = (q_start + DINF_BQ <= rows);
     float row_max = DINF_MASKED;
     float row_sum = 0.0f;
-    for (int kb = kb_begin; kb < kb_end; kb += DINF_BK) {
+    if (tid == 0) {
+        atomic_store_explicit(&any_rescale[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&any_rescale[1], 0u, memory_order_relaxed);
+    }
+
+    for (int kb = kb_begin, rbuf = 0; kb < kb_end; kb += DINF_BK, rbuf ^= 1) {
         DINF_FLASH_SCORES(kb);
+        const bool tile_all_valid = all_rows_valid
+            && (kb + DINF_BK <= int(p.kv_seq))
+            && (kb + DINF_BK - 1 <= first_position)
+            && (p.window == 0 || (last_position >= kb && uint(last_position - kb) < p.window));
         float values[DINF_COLS];
         bool valid[DINF_COLS];
         float block_max = DINF_MASKED;
-        for (int c = 0; c < DINF_COLS; ++c) {
-            const int col = part * DINF_COLS + c;
-            const int key = kb + col;
-            valid[c] = row_valid && key < int(p.kv_seq) && key <= position
-                && (p.window == 0 || uint(position - key) < p.window);
-            values[c] = valid[c] ? s_data[row * DINF_BK + col] * p.scale : DINF_MASKED;
-            block_max = max(block_max, values[c]);
+        threadgroup const float *srow = s_data + row * DINF_BK + part * DINF_COLS;
+        if (tile_all_valid) {
+            #pragma unroll
+            for (int c = 0; c < DINF_COLS; ++c) {
+                values[c] = srow[c] * scale_log2;
+                block_max = max(block_max, values[c]);
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < DINF_COLS; ++c) {
+                const int col = part * DINF_COLS + c;
+                const int key = kb + col;
+                valid[c] = row_valid && key < int(p.kv_seq) && key <= position
+                    && (p.window == 0 || uint(position - key) < p.window);
+                values[c] = valid[c] ? srow[c] * scale_log2 : DINF_MASKED;
+                block_max = max(block_max, values[c]);
+            }
         }
         for (ushort offset = 1; offset < DINF_PARTS; offset <<= 1) {
             block_max = max(block_max, simd_shuffle_xor(block_max, offset));
         }
         const float new_max = max(row_max, block_max);
+        const float alpha = row_sum > 0.0f ? exp2(row_max - new_max) : 0.0f;
+        if (part == 0) {
+            row_alpha[row] = alpha;
+            if (alpha != 1.0f && row_sum > 0.0f) {
+                atomic_store_explicit(&any_rescale[rbuf], 1u, memory_order_relaxed);
+            }
+        }
+        if (tid == 0) {
+            atomic_store_explicit(&any_rescale[rbuf ^ 1], 0u, memory_order_relaxed);
+        }
         float block_sum = 0.0f;
-        for (int c = 0; c < DINF_COLS; ++c) {
-            block_sum += valid[c] ? exp(values[c] - new_max) : 0.0f;
+        threadgroup half *prow = p_data + row * DINF_BK + part * DINF_COLS;
+        if (tile_all_valid) {
+            #pragma unroll
+            for (int c = 0; c < DINF_COLS; ++c) {
+                const float probability = exp2(values[c] - new_max);
+                block_sum += probability;
+                prow[c] = half(probability);
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < DINF_COLS; ++c) {
+                const float probability = valid[c] ? exp2(values[c] - new_max) : 0.0f;
+                block_sum += probability;
+                prow[c] = half(probability);
+            }
         }
         for (ushort offset = 1; offset < DINF_PARTS; offset <<= 1) {
             block_sum += simd_shuffle_xor(block_sum, offset);
         }
-        row_sum = row_sum * exp(row_max - new_max) + block_sum;
+        row_sum = row_sum * alpha + block_sum;
         row_max = new_max;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const float inv_sum = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
-    for (int kb = kb_begin; kb < kb_end; kb += DINF_BK) {
-        DINF_FLASH_SCORES(kb);
-        for (int c = 0; c < DINF_COLS; ++c) {
-            const int col = part * DINF_COLS + c;
-            const int key = kb + col;
-            const bool valid = row_valid && key < int(p.kv_seq) && key <= position
-                && (p.window == 0 || uint(position - key) < p.window);
-            // Unnormalized like Steel: normalized long-row probabilities
-            // fall toward half's subnormal range and lose precision.
-            const float probability = valid
-                ? exp(s_data[row * DINF_BK + col] * p.scale - row_max)
-                : 0.0f;
-            p_data[row * DINF_BK + col] = half(probability);
+        if (atomic_load_explicit(&any_rescale[rbuf], memory_order_relaxed) != 0u) {
+            for (ushort i = 0; i < output.get_capacity(); ++i) {
+                if (output.is_valid_element(i)) {
+                    const auto at = output.get_multidimensional_index(i);
+                    output[i] *= row_alpha[int(at[1])];
+                }
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto v_slice = v_t.slice(0, kb);
         pv.run(p_t, v_slice, output);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const int o_row_stride = int(p.splits) * D;
-    auto o_t = tensor(oh, dextents<int32_t, 2>(D, rows), array<int, 2>({1, o_row_stride}));
-    auto o_slice = o_t.slice(0, q_start);
-    output.store(o_slice);
     if (p.splits > 1) {
-        // The merge kernel scales the partials.
+        const int o_row_stride = int(p.splits) * D;
+        auto o_t = tensor(oh, dextents<int32_t, 2>(D, rows), array<int, 2>({1, o_row_stride}));
+        output.store(o_t.slice(0, q_start));
         if (row_valid && part == 0) {
             row_stats[(first_row + ulong(q_start + row)) * p.splits + split] =
-                float2(row_max, row_sum);
+                float2(row_sum > 0.0f ? (row_max * M_LN2_F) : DINF_MASKED, row_sum);
         }
         return;
     }
-    threadgroup_barrier(mem_flags::mem_device);
-    if (row_valid) {
-        device float *o_row = oh + ulong(q_start + row) * o_row_stride;
-        for (int d = part; d < D; d += DINF_PARTS) {
-            o_row[d] *= inv_sum;
+
+    const float inv_sum = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
+    if (part == 0) {
+        row_inv_sum[row] = inv_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto out_h = pv.template get_destination_cooperative_tensor<decltype(p_t), decltype(v_t), half>();
+    for (ushort i = 0; i < output.get_capacity(); ++i) {
+        if (output.is_valid_element(i)) {
+            const auto at = output.get_multidimensional_index(i);
+            out_h[i] = half(output[i] * row_inv_sum[int(at[1])]);
         }
+    }
+    if constexpr (TOKEN_MAJOR_F16) {
+        // pack == 1, splits == 1: store [batch, q_seq, heads * D] directly.
+        device half *out_batch = o_f16 + ulong(batch) * ulong(p.q_seq) * ulong(p.heads) * ulong(D);
+        auto out_t = tensor(
+            out_batch,
+            dextents<int32_t, 2>(int(p.heads) * D, int(p.q_seq)),
+            array<int, 2>({1, int(p.heads) * D}));
+        out_h.store(out_t.slice(int(first_head) * D, q_start));
+    } else {
+        device half *oh_f16 = o_f16 + first_row * D;
+        auto out_t = tensor(oh_f16, dextents<int32_t, 2>(D, rows), array<int, 2>({1, D}));
+        out_h.store(out_t.slice(0, q_start));
     }
 }
 
-template [[host_name("dinf_flash_attention_256")]] kernel decltype(dinf_flash_attention<256>) dinf_flash_attention<256>;
-template [[host_name("dinf_flash_attention_512")]] kernel decltype(dinf_flash_attention<512>) dinf_flash_attention<512>;
+template [[host_name("dinf_flash_attention_256")]] kernel decltype(dinf_flash_attention<256, false>) dinf_flash_attention<256, false>;
+template [[host_name("dinf_flash_attention_512")]] kernel decltype(dinf_flash_attention<512, false>) dinf_flash_attention<512, false>;
+template [[host_name("dinf_flash_attention_256_tm")]] kernel decltype(dinf_flash_attention<256, true>) dinf_flash_attention<256, true>;
+template [[host_name("dinf_flash_attention_512_tm")]] kernel decltype(dinf_flash_attention<512, true>) dinf_flash_attention<512, true>;
 
 // One thread per output element: weight each split's partial by
 // exp(split max - row max) and divide by the weighted sums.
 kernel void dinf_flash_attention_merge(
     device const float *partials [[buffer(0)]],
     device const float2 *row_stats [[buffer(1)]],
-    device float *o [[buffer(2)]],
+    device half *o [[buffer(2)]],
     constant uint &elements [[buffer(3)]],
     constant uint &dim [[buffer(4)]],
     constant uint &splits [[buffer(5)]],
@@ -254,11 +311,12 @@ kernel void dinf_flash_attention_merge(
         sum += weight * stats[s].y;
         value += weight * partial[ulong(s) * dim];
     }
-    o[index] = sum > 0.0f ? value / sum : 0.0f;
+    o[index] = half(sum > 0.0f ? value / sum : 0.0f);
 }
 "#;
 
 const QUERY_TILE: usize = 32;
+const KEY_TILE: usize = 64;
 const THREADS: usize = 256;
 
 #[repr(C)]
@@ -295,7 +353,7 @@ fn key_splits(tile_groups: usize, visible_keys: usize) -> usize {
     if tile_groups == 0 || tile_groups >= TARGET_THREADGROUPS {
         return 1;
     }
-    let blocks = visible_keys.div_ceil(QUERY_TILE);
+    let blocks = visible_keys.div_ceil(KEY_TILE);
     TARGET_THREADGROUPS
         .div_ceil(tile_groups)
         .min(blocks / MIN_SPLIT_BLOCKS)
@@ -332,6 +390,7 @@ fn pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<Com
 struct FlashAttention {
     scale: f32,
     window: u32,
+    token_major: bool,
 }
 
 /// Element strides `(batch, head, row)` of a `[batch, heads, seq, dim]` view
@@ -416,7 +475,11 @@ impl CustomOp3 for FlashAttention {
             0 => kv_seq,
             window => kv_seq.min((window as usize).saturating_add(q_seq)),
         };
-        let splits = key_splits(tile_groups, visible_keys);
+        let splits = if self.token_major {
+            1
+        } else {
+            key_splits(tile_groups, visible_keys)
+        };
         let narrow_u32 = |value: usize, label: &str| {
             u32::try_from(value).map_err(|_| {
                 candle_core::Error::Msg(format!("flash attention {label} exceeds u32"))
@@ -455,7 +518,7 @@ impl CustomOp3 for FlashAttention {
         let device = q.device();
         let output = device
             .new_buffer_builder()
-            .with_size_for(elements, DType::F32)
+            .with_size_for(elements, DType::F16)
             .with_label("dinf-flash-attention")
             .build()?;
         let (partials, row_stats) = if splits > 1 {
@@ -482,9 +545,11 @@ impl CustomOp3 for FlashAttention {
         } else {
             (None, None)
         };
-        let kernel = match dim {
-            256 => "dinf_flash_attention_256",
-            512 => "dinf_flash_attention_512",
+        let kernel = match (dim, self.token_major) {
+            (256, false) => "dinf_flash_attention_256",
+            (512, false) => "dinf_flash_attention_512",
+            (256, true) => "dinf_flash_attention_256_tm",
+            (512, true) => "dinf_flash_attention_512_tm",
             _ => candle_core::bail!("flash attention head width changed"),
         };
         let attention = pipeline(device, kernel)?;
@@ -501,6 +566,7 @@ impl CustomOp3 for FlashAttention {
             e.set_bytes(4, &params);
             // Unused without splits.
             e.set_output_buffer(5, Some(row_stats.as_ref().unwrap_or(&output)), 0);
+            e.set_output_buffer(6, Some(&output), 0);
             let grid_width = tiles.checked_mul(splits).ok_or_else(|| {
                 candle_core::Error::Msg("flash attention dispatch width overflow".into())
             })?;
@@ -542,9 +608,14 @@ impl CustomOp3 for FlashAttention {
                 },
             );
         }
+        let out_shape = if self.token_major {
+            Shape::from((batch, q_seq, heads * dim))
+        } else {
+            q_layout.shape().clone()
+        };
         Ok((
-            MetalStorage::new(output, device.clone(), elements, DType::F32),
-            q_layout.shape().clone(),
+            MetalStorage::new(output, device.clone(), elements, DType::F16),
+            out_shape,
         ))
     }
 }
@@ -602,9 +673,70 @@ pub(super) fn try_flash_attention(
         &FlashAttention {
             scale,
             window: effective_window as u32,
+            token_major: false,
         },
     )?;
-    Ok(Some(output.to_dtype(DType::F16)?))
+    Ok(Some(output))
+}
+
+/// Causal/windowed prompt attention outputting token-major `[batch, q_seq, heads * dim]`
+/// directly in F16 so downstream half-input `o_proj` consumes it with zero layout
+/// transpose or cast pass. Only applies when `q_seq >= 32` (`pack == 1`, `splits == 1`).
+pub(super) fn try_flash_attention_token_major_f16(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    window: usize,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    let (batch, heads, q_seq, dim) = q.dims4()?;
+    let (k_batch, kv_heads, kv_seq, k_dim) = k.dims4()?;
+    let (v_batch, v_heads, v_seq, v_dim) = v.dims4()?;
+    let effective_window = if window >= kv_seq { 0 } else { window };
+    let output_elements = batch
+        .checked_mul(heads)
+        .and_then(|n| n.checked_mul(q_seq))
+        .and_then(|n| n.checked_mul(dim));
+    if batch == 0
+        || heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || k_batch != batch
+        || v_batch != batch
+        || v_heads != kv_heads
+        || v_seq != kv_seq
+        || k_dim != dim
+        || v_dim != dim
+        || !matches!(q.dtype(), DType::F32 | DType::F16)
+        || k.dtype() != DType::F16
+        || v.dtype() != DType::F16
+        || k.stride().get(3).copied() != Some(1)
+        || v.stride().get(3).copied() != Some(1)
+        || k.stride()
+            .iter()
+            .chain(v.stride().iter())
+            .any(|&s| s > u32::MAX as usize)
+        || !matches!(dim, 256 | 512)
+        || q_seq < QUERY_TILE
+        || q_seq > kv_seq
+        || kv_seq > u32::MAX as usize
+        || effective_window > u32::MAX as usize
+        || output_elements.is_none_or(|elements| elements > u32::MAX as usize)
+        || !super::tensor_qmatmul_metal::supports_tensor_batch_attention(q.device())?
+    {
+        return Ok(None);
+    }
+    let q_f16 = q.to_dtype(DType::F16)?.contiguous()?;
+    let output = q_f16.apply_op3_no_bwd(
+        k,
+        v,
+        &FlashAttention {
+            scale,
+            window: effective_window as u32,
+            token_major: true,
+        },
+    )?;
+    Ok(Some(output))
 }
 
 #[cfg(test)]

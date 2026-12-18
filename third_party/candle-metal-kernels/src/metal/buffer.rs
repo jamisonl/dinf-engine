@@ -1,7 +1,7 @@
 use super::residency_set::ResidencyState;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
-use objc2_metal::{MTLAllocation, MTLBuffer, MTLResource};
+use objc2_metal::{MTLAllocation, MTLBuffer, MTLResource, MTLStorageMode};
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
@@ -73,7 +73,7 @@ impl Buffer {
             .sets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !sets.iter().any(|old| Arc::ptr_eq(old, set)) {
+        if !sets.iter().any(|old| old.same_logical_set(set)) {
             sets.push(set.clone());
             true
         } else {
@@ -81,12 +81,15 @@ impl Buffer {
         }
     }
 
-    pub(crate) fn unregister_residency(&self, set: &Arc<ResidencyState>) {
-        self.residency
+    pub(crate) fn unregister_residency(&self, set: &Arc<ResidencyState>) -> bool {
+        let mut sets = self
+            .residency
             .sets
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|old| !Arc::ptr_eq(old, set));
+            .unwrap_or_else(|error| error.into_inner());
+        let before = sets.len();
+        sets.retain(|old| !Arc::ptr_eq(old, set));
+        sets.len() != before
     }
 
     pub fn contents(&self) -> *mut u8 {
@@ -106,6 +109,10 @@ impl Buffer {
 
     pub fn length(&self) -> usize {
         self.as_ref().length()
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.as_ref().storageMode() == MTLStorageMode::Shared
     }
 
     pub fn did_modify_range(&self, range: NSRange) {

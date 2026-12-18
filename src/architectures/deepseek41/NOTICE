@@ -28,8 +28,11 @@ DeepSeek V4.1 tokenizer and chat template
 -----------------------------------------
 dinf-engine/src/tokenizer_deepseek41.rs is derived from encoding/encoding.py and
 the tokenizer definitions of deepseek-ai/DeepSeek-V4.1-Flash-1017 at revision
-1bae0e1088993b9b82de08f59de5be5a34e42170:
+1bae0e1088993b9b82de08f59de5be5a34e42170 and updated with control-token span
+protection from deepseek-ai/DeepSeek-V4.1-Flash-1214 at revision
+1589ebaad349c28fa53ee02584ff0b48c1728522:
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522
 Copyright (c) 2023 DeepSeek. MIT License; the full notice is retained in that
 source file.
 
@@ -61,3 +64,10 @@ ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF at revision
   https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF
 The publisher identifies those weights and their DeepSeek-V4.1-Flash-1017 base
 as MIT licensed.
+
+The DeepSeek-V4.1-Flash-1214 Q2_K_S model profile targets
+ggml-org/DeepSeek-V4.1-Flash-1214-GGUF at revision
+82dd7161eb985b16fb3035f434a359398c3888fa:
+  https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF
+The publisher identifies those weights and their deepseek-ai/DeepSeek-V4.1-Flash-1214
+base (revision 1589ebaad349c28fa53ee02584ff0b48c1728522) as MIT licensed.

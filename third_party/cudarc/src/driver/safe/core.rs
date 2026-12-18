@@ -47,8 +47,14 @@ unsafe impl Sync for CudaContext {}
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
-        self.record_err(self.bind_to_thread());
+        let bound = self.bind_to_thread();
         let ctx = std::mem::replace(&mut self.cu_ctx, std::ptr::null_mut());
+        if bound.is_ok() && !ctx.is_null() {
+            // Local patch: release idle pool blocks and helper copy streams for
+            // non-owned (default, per-thread, or borrowed) streams in this context.
+            self.record_err(super::capture_window::context_dropped(ctx));
+        }
+        self.record_err(bound);
         if !ctx.is_null() {
             if self.is_primary {
                 self.record_err(unsafe { result::primary_ctx::release(self.cu_device) });
@@ -666,15 +672,22 @@ impl Drop for CudaStream {
         if !self.owned {
             return;
         }
-        self.ctx.record_err(self.ctx.bind_to_thread());
+        let bound = self.ctx.bind_to_thread();
         let cu_stream = std::mem::replace(&mut self.cu_stream, std::ptr::null_mut());
         if !cu_stream.is_null() && cu_stream != (0x2 as _) {
             self.ctx.num_streams.fetch_sub(1, Ordering::Relaxed);
-            // Local patch: the stream's pool blocks go back to the driver.
-            self.ctx
-                .record_err(super::capture_window::stream_dropped(cu_stream));
+            if bound.is_ok() {
+                // Local patch: the stream's pool blocks go back to the driver.
+                self.ctx.record_err(super::capture_window::stream_dropped(
+                    self.ctx.cu_ctx,
+                    cu_stream,
+                ));
+            }
+            self.ctx.record_err(bound);
             self.ctx
                 .record_err(unsafe { result::stream::destroy(cu_stream) });
+        } else {
+            self.ctx.record_err(bound);
         }
     }
 }
@@ -868,10 +881,15 @@ impl<T> Drop for CudaSlice<T> {
         }
         // Local patch: a capture window holds the memory until it ends, and
         // pool blocks return to the pool. See `capture_window`.
-        if super::capture_window::release(self.cu_device_ptr, self.stream.cu_stream) {
+        if super::capture_window::release(
+            ctx.cu_ctx,
+            self.stream.cu_stream,
+            self.cu_device_ptr,
+        ) {
             return;
         }
         if ctx.has_async_alloc {
+            ctx.record_err(ctx.bind_to_thread());
             ctx.record_err(unsafe {
                 result::free_async(self.cu_device_ptr, self.stream.cu_stream)
             });
@@ -1646,17 +1664,20 @@ impl CudaStream {
         let num_bytes = len * std::mem::size_of::<T>();
         // Local patch: a capture window allocates from the pool.
         let cu_device_ptr = if let Some(pooled) =
-            super::capture_window::alloc(self.cu_stream, num_bytes, upload)
+            super::capture_window::alloc(self.ctx.cu_ctx, self.cu_stream, num_bytes, upload)
         {
             pooled?
-        } else if self.ctx.has_async_alloc {
-            result::malloc_async(self.cu_stream, num_bytes)?
         } else {
-            result::malloc_sync(num_bytes)?
+            let ptr = if self.ctx.has_async_alloc {
+                result::malloc_async(self.cu_stream, num_bytes)?
+            } else {
+                result::malloc_sync(num_bytes)?
+            };
+            if upload {
+                super::capture_window::note_upload(ptr);
+            }
+            ptr
         };
-        if upload {
-            super::capture_window::note_upload(cu_device_ptr);
-        }
         let (read, write) = if self.ctx.is_event_tracking() {
             (
                 Some(self.ctx.new_event(None)?),
@@ -1732,9 +1753,16 @@ impl CudaStream {
         // the host pointer at graph launch. Copy now, on a helper stream,
         // and only into the window's newest upload block, which is idle and
         // which no recorded launch uses yet.
-        match super::capture_window::host_copy_allowed(self.cu_stream, dst) {
+        match super::capture_window::host_copy_allowed(self.ctx.cu_ctx, self.cu_stream, dst) {
             Some(true) => {
-                return unsafe { super::capture_window::copy_from_host(self.cu_stream, dst, src) }
+                return unsafe {
+                    super::capture_window::copy_from_host(
+                        self.ctx.cu_ctx,
+                        self.cu_stream,
+                        dst,
+                        src,
+                    )
+                }
             }
             Some(false) => {
                 return Err(DriverError(
@@ -1791,7 +1819,7 @@ impl CudaStream {
         assert!(dst.len() >= src.len());
         self.ctx.bind_to_thread()?;
         // Local patch: nothing recorded in a capture window has run yet.
-        if super::capture_window::is_open(self.cu_stream) {
+        if super::capture_window::is_open_for(self.ctx.cu_ctx, self.cu_stream) {
             return Err(DriverError(
                 sys::cudaError_enum::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
             ));

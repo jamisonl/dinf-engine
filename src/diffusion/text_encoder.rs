@@ -252,7 +252,7 @@ impl RotaryEmbedding {
 fn text_activation(x: &Tensor, activation: Activation) -> Result<Tensor> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if activation == Activation::Silu
-        && let Some(y) = text_silu_metal::try_silu(x)?
+        && let Some(y) = text_silu_metal::try_silu_chunked(x)?
     {
         return Ok(y);
     }
@@ -481,6 +481,31 @@ impl TextEncoder {
             candle_core::bail!(
                 "Qwen3-VL text sequence length {seq_len} exceeds max_position_embeddings {}",
                 self.config.max_position_embeddings
+            )
+        }
+        let vocab_size = self.config.vocab_size;
+        let flat_ids = input_ids.flatten_all()?;
+        let invalid_id = match flat_ids.dtype() {
+            DType::U8 => flat_ids
+                .to_vec1::<u8>()?
+                .into_iter()
+                .find(|&id| usize::from(id) >= vocab_size)
+                .map(i128::from),
+            DType::U32 => flat_ids
+                .to_vec1::<u32>()?
+                .into_iter()
+                .find(|&id| id as usize >= vocab_size)
+                .map(i128::from),
+            DType::I64 => flat_ids
+                .to_vec1::<i64>()?
+                .into_iter()
+                .find(|&id| usize::try_from(id).map_or(true, |u| u >= vocab_size))
+                .map(i128::from),
+            _ => unreachable!("validated dtype above"),
+        };
+        if let Some(id) = invalid_id {
+            candle_core::bail!(
+                "Qwen3-VL text token ID {id} is out of bounds for vocab_size {vocab_size}"
             )
         }
 
@@ -1060,6 +1085,46 @@ mod tests {
         let input_ids = Tensor::from_vec(vec![0_u32, 1, 2], (1, 3), &Device::Cpu)?;
         let output = encoder.forward(&input_ids)?;
         assert_eq!(output.dims(), &[1, 3, 8]);
+        // Out-of-bounds positive IDs and negative i64 IDs must be rejected before embedding lookup.
+        assert!(
+            encoder
+                .forward(&Tensor::from_vec(vec![0_u32, 8], (1, 2), &Device::Cpu)?)
+                .is_err()
+        );
+        assert!(
+            encoder
+                .forward(&Tensor::from_vec(vec![0_u8, 8], (1, 2), &Device::Cpu)?)
+                .is_err()
+        );
+        assert!(
+            encoder
+                .forward(&Tensor::from_vec(vec![0_i64, -1], (1, 2), &Device::Cpu)?)
+                .is_err()
+        );
+        assert!(
+            encoder
+                .forward(&Tensor::from_vec(vec![0_i64, 8], (1, 2), &Device::Cpu)?)
+                .is_err()
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = crate::test_metal_device() {
+            let metal_encoder = TextEncoder::load(
+                VarBuilder::zeros(DType::F32, &metal),
+                TextEncoderConfig {
+                    text_config: encoder.config.clone(),
+                },
+            )?;
+            assert!(
+                metal_encoder
+                    .forward(&Tensor::from_vec(vec![0_u32, 8], (1, 2), &metal)?)
+                    .is_err()
+            );
+            assert!(
+                metal_encoder
+                    .forward(&Tensor::from_vec(vec![0_i64, -1], (1, 2), &metal)?)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use candle_core::{DType, Device, Tensor};
 
-use super::{FLASH_ATTENTION_MSL, try_flash_attention};
+use super::{FLASH_ATTENTION_MSL, try_flash_attention, try_flash_attention_token_major_f16};
 
 fn metal() -> Option<Device> {
     let device = crate::test_metal_device()?;
@@ -176,5 +176,44 @@ fn flash_attention_guards_zero_dims_and_noncontiguous_stride() -> candle_core::R
     let kv_transposed = Tensor::zeros((1, 2, 256, 2), DType::F16, &cpu)?.transpose(2, 3)?;
     assert_ne!(kv_transposed.stride()[3], 1);
     assert!(try_flash_attention(&q, &kv_transposed, &kv_transposed, 0, 0.0625)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn flash_attention_token_major_f16_matches_head_major_reference() -> candle_core::Result<()> {
+    let Some(device) = metal() else {
+        return Ok(());
+    };
+    for &(shape, window) in &[
+        ((1, 8, 2, 70, 200, 256), 0),
+        ((1, 8, 2, 100, 300, 256), 64),
+        ((1, 4, 1, 64, 128, 512), 0),
+    ] {
+        let (q, k, v) = inputs(&device, shape)?;
+        let scale = 1.0 / (shape.5 as f32).sqrt();
+        let expected = try_flash_attention(&q, &k, &v, window, scale)?
+            .expect("head-major flash attention applies")
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((shape.0, shape.3, shape.1 * shape.5))?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let actual = try_flash_attention_token_major_f16(&q, &k, &v, window, scale)?
+            .expect("token-major flash attention applies")
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        let worst = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, e)| (a - e).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-3,
+            "token-major {shape:?} window {window}: max error {worst}"
+        );
+    }
     Ok(())
 }

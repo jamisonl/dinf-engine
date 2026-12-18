@@ -262,28 +262,51 @@ kernel void inkling_attention_partial(
   const uint begin = split * p.chunk;
   const uint end = min(p.keys, begin + p.chunk);
   if (D == 128) {
-    const float4 q4 = float4(q[0], q[1], q[2], q[3]);
+    const float4 q4 = float4(q[0], q[1], q[2], q[3]) * M_LOG2E_F;
     float4 a4 = float4(0.0f);
-    for (uint s = begin + sg; s < end; s += SG) {
-      const int distance = query - (p.first_key + int(s));
-      if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
-      const float4 k4 = float4(*(device const half4 *)(kh + s * 128 + lane * 4));
-      const float dot_val = simd_sum(dot(q4, k4));
-      const float bval = distance < int(p.extent) ? table[uint(distance)] : 0.0f;
-      const float score = dot_val + bval;
-      const float next_max = max(running_max, score);
-      const float correction = exp(running_max - next_max);
-      const float weight = exp(score - next_max);
-      running_sum = running_sum * correction + weight;
-      const float4 v4 = float4(*(device const half4 *)(vh + s * 128 + lane * 4));
-      a4 = a4 * correction + weight * v4;
-      running_max = next_max;
+    const int base_dist = query - p.first_key;
+    const uint s_hi = base_dist >= 0 ? min(end, uint(base_dist + 1)) : 0u;
+    const int win_lo = p.window > 0 ? (base_dist - int(p.window) + 1) : 0;
+    const uint s_lo = max(begin, uint(max(win_lo, 0)));
+    if (s_lo < s_hi) {
+      const int ext_lo = base_dist - int(p.extent) + 1;
+      const uint s_ext = clamp(uint(max(ext_lo, 0)), s_lo, s_hi);
+      for (uint s = s_lo + sg; s < s_ext; s += SG) {
+        const float4 k4 = float4(*(device const half4 *)(kh + s * 128 + lane * 4));
+        const float4 v4 = float4(*(device const half4 *)(vh + s * 128 + lane * 4));
+        const float score = simd_sum(dot(q4, k4));
+        if (score > running_max) {
+          const float corr = exp2(running_max - score);
+          running_sum = fma(running_sum, corr, 1.0f);
+          a4 = fma(a4, float4(corr), v4);
+          running_max = score;
+        } else {
+          const float w = exp2(score - running_max);
+          running_sum += w;
+          a4 = fma(v4, float4(w), a4);
+        }
+      }
+      for (uint s = s_ext + sg; s < s_hi; s += SG) {
+        const float4 k4 = float4(*(device const half4 *)(kh + s * 128 + lane * 4));
+        const float4 v4 = float4(*(device const half4 *)(vh + s * 128 + lane * 4));
+        const float score = simd_sum(dot(q4, k4)) + table[uint(base_dist - int(s))] * M_LOG2E_F;
+        if (score > running_max) {
+          const float corr = exp2(running_max - score);
+          running_sum = fma(running_sum, corr, 1.0f);
+          a4 = fma(a4, float4(corr), v4);
+          running_max = score;
+        } else {
+          const float w = exp2(score - running_max);
+          running_sum += w;
+          a4 = fma(v4, float4(w), a4);
+        }
+      }
     }
-    if (lane == 0) { tg_max[sg] = running_max; tg_sum[sg] = running_sum; }
-    tg_acc[sg][lane * 4 + 0] = a4.x;
-    tg_acc[sg][lane * 4 + 1] = a4.y;
-    tg_acc[sg][lane * 4 + 2] = a4.z;
-    tg_acc[sg][lane * 4 + 3] = a4.w;
+    if (lane == 0) {
+      tg_max[sg] = running_sum > 0.0f ? (running_max * M_LN2_F) : NEG_LARGE;
+      tg_sum[sg] = running_sum;
+    }
+    *(threadgroup float4 *)&tg_acc[sg][lane * 4] = a4;
   } else {
     for (uint s = begin + sg; s < end; s += SG) {
       const int distance = query - (p.first_key + int(s));
@@ -321,21 +344,42 @@ kernel void inkling_attention_partial(
       const float kept = exp(split_max - total_max);
       const float total = exp(sink - total_max) + split_sum * kept;
       const uint base = (token * p.heads + head) * D;
-      for (uint i = 0; i < PER_LANE; ++i) {
-        float value = 0.0f;
-        for (uint g = 0; g < SG; ++g) { value += tg_acc[g][lane + 32 * i] * scale[g]; }
-        value = value * kept / total;
-        if (p.has_gate != 0) { value /= 1.0f + exp(-gate[base + lane + 32 * i]); }
-        partial[base + lane + 32 * i] = value;
+      if (D == 128) {
+        float4 val = float4(0.0f);
+        for (uint g = 0; g < SG; ++g) {
+          val += (*(threadgroup const float4 *)&tg_acc[g][lane * 4]) * scale[g];
+        }
+        val *= (kept / total);
+        if (p.has_gate != 0) {
+          const float4 gv = *(device const float4 *)(gate + base + lane * 4);
+          val /= (1.0f + exp(-gv));
+        }
+        *(device float4 *)(partial + base + lane * 4) = val;
+      } else {
+        for (uint i = 0; i < PER_LANE; ++i) {
+          float value = 0.0f;
+          for (uint g = 0; g < SG; ++g) { value += tg_acc[g][lane + 32 * i] * scale[g]; }
+          value = value * kept / total;
+          if (p.has_gate != 0) { value /= 1.0f + exp(-gate[base + lane + 32 * i]); }
+          partial[base + lane + 32 * i] = value;
+        }
       }
       return;
     }
-    device float *o = partial + ((token * p.heads + head) * p.splits + split) * (D + 2);
+    device float *o = partial + ((token * p.heads + head) * p.splits + split) * (D + 4);
     if (lane == 0) { o[0] = split_max; o[1] = split_sum; }
-    for (uint i = 0; i < PER_LANE; ++i) {
-      float value = 0.0f;
-      for (uint g = 0; g < SG; ++g) { value += tg_acc[g][lane + 32 * i] * scale[g]; }
-      o[2 + lane + 32 * i] = value;
+    if (D == 128) {
+      float4 val = float4(0.0f);
+      for (uint g = 0; g < SG; ++g) {
+        val += (*(threadgroup const float4 *)&tg_acc[g][lane * 4]) * scale[g];
+      }
+      *(device float4 *)(o + 4 + lane * 4) = val;
+    } else {
+      for (uint i = 0; i < PER_LANE; ++i) {
+        float value = 0.0f;
+        for (uint g = 0; g < SG; ++g) { value += tg_acc[g][lane + 32 * i] * scale[g]; }
+        o[4 + lane + 32 * i] = value;
+      }
     }
   }
 }
@@ -360,12 +404,11 @@ kernel void inkling_attention_partial_gqa3_128(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128;
-  constexpr uint PER_LANE = 4;
   constexpr uint GQA = 3;
   constexpr uint Q = GQA * T_TILE;
-  threadgroup float tg_max[SG][Q];
-  threadgroup float tg_sum[SG][Q];
-  threadgroup float tg_acc[SG][Q][D];
+  threadgroup float tg_max[SG];
+  threadgroup float tg_sum[SG];
+  threadgroup float tg_acc[SG][D];
 
   const uint split = group.x;
   const uint kv_head = group.y;
@@ -388,107 +431,152 @@ kernel void inkling_attention_partial_gqa3_128(
       rmax[qi] = NEG_LARGE;
       rsum[qi] = 0.0f;
       device const float *row = queries + (tok * p.heads + (h0 + g)) * D;
-      q[qi] = valid ? *(device const float4 *)(row + lane * 4) : float4(0.0f);
+      q[qi] = valid ? (*(device const float4 *)(row + lane * 4)) * M_LOG2E_F : float4(0.0f);
       acc[qi] = float4(0.0f);
     }
   }
 
   const uint begin = split * p.chunk;
   const uint end = min(p.keys, begin + p.chunk);
-  const int max_query = p.first_query + int(min(t0 + T_TILE, p.tokens)) - 1;
-  const int min_query = p.first_query + int(t0);
-  for (uint s = begin + sg; s < end; s += SG) {
-    const int key_pos = p.first_key + int(s);
-    if (max_query - key_pos < 0) { continue; }
-    if (p.window > 0 && (min_query - key_pos) >= int(p.window)) { continue; }
-    const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4));
-    const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4));
-    #pragma unroll
-    for (uint ti = 0; ti < T_TILE; ++ti) {
-      const uint tok = t0 + ti;
-      if (tok >= p.tokens) { continue; }
-      const int distance = (p.first_query + int(tok)) - key_pos;
-      if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
-      const bool in_extent = distance < int(p.extent);
+  if (T_TILE == 1) {
+    const int base_dist = p.first_query - p.first_key;
+    const uint s_hi = base_dist >= 0 ? min(end, uint(base_dist + 1)) : 0u;
+    const int win_lo = p.window > 0 ? (base_dist - int(p.window) + 1) : 0;
+    const uint s_lo = max(begin, uint(max(win_lo, 0)));
+    if (s_lo < s_hi) {
+      const int ext_lo = base_dist - int(p.extent) + 1;
+      const uint s_ext = clamp(uint(max(ext_lo, 0)), s_lo, s_hi);
+      device const float *b0 = bias + (h0 + 0u) * (p.extent + 2u);
+      device const float *b1 = bias + (h0 + 1u) * (p.extent + 2u);
+      device const float *b2 = bias + (h0 + 2u) * (p.extent + 2u);
+      for (uint s = s_lo + sg; s < s_ext; s += SG) {
+        const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4));
+        const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4));
+        #pragma unroll
+        for (uint g = 0; g < GQA; ++g) {
+          const float score = simd_sum(dot(q[g], kv));
+          if (score > rmax[g]) {
+            const float corr = exp2(rmax[g] - score);
+            rsum[g] = fma(rsum[g], corr, 1.0f);
+            acc[g] = fma(acc[g], float4(corr), vv);
+            rmax[g] = score;
+          } else {
+            const float w = exp2(score - rmax[g]);
+            rsum[g] += w;
+            acc[g] = fma(vv, float4(w), acc[g]);
+          }
+        }
+      }
+      for (uint s = s_ext + sg; s < s_hi; s += SG) {
+        const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4));
+        const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4));
+        const uint dist = uint(base_dist - int(s));
+        const float bv[GQA] = { b0[dist] * M_LOG2E_F, b1[dist] * M_LOG2E_F, b2[dist] * M_LOG2E_F };
+        #pragma unroll
+        for (uint g = 0; g < GQA; ++g) {
+          const float score = simd_sum(dot(q[g], kv)) + bv[g];
+          if (score > rmax[g]) {
+            const float corr = exp2(rmax[g] - score);
+            rsum[g] = fma(rsum[g], corr, 1.0f);
+            acc[g] = fma(acc[g], float4(corr), vv);
+            rmax[g] = score;
+          } else {
+            const float w = exp2(score - rmax[g]);
+            rsum[g] += w;
+            acc[g] = fma(vv, float4(w), acc[g]);
+          }
+        }
+      }
+    }
+  } else {
+    const int max_query = p.first_query + int(min(t0 + T_TILE, p.tokens)) - 1;
+    const int min_query = p.first_query + int(t0);
+    for (uint s = begin + sg; s < end; s += SG) {
+      const int key_pos = p.first_key + int(s);
+      if (max_query - key_pos < 0) { continue; }
+      if (p.window > 0 && (min_query - key_pos) >= int(p.window)) { continue; }
+      const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4));
+      const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4));
       #pragma unroll
-      for (uint g = 0; g < GQA; ++g) {
-        const uint qi = ti * GQA + g;
-        const float dot_val = simd_sum(dot(q[qi], kv));
-        const float bval = in_extent ? bias[(tok * p.heads + (h0 + g)) * (p.extent + 2) + uint(distance)] : 0.0f;
-        const float score = dot_val + bval;
-        const float next_max = max(rmax[qi], score);
-        const float corr = exp(rmax[qi] - next_max);
-        const float w = exp(score - next_max);
-        rsum[qi] = rsum[qi] * corr + w;
-        acc[qi] = acc[qi] * corr + w * vv;
-        rmax[qi] = next_max;
+      for (uint ti = 0; ti < T_TILE; ++ti) {
+        const uint tok = t0 + ti;
+        if (tok >= p.tokens) { continue; }
+        const int distance = (p.first_query + int(tok)) - key_pos;
+        if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
+        const bool in_extent = distance < int(p.extent);
+        #pragma unroll
+        for (uint g = 0; g < GQA; ++g) {
+          const uint qi = ti * GQA + g;
+          const float dot_val = simd_sum(dot(q[qi], kv));
+          const float bval = in_extent ? bias[(tok * p.heads + (h0 + g)) * (p.extent + 2) + uint(distance)] * M_LOG2E_F : 0.0f;
+          const float score = dot_val + bval;
+          if (score > rmax[qi]) {
+            const float corr = exp2(rmax[qi] - score);
+            rsum[qi] = fma(rsum[qi], corr, 1.0f);
+            acc[qi] = fma(acc[qi], float4(corr), vv);
+            rmax[qi] = score;
+          } else {
+            const float w = exp2(score - rmax[qi]);
+            rsum[qi] += w;
+            acc[qi] = fma(vv, float4(w), acc[qi]);
+          }
+        }
       }
     }
   }
 
   #pragma unroll
   for (uint qi = 0; qi < Q; ++qi) {
-    if (lane == 0) {
-      tg_max[sg][qi] = rmax[qi];
-      tg_sum[sg][qi] = rsum[qi];
-    }
-    tg_acc[sg][qi][lane * 4 + 0] = acc[qi].x;
-    tg_acc[sg][qi][lane * 4 + 1] = acc[qi].y;
-    tg_acc[sg][qi][lane * 4 + 2] = acc[qi].z;
-    tg_acc[sg][qi][lane * 4 + 3] = acc[qi].w;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Each simdgroup finalizes one or more of the Q queries in parallel.
-  for (uint qi = sg; qi < Q; qi += SG) {
     const uint ti = qi / GQA;
     const uint g = qi % GQA;
     const uint tok = t0 + ti;
     if (tok >= p.tokens) { continue; }
-    const uint head = h0 + g;
-    float split_max = NEG_LARGE;
-    #pragma unroll
-    for (uint s_g = 0; s_g < SG; ++s_g) { split_max = max(split_max, tg_max[s_g][qi]); }
-    float sc[SG];
-    float split_sum = 0.0f;
-    #pragma unroll
-    for (uint s_g = 0; s_g < SG; ++s_g) {
-      sc[s_g] = exp(tg_max[s_g][qi] - split_max);
-      split_sum += tg_sum[s_g][qi] * sc[s_g];
+    if (lane == 0) {
+      tg_max[sg] = rsum[qi] > 0.0f ? (rmax[qi] * M_LN2_F) : NEG_LARGE;
+      tg_sum[sg] = rsum[qi];
     }
-    if (p.finalize != 0) {
-      const float sink = bias[(tok * p.heads + head) * (p.extent + 2) + p.extent + 1];
-      const float total_max = max(sink, split_max);
-      const float kept = exp(split_max - total_max);
-      const float total = exp(sink - total_max) + split_sum * kept;
-      const uint base = (tok * p.heads + head) * D;
+    *(threadgroup float4 *)&tg_acc[sg][lane * 4] = acc[qi];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      const uint head = h0 + g;
+      float split_max = NEG_LARGE;
       #pragma unroll
-      for (uint i = 0; i < PER_LANE; ++i) {
-        float value = 0.0f;
-        #pragma unroll
-        for (uint s_g = 0; s_g < SG; ++s_g) { value += tg_acc[s_g][qi][lane + 32 * i] * sc[s_g]; }
-        value = value * kept / total;
-        if (p.has_gate != 0) { value /= 1.0f + exp(-gate[base + lane + 32 * i]); }
-        partial[base + lane + 32 * i] = value;
-      }
-    } else {
-      device float *o = partial + ((tok * p.heads + head) * p.splits + split) * (D + 2);
-      if (lane == 0) { o[0] = split_max; o[1] = split_sum; }
+      for (uint s_g = 0; s_g < SG; ++s_g) { split_max = max(split_max, tg_max[s_g]); }
+      float split_sum = 0.0f;
+      float4 val = float4(0.0f);
       #pragma unroll
-      for (uint i = 0; i < PER_LANE; ++i) {
-        float value = 0.0f;
-        #pragma unroll
-        for (uint s_g = 0; s_g < SG; ++s_g) { value += tg_acc[s_g][qi][lane + 32 * i] * sc[s_g]; }
-        o[2 + lane + 32 * i] = value;
+      for (uint s_g = 0; s_g < SG; ++s_g) {
+        const float sc = exp(tg_max[s_g] - split_max);
+        split_sum += tg_sum[s_g] * sc;
+        val = fma(*(threadgroup const float4 *)&tg_acc[s_g][lane * 4], float4(sc), val);
       }
+      if (p.finalize != 0) {
+        const float sink = bias[(tok * p.heads + head) * (p.extent + 2) + p.extent + 1];
+        const float total_max = max(sink, split_max);
+        const float kept = exp(split_max - total_max);
+        const float total = exp(sink - total_max) + split_sum * kept;
+        const uint base = (tok * p.heads + head) * D;
+        val *= (kept / total);
+        if (p.has_gate != 0) {
+          const float4 gv = *(device const float4 *)(gate + base + lane * 4);
+          val /= (1.0f + exp(-gv));
+        }
+        *(device float4 *)(partial + base + lane * 4) = val;
+      } else {
+        device float *o = partial + ((tok * p.heads + head) * p.splits + split) * (D + 4);
+        if (lane == 0) { o[0] = split_max; o[1] = split_sum; }
+        *(device float4 *)(o + 4 + lane * 4) = val;
+      }
+    }
+    if (qi + 1u < Q) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }
 
-typedef decltype(inkling_attention_partial_gqa3_128<1, 8>) inkling_attn_gqa3_fn;
-template [[host_name("inkling_attention_partial_gqa3_128_t1")]] kernel inkling_attn_gqa3_fn inkling_attention_partial_gqa3_128<1, 8>;
-template [[host_name("inkling_attention_partial_gqa3_128_t2")]] kernel inkling_attn_gqa3_fn inkling_attention_partial_gqa3_128<2, 4>;
-template [[host_name("inkling_attention_partial_gqa3_128_t3")]] kernel inkling_attn_gqa3_fn inkling_attention_partial_gqa3_128<3, 4>;
+template [[host_name("inkling_attention_partial_gqa3_128_t1")]] kernel decltype(inkling_attention_partial_gqa3_128<1, 8>) inkling_attention_partial_gqa3_128<1, 8>;
+template [[host_name("inkling_attention_partial_gqa3_128_t2")]] kernel decltype(inkling_attention_partial_gqa3_128<2, 4>) inkling_attention_partial_gqa3_128<2, 4>;
+template [[host_name("inkling_attention_partial_gqa3_128_t3")]] kernel decltype(inkling_attention_partial_gqa3_128<3, 4>) inkling_attention_partial_gqa3_128<3, 4>;
 
 // Pass 2: one simdgroup per (head, token) merges the splits and the sink,
 // a zero-value logit that only adds to the softmax denominator. With
@@ -501,13 +589,56 @@ kernel void inkling_attention_combine(
     device float *out [[buffer(3)]],
     constant AttnParams &p [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint PER_LANE = D / 32;
   const uint head = group.x;
   const uint token = group.y;
-  const uint stride = D + 2;
+  const uint stride = D + 4;
   const float sink = bias[(token * p.heads + head) * (p.extent + 2) + p.extent + 1];
   device const float *parts = partial + (token * p.heads + head) * p.splits * stride;
+  const uint base = (token * p.heads + head) * D;
+  if (D == 128) {
+    constexpr uint CSG = 4;
+    threadgroup float tg_max[CSG];
+    threadgroup float tg_sum[CSG];
+    threadgroup float tg_acc[CSG][128];
+    float local_max = NEG_LARGE;
+    for (uint s = sg; s < p.splits; s += CSG) {
+      local_max = max(local_max, parts[s * stride]);
+    }
+    if (lane == 0) { tg_max[sg] = local_max; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_max = sink;
+    #pragma unroll
+    for (uint g = 0; g < CSG; ++g) { total_max = max(total_max, tg_max[g]); }
+    float rsum = 0.0f;
+    float4 acc4 = float4(0.0f);
+    for (uint s = sg; s < p.splits; s += CSG) {
+      const float sc = exp(parts[s * stride] - total_max);
+      rsum = fma(parts[s * stride + 1], sc, rsum);
+      acc4 = fma(*(device const float4 *)(parts + s * stride + 4 + lane * 4), float4(sc), acc4);
+    }
+    if (lane == 0) { tg_sum[sg] = rsum; }
+    *(threadgroup float4 *)&tg_acc[sg][lane * 4] = acc4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float total = exp(sink - total_max);
+      float4 val = float4(0.0f);
+      #pragma unroll
+      for (uint g = 0; g < CSG; ++g) {
+        total += tg_sum[g];
+        val += *(threadgroup const float4 *)&tg_acc[g][lane * 4];
+      }
+      val /= total;
+      if (p.has_gate != 0) {
+        const float4 gv = *(device const float4 *)(gate + base + lane * 4);
+        val /= (1.0f + exp(-gv));
+      }
+      *(device float4 *)(out + base + lane * 4) = val;
+    }
+    return;
+  }
   float total_max = sink;
   for (uint s = 0; s < p.splits; ++s) { total_max = max(total_max, parts[s * stride]); }
   float total = exp(sink - total_max);
@@ -516,9 +647,8 @@ kernel void inkling_attention_combine(
   for (uint s = 0; s < p.splits; ++s) {
     const float scale = exp(parts[s * stride] - total_max);
     total += parts[s * stride + 1] * scale;
-    for (uint i = 0; i < PER_LANE; ++i) { acc[i] += parts[s * stride + 2 + lane + 32 * i] * scale; }
+    for (uint i = 0; i < PER_LANE; ++i) { acc[i] += parts[s * stride + 4 + lane + 32 * i] * scale; }
   }
-  const uint base = (token * p.heads + head) * D;
   for (uint i = 0; i < PER_LANE; ++i) {
     float value = acc[i] / total;
     if (p.has_gate != 0) { value /= 1.0f + exp(-gate[base + lane + 32 * i]); }
@@ -607,28 +737,51 @@ kernel void inkling_attention_batch_partial(
   float running_sum = 0.0f;
 
   if (D == 128) {
-    const float4 q4 = *(device const float4 *)(row + lane * 4u);
+    const float4 q4 = (*(device const float4 *)(row + lane * 4u)) * M_LOG2E_F;
     float4 a4 = float4(0.0f);
-    for (uint s = begin + sg; s < end; s += SG) {
-      const int distance = query - (fkey + int(s));
-      if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
-      const float4 k4 = float4(*(device const half4 *)(kh + s * 128u + lane * 4u));
-      const float dot_val = simd_sum(dot(q4, k4));
-      const float bval = distance < int(p.extent) ? table[uint(distance)] : 0.0f;
-      const float score = dot_val + bval;
-      const float next_max = max(running_max, score);
-      const float correction = exp(running_max - next_max);
-      const float weight = exp(score - next_max);
-      running_sum = running_sum * correction + weight;
-      const float4 v4 = float4(*(device const half4 *)(vh + s * 128u + lane * 4u));
-      a4 = a4 * correction + weight * v4;
-      running_max = next_max;
+    const int base_dist = query - fkey;
+    const uint s_hi = base_dist >= 0 ? min(end, uint(base_dist + 1)) : 0u;
+    const int win_lo = p.window > 0 ? (base_dist - int(p.window) + 1) : 0;
+    const uint s_lo = max(begin, uint(max(win_lo, 0)));
+    if (s_lo < s_hi) {
+      const int ext_lo = base_dist - int(p.extent) + 1;
+      const uint s_ext = clamp(uint(max(ext_lo, 0)), s_lo, s_hi);
+      for (uint s = s_lo + sg; s < s_ext; s += SG) {
+        const float4 k4 = float4(*(device const half4 *)(kh + s * 128u + lane * 4u));
+        const float4 v4 = float4(*(device const half4 *)(vh + s * 128u + lane * 4u));
+        const float score = simd_sum(dot(q4, k4));
+        if (score > running_max) {
+          const float corr = exp2(running_max - score);
+          running_sum = fma(running_sum, corr, 1.0f);
+          a4 = fma(a4, float4(corr), v4);
+          running_max = score;
+        } else {
+          const float w = exp2(score - running_max);
+          running_sum += w;
+          a4 = fma(v4, float4(w), a4);
+        }
+      }
+      for (uint s = s_ext + sg; s < s_hi; s += SG) {
+        const float4 k4 = float4(*(device const half4 *)(kh + s * 128u + lane * 4u));
+        const float4 v4 = float4(*(device const half4 *)(vh + s * 128u + lane * 4u));
+        const float score = simd_sum(dot(q4, k4)) + table[uint(base_dist - int(s))] * M_LOG2E_F;
+        if (score > running_max) {
+          const float corr = exp2(running_max - score);
+          running_sum = fma(running_sum, corr, 1.0f);
+          a4 = fma(a4, float4(corr), v4);
+          running_max = score;
+        } else {
+          const float w = exp2(score - running_max);
+          running_sum += w;
+          a4 = fma(v4, float4(w), a4);
+        }
+      }
     }
-    if (lane == 0u) { tg_max[sg] = running_max; tg_sum[sg] = running_sum; }
-    tg_acc[sg][lane * 4u + 0u] = a4.x;
-    tg_acc[sg][lane * 4u + 1u] = a4.y;
-    tg_acc[sg][lane * 4u + 2u] = a4.z;
-    tg_acc[sg][lane * 4u + 3u] = a4.w;
+    if (lane == 0u) {
+      tg_max[sg] = running_sum > 0.0f ? (running_max * M_LN2_F) : NEG_LARGE;
+      tg_sum[sg] = running_sum;
+    }
+    *(threadgroup float4 *)&tg_acc[sg][lane * 4u] = a4;
   } else {
     float q[PER_LANE];
     float acc[PER_LANE];
@@ -670,21 +823,40 @@ kernel void inkling_attention_batch_partial(
       const float total = exp(sink - total_max) + split_sum * kept;
       const ulong out_base = (ulong(b) * p.heads + head) * D;
       const ulong gate_base = ulong(b) * p.gate_stride + head * D;
-      for (uint i = 0u; i < PER_LANE; ++i) {
-        float value = 0.0f;
-        for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
-        value = value * kept / total;
-        value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
-        out[out_base + lane + 32u * i] = value;
+      if (D == 128) {
+        float4 val = float4(0.0f);
+        for (uint g = 0u; g < SG; ++g) {
+          val += (*(threadgroup const float4 *)&tg_acc[g][lane * 4u]) * scale[g];
+        }
+        val *= (kept / total);
+        const float4 gv = float4(*(device const packed_float4 *)(gate + gate_base + lane * 4u));
+        val /= (1.0f + exp(-gv));
+        *(device float4 *)(out + out_base + lane * 4u) = val;
+      } else {
+        for (uint i = 0u; i < PER_LANE; ++i) {
+          float value = 0.0f;
+          for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
+          value = value * kept / total;
+          value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
+          out[out_base + lane + 32u * i] = value;
+        }
       }
       return;
     }
-    device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 2u);
+    device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 4u);
     if (lane == 0u) { o[0] = split_max; o[1] = split_sum; }
-    for (uint i = 0u; i < PER_LANE; ++i) {
-      float value = 0.0f;
-      for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
-      o[2u + lane + 32u * i] = value;
+    if (D == 128) {
+      float4 val = float4(0.0f);
+      for (uint g = 0u; g < SG; ++g) {
+        val += (*(threadgroup const float4 *)&tg_acc[g][lane * 4u]) * scale[g];
+      }
+      *(device float4 *)(o + 4u + lane * 4u) = val;
+    } else {
+      for (uint i = 0u; i < PER_LANE; ++i) {
+        float value = 0.0f;
+        for (uint g = 0u; g < SG; ++g) { value += tg_acc[g][lane + 32u * i] * scale[g]; }
+        o[4u + lane + 32u * i] = value;
+      }
     }
   }
 }
@@ -749,7 +921,7 @@ kernel void inkling_attention_batch_partial_gqa3_128(
   #pragma unroll
   for (uint g = 0u; g < GQA; ++g) {
     device const float *row = queries + (ulong(b) * p.heads + (h0 + g)) * D;
-    q[g] = *(device const float4 *)(row + lane * 4u);
+    q[g] = (*(device const float4 *)(row + lane * 4u)) * M_LOG2E_F;
     acc[g] = float4(0.0f);
     rmax[g] = NEG_LARGE;
     rsum[g] = 0.0f;
@@ -760,51 +932,79 @@ kernel void inkling_attention_batch_partial_gqa3_128(
   const int fkey = p.first_key[b];
   const uint begin = split * p.chunk[b];
   const uint end = min(p.keys[b], begin + p.chunk[b]);
-  for (uint s = begin + sg; s < end; s += SG) {
-    const int distance = query - (fkey + int(s));
-    if (distance < 0 || (p.window > 0 && distance >= int(p.window))) { continue; }
-    const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4u));
-    const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4u));
-    const bool in_extent = distance < int(p.extent);
-    #pragma unroll
-    for (uint g = 0u; g < GQA; ++g) {
-      const float dot_val = simd_sum(dot(q[g], kv));
-      const float bval = in_extent ? tables[g][uint(distance)] : 0.0f;
-      const float score = dot_val + bval;
-      const float next_max = max(rmax[g], score);
-      const float corr = exp(rmax[g] - next_max);
-      const float w = exp(score - next_max);
-      rsum[g] = rsum[g] * corr + w;
-      acc[g] = acc[g] * corr + w * vv;
-      rmax[g] = next_max;
+  const int base_dist = query - fkey;
+  const uint s_hi = base_dist >= 0 ? min(end, uint(base_dist + 1)) : 0u;
+  const int win_lo = p.window > 0 ? (base_dist - int(p.window) + 1) : 0;
+  const uint s_lo = max(begin, uint(max(win_lo, 0)));
+  if (s_lo < s_hi) {
+    const int ext_lo = base_dist - int(p.extent) + 1;
+    const uint s_ext = clamp(uint(max(ext_lo, 0)), s_lo, s_hi);
+    for (uint s = s_lo + sg; s < s_ext; s += SG) {
+      const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4u));
+      const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4u));
+      #pragma unroll
+      for (uint g = 0u; g < GQA; ++g) {
+        const float score = simd_sum(dot(q[g], kv));
+        if (score > rmax[g]) {
+          const float corr = exp2(rmax[g] - score);
+          rsum[g] = fma(rsum[g], corr, 1.0f);
+          acc[g] = fma(acc[g], float4(corr), vv);
+          rmax[g] = score;
+        } else {
+          const float w = exp2(score - rmax[g]);
+          rsum[g] += w;
+          acc[g] = fma(vv, float4(w), acc[g]);
+        }
+      }
+    }
+    for (uint s = s_ext + sg; s < s_hi; s += SG) {
+      const float4 kv = float4(*(device const half4 *)(kh + s * D + lane * 4u));
+      const float4 vv = float4(*(device const half4 *)(vh + s * D + lane * 4u));
+      const uint dist = uint(base_dist - int(s));
+      const float bv[GQA] = {
+        tables[0][dist] * M_LOG2E_F,
+        tables[1][dist] * M_LOG2E_F,
+        tables[2][dist] * M_LOG2E_F
+      };
+      #pragma unroll
+      for (uint g = 0u; g < GQA; ++g) {
+        const float score = simd_sum(dot(q[g], kv)) + bv[g];
+        if (score > rmax[g]) {
+          const float corr = exp2(rmax[g] - score);
+          rsum[g] = fma(rsum[g], corr, 1.0f);
+          acc[g] = fma(acc[g], float4(corr), vv);
+          rmax[g] = score;
+        } else {
+          const float w = exp2(score - rmax[g]);
+          rsum[g] += w;
+          acc[g] = fma(vv, float4(w), acc[g]);
+        }
+      }
     }
   }
 
   #pragma unroll
   for (uint g = 0u; g < GQA; ++g) {
     if (lane == 0u) {
-      tg_max[sg][g] = rmax[g];
+      tg_max[sg][g] = rsum[g] > 0.0f ? (rmax[g] * M_LN2_F) : NEG_LARGE;
       tg_sum[sg][g] = rsum[g];
     }
-    tg_acc[sg][g][lane * 4u + 0u] = acc[g].x;
-    tg_acc[sg][g][lane * 4u + 1u] = acc[g].y;
-    tg_acc[sg][g][lane * 4u + 2u] = acc[g].z;
-    tg_acc[sg][g][lane * 4u + 3u] = acc[g].w;
+    *(threadgroup float4 *)&tg_acc[sg][g][lane * 4u] = acc[g];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
   if (sg < GQA) {
     const uint g = sg;
     const uint head = h0 + g;
     float split_max = NEG_LARGE;
     #pragma unroll
     for (uint s_g = 0u; s_g < SG; ++s_g) { split_max = max(split_max, tg_max[s_g][g]); }
-    float sc[SG];
     float split_sum = 0.0f;
+    float4 val = float4(0.0f);
     #pragma unroll
     for (uint s_g = 0u; s_g < SG; ++s_g) {
-      sc[s_g] = exp(tg_max[s_g][g] - split_max);
-      split_sum += tg_sum[s_g][g] * sc[s_g];
+      const float sc = exp(tg_max[s_g][g] - split_max);
+      split_sum += tg_sum[s_g][g] * sc;
+      val = fma(*(threadgroup const float4 *)&tg_acc[s_g][g][lane * 4u], float4(sc), val);
     }
     if (p.finalize != 0u) {
       const float sink = tables[g][p.extent + 1u];
@@ -813,30 +1013,19 @@ kernel void inkling_attention_batch_partial_gqa3_128(
       const float total = exp(sink - total_max) + split_sum * kept;
       const ulong out_base = (ulong(b) * p.heads + head) * D;
       const ulong gate_base = ulong(b) * p.gate_stride + head * D;
-      #pragma unroll
-      for (uint i = 0u; i < 4u; ++i) {
-        float value = 0.0f;
-        #pragma unroll
-        for (uint s_g = 0u; s_g < SG; ++s_g) { value += tg_acc[s_g][g][lane + 32u * i] * sc[s_g]; }
-        value = value * kept / total;
-        value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
-        out[out_base + lane + 32u * i] = value;
-      }
-      return;
-    }
-    device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 2u);
-    if (lane == 0u) { o[0] = split_max; o[1] = split_sum; }
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-      float value = 0.0f;
-      #pragma unroll
-      for (uint s_g = 0u; s_g < SG; ++s_g) { value += tg_acc[s_g][g][lane + 32u * i] * sc[s_g]; }
-      o[2u + lane + 32u * i] = value;
+      val *= (kept / total);
+      const float4 gv = float4(*(device const packed_float4 *)(gate + gate_base + lane * 4u));
+      val /= (1.0f + exp(-gv));
+      *(device float4 *)(out + out_base + lane * 4u) = val;
+    } else {
+      device float *o = out + ((ulong(b) * p.heads + head) * p.max_splits + split) * (D + 4u);
+      if (lane == 0u) { o[0] = split_max; o[1] = split_sum; }
+      *(device float4 *)(o + 4u + lane * 4u) = val;
     }
   }
 }
 
-template [[host_name("inkling_attention_batch_partial_gqa3_128")]] kernel decltype(inkling_attention_batch_partial_gqa3_128<8>) inkling_attention_batch_partial_gqa3_128<8>;
+template [[host_name("inkling_attention_batch_partial_gqa3_128")]] kernel decltype(inkling_attention_batch_partial_gqa3_128<4>) inkling_attention_batch_partial_gqa3_128<4>;
 
 template [[host_name("inkling_attention_batch_partial_64")]] kernel decltype(inkling_attention_batch_partial<64, 8>) inkling_attention_batch_partial<64, 8>;
 template [[host_name("inkling_attention_batch_partial_128")]] kernel decltype(inkling_attention_batch_partial<128, 8>) inkling_attention_batch_partial<128, 8>;
@@ -850,15 +1039,57 @@ kernel void inkling_attention_batch_combine(
     device float *out [[buffer(3)]],
     constant AttnBatchParams &p [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint PER_LANE = D / 32;
   const uint head = group.x;
   const uint b = group.y;
   if (b >= p.batch) { return; }
-  const uint stride = D + 2u;
+  const uint stride = D + 4u;
   const uint nsplits = p.splits[b];
   const float sink = bias[(ulong(b) * p.heads + head) * (p.extent + 2u) + p.extent + 1u];
   device const float *parts = partial + (ulong(b) * p.heads + head) * p.max_splits * stride;
+  const ulong out_base = (ulong(b) * p.heads + head) * D;
+  const ulong gate_base = ulong(b) * p.gate_stride + head * D;
+  if (D == 128) {
+    constexpr uint CSG = 4;
+    threadgroup float tg_max[CSG];
+    threadgroup float tg_sum[CSG];
+    threadgroup float tg_acc[CSG][128];
+    float local_max = NEG_LARGE;
+    for (uint s = sg; s < nsplits; s += CSG) {
+      local_max = max(local_max, parts[s * stride]);
+    }
+    if (lane == 0u) { tg_max[sg] = local_max; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_max = sink;
+    #pragma unroll
+    for (uint g = 0u; g < CSG; ++g) { total_max = max(total_max, tg_max[g]); }
+    float rsum = 0.0f;
+    float4 acc4 = float4(0.0f);
+    for (uint s = sg; s < nsplits; s += CSG) {
+      const float sc = exp(parts[s * stride] - total_max);
+      rsum = fma(parts[s * stride + 1u], sc, rsum);
+      acc4 = fma(*(device const float4 *)(parts + s * stride + 4u + lane * 4u), float4(sc), acc4);
+    }
+    if (lane == 0u) { tg_sum[sg] = rsum; }
+    *(threadgroup float4 *)&tg_acc[sg][lane * 4u] = acc4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float total = exp(sink - total_max);
+      float4 val = float4(0.0f);
+      #pragma unroll
+      for (uint g = 0u; g < CSG; ++g) {
+        total += tg_sum[g];
+        val += *(threadgroup const float4 *)&tg_acc[g][lane * 4u];
+      }
+      val /= total;
+      const float4 gv = float4(*(device const packed_float4 *)(gate + gate_base + lane * 4u));
+      val /= (1.0f + exp(-gv));
+      *(device float4 *)(out + out_base + lane * 4u) = val;
+    }
+    return;
+  }
   float total_max = sink;
   for (uint s = 0u; s < nsplits; ++s) { total_max = max(total_max, parts[s * stride]); }
   float total = exp(sink - total_max);
@@ -867,10 +1098,8 @@ kernel void inkling_attention_batch_combine(
   for (uint s = 0u; s < nsplits; ++s) {
     const float sc = exp(parts[s * stride] - total_max);
     total += parts[s * stride + 1u] * sc;
-    for (uint i = 0u; i < PER_LANE; ++i) { acc[i] += parts[s * stride + 2u + lane + 32u * i] * sc; }
+    for (uint i = 0u; i < PER_LANE; ++i) { acc[i] += parts[s * stride + 4u + lane + 32u * i] * sc; }
   }
-  const ulong out_base = (ulong(b) * p.heads + head) * D;
-  const ulong gate_base = ulong(b) * p.gate_stride + head * D;
   for (uint i = 0u; i < PER_LANE; ++i) {
     float value = acc[i] / total;
     value /= 1.0f + exp(-gate[gate_base + lane + 32u * i]);
@@ -888,12 +1117,12 @@ struct MixOneParams { uint tokens; uint blocks; uint hidden; uint queries; float
 
 struct MixSources { device const float *row[8]; };
 
-// Threadgroup scratch for mix_token<S, Q>.
+// Threadgroup scratch for mix_token<S, Q> (always launched with 256 threads = 8 SGs).
 template <uint S, uint Q>
 struct MixScratch {
-  float sums[32][S * (Q + 1)];
+  float sums[8][S * (Q + 1)];
   float weights[Q][S];
-  float norm_sums[32][Q];
+  float norm_sums[8][Q];
   float norm_inv[Q];
 };
 
@@ -1998,28 +2227,56 @@ kernel void inkling_qkv_prep_1(
         r = qs[p.rel_offset + head * p.rel + lane] * rel_scale[head * p.rel + lane];
       }
       const float norm = sqrt(simd_sum(r * r));
+      const float rel_val = r * min(p.rel_clip / (norm + 1.0e-6f), 1.0f) * ts;
       if (lane < R) {
-        rel_tg[lane] = r * min(p.rel_clip / (norm + 1.0e-6f), 1.0f) * ts;
+        rel_tg[lane] = rel_val;
+      }
+      if (slice == 0u && (p.q_flags & 2u) != 0u) {
+        const uint bstride = p.extent + 1u;
+        const float term = lane < p.rel ? rel_val * basis[lane * bstride + p.extent] : 0.0f;
+        const float b_ext = simd_sum(term);
+        if (lane == 0u) {
+          bias[head * (p.extent + 2u) + p.extent] = b_ext;
+        }
       }
     } else if (sg == 1u && slice == 0u) {
-      float sumsq = 0.0f;
-      for (uint d = lane; d < p.dim; d += 32u) {
-        const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
-        sumsq += v * v;
-      }
-      const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
-      for (uint d = lane; d < p.dim; d += 32u) {
-        const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
-        q_out[head * p.dim + d] = v * factor;
+      if (p.dim == 128u) {
+        device const float *xq = qs + p.q_offset + head * 128u;
+        device const float *qsc = q_scale + head * 128u;
+        float v[4];
+        float sumsq = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+          const uint d = lane + i * 32u;
+          v[i] = xq[d] * qsc[d];
+          sumsq += v[i] * v[i];
+        }
+        const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+        device float *qo = q_out + head * 128u;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+          qo[lane + i * 32u] = v[i] * factor;
+        }
+      } else {
+        float sumsq = 0.0f;
+        for (uint d = lane; d < p.dim; d += 32u) {
+          const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+          sumsq += v * v;
+        }
+        const float factor = min(p.q_clip / (sqrt(simd_sum(sumsq)) + 1.0e-6f), 1.0f) * ts * p.q_post;
+        for (uint d = lane; d < p.dim; d += 32u) {
+          const float v = qs[p.q_offset + head * p.dim + d] * q_scale[head * p.dim + d];
+          q_out[head * p.dim + d] = v * factor;
+        }
       }
       if (lane == 0u) {
         bias[head * (p.extent + 2u) + p.extent + 1u] = qs[p.sink_offset + head];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint e = slice * threads + tid;
-    if (e <= min(p.extent, p.first_position)) {
-      const uint bstride = p.extent + 1u;
+    const uint bstride = p.extent + 1u;
+    const uint slice_end = min((slice + 1u) * 256u, p.extent);
+    for (uint e = slice * 256u + tid; e < slice_end && e <= p.first_position; e += threads) {
       float a = 0.0f;
       #pragma unroll
       for (uint r = 0u; r < R; ++r) {
@@ -2671,7 +2928,8 @@ struct RouteParams { uint tokens; uint experts; uint top_k; float scale; };
 // on ties), weighted by their unbiased sigmoids normalized over the top k,
 // times `scale`. One simdgroup per token; writes unique u32 IDs and F32
 // weights [tokens][top_k]. At most 256 experts and 16 routes.
-kernel void inkling_sigmoid_route(
+template <uint SLOTS>
+kernel void inkling_sigmoid_route_t(
     device const float *logits [[buffer(0)]],
     device const float *bias [[buffer(1)]],
     device uint *ids [[buffer(2)]],
@@ -2679,9 +2937,9 @@ kernel void inkling_sigmoid_route(
     constant RouteParams &p [[buffer(4)]],
     uint token [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint SLOTS = 8;
   float scores[SLOTS];
   float probabilities[SLOTS];
+  #pragma unroll
   for (uint slot = 0; slot < SLOTS; ++slot) {
     const uint expert = lane + slot * 32;
     if (expert < p.experts) {
@@ -2699,6 +2957,7 @@ kernel void inkling_sigmoid_route(
   for (uint route = 0; route < p.top_k; ++route) {
     float best = NEG_LARGE;
     uint best_id = 0xffffffffu;
+    #pragma unroll
     for (uint slot = 0; slot < SLOTS; ++slot) {
       const uint expert = lane + slot * 32;
       if (expert < p.experts && (scores[slot] > best || (scores[slot] == best && expert < best_id))) {
@@ -2709,6 +2968,7 @@ kernel void inkling_sigmoid_route(
     const float winner = simd_max(best);
     const uint id = simd_min(best == winner ? best_id : 0xffffffffu);
     float probability = 0.0f;
+    #pragma unroll
     for (uint slot = 0; slot < SLOTS; ++slot) {
       if (lane + slot * 32 == id) {
         probability = probabilities[slot];
@@ -2728,6 +2988,11 @@ kernel void inkling_sigmoid_route(
     }
   }
 }
+
+template [[host_name("inkling_sigmoid_route_128")]]
+kernel decltype(inkling_sigmoid_route_t<4>) inkling_sigmoid_route_t<4>;
+template [[host_name("inkling_sigmoid_route")]]
+kernel decltype(inkling_sigmoid_route_t<8>) inkling_sigmoid_route_t<8>;
 
 
 struct Q8RowParams { uint rows; uint hidden; };
@@ -2777,6 +3042,21 @@ struct Bf16MvParams { uint in_dim; uint out_dim; float softcap; };
 // once across all T tokens with exact F32 widening and decode's reduction
 // order. Optional softcap (> 0) applies softcap * tanh(y / softcap) in place.
 // Each of the NSG simdgroups makes R output rows.
+inline void load_bf16_8(
+    device const bfloat *wo,
+    bool aligned16,
+    thread float4 &w0,
+    thread float4 &w1) {
+  if (aligned16) {
+    const uint4 wq = *(device const uint4 *)wo;
+    w0 = float4(as_type<bfloat4>(wq.xy));
+    w1 = float4(as_type<bfloat4>(wq.zw));
+  } else {
+    w0 = float4(*(device const bfloat4 *)wo);
+    w1 = float4(*(device const bfloat4 *)(wo + 4u));
+  }
+}
+
 template <uint T, uint R, uint NSG>
 kernel void inkling_bf16_matvec_rows(
     device const bfloat *w [[buffer(0)]],
@@ -2795,18 +3075,17 @@ kernel void inkling_bf16_matvec_rows(
       sums[r][t] = 0.0f;
     }
   }
+  const bool aligned16 = (ulong(w) & 15ul) == 0ul;
   if (T >= 5u && (p.in_dim & 255u) == 0u) {
     // Stream x[t] from L1 after loading each row's BF16 weights once so
-    // T=5..8 keeps register pressure low (~40 regs/thread vs ~96 with xv0[T]/xv1[T]).
+    // T=5..8 keeps register pressure low.
     for (uint i = lane * 8; i < p.in_dim; i += 256) {
       float4 wv0[R], wv1[R];
       #pragma unroll
       for (uint r = 0; r < R; ++r) {
         const uint o = first + r;
         if (o < p.out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          wv0[r] = float4(*(device const bfloat4 *)wo);
-          wv1[r] = float4(*(device const bfloat4 *)(wo + 4));
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0[r], wv1[r]);
         } else {
           wv0[r] = float4(0.0f);
           wv1[r] = float4(0.0f);
@@ -2836,9 +3115,8 @@ kernel void inkling_bf16_matvec_rows(
       for (uint r = 0; r < R; ++r) {
         const uint o = first + r;
         if (o < p.out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          const float4 wv0 = float4(*(device const bfloat4 *)wo);
-          const float4 wv1 = float4(*(device const bfloat4 *)(wo + 4));
+          float4 wv0, wv1;
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0, wv1);
           #pragma unroll
           for (uint t = 0; t < T; ++t) {
             sums[r][t] += dot(wv0, xv0[t]) + dot(wv1, xv1[t]);
@@ -2907,7 +3185,7 @@ kernel void inkling_bf16_matvec_many_t(
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr uint R = 4;
+  constexpr uint R = 2;
   constexpr uint NSG = 2;
   device const bfloat *w;
   device const float *x;
@@ -2923,6 +3201,7 @@ kernel void inkling_bf16_matvec_many_t(
   }
   const uint first = (tile * NSG + simd) * R;
   float sums[R] = {};
+  const bool aligned16 = (ulong(w) & 15ul) == 0ul;
   if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8; i < p.in_dim; i += 256) {
       const float4 xv0 = *(device const float4 *)(x + i);
@@ -2931,9 +3210,9 @@ kernel void inkling_bf16_matvec_many_t(
       for (uint r = 0; r < R; ++r) {
         const uint o = first + r;
         if (o < out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          sums[r] += dot(float4(*(device const bfloat4 *)wo), xv0)
-                   + dot(float4(*(device const bfloat4 *)(wo + 4)), xv1);
+          float4 wv0, wv1;
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0, wv1);
+          sums[r] += dot(wv0, xv0) + dot(wv1, xv1);
         }
       }
     }
@@ -3188,8 +3467,7 @@ kernel void inkling_q4_0_matvec_post_conv_1(
 }
 
 // Single-token fused BF16 out_proj + static post_conv + optional residual.
-// 4 rows/simdgroup * 2 simdgroups = 8 rows/TG (matching bf16_matvec_1..4's 16B/lane
-// coalesced streaming with 4 concurrent row streams per simdgroup).
+// 2 rows/simdgroup * 2 simdgroups = 4 rows/TG with 128-bit weight loads.
 kernel void inkling_bf16_matvec_post_conv_1(
     device const bfloat *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -3202,10 +3480,11 @@ kernel void inkling_bf16_matvec_post_conv_1(
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr uint R = 4;
+  constexpr uint R = 2;
   constexpr uint NSG = 2;
   const uint first = (group.x * NSG + simd) * R;
-  float sums[R] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float sums[R] = {0.0f, 0.0f};
+  const bool aligned16 = (ulong(w) & 15ul) == 0ul;
   if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
       const float4 xv0 = *(device const float4 *)(x + i);
@@ -3214,9 +3493,9 @@ kernel void inkling_bf16_matvec_post_conv_1(
       for (uint r = 0u; r < R; ++r) {
         const uint o = first + r;
         if (o < p.out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          sums[r] += dot(float4(*(device const bfloat4 *)wo), xv0)
-                   + dot(float4(*(device const bfloat4 *)(wo + 4u)), xv1);
+          float4 wv0, wv1;
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0, wv1);
+          sums[r] += dot(wv0, xv0) + dot(wv1, xv1);
         }
       }
     }
@@ -3548,7 +3827,8 @@ kernel void inkling_bf16_mma_many(
   bf16_mma_run_8<T>(w, x, y, p.in_dim, out_dim, tile * 8u, 0.0f, lane, tg_x, tg_w, tg_out);
 }
 
-// Up to three multi-row (T=2..4) BF16 projections in one dispatch.
+// Up to three multi-row (T=2..8) BF16 projections in one dispatch, reading
+// weights once via 128-bit loads across all T rows.
 template <uint T>
 kernel void inkling_bf16_matvec_many_rows(
     device const bfloat *w0 [[buffer(0)]],
@@ -3566,7 +3846,7 @@ kernel void inkling_bf16_matvec_many_rows(
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   (void)unused_sumsq;
-  constexpr uint R = 4;
+  constexpr uint R = 2;
   constexpr uint NSG = 2;
   device const bfloat *w;
   device const float *x;
@@ -3589,7 +3869,32 @@ kernel void inkling_bf16_matvec_many_rows(
       sums[r][t] = 0.0f;
     }
   }
-  if ((p.in_dim & 255u) == 0u) {
+  const bool aligned16 = (ulong(w) & 15ul) == 0ul;
+  if (T >= 5u && (p.in_dim & 255u) == 0u) {
+    for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
+      float4 wv0[R], wv1[R];
+      #pragma unroll
+      for (uint r = 0; r < R; ++r) {
+        const uint o = first + r;
+        if (o < out_dim) {
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0[r], wv1[r]);
+        } else {
+          wv0[r] = float4(0.0f);
+          wv1[r] = float4(0.0f);
+        }
+      }
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        device const float *xt = x + ulong(t) * p.in_dim + i;
+        const float4 xv0 = *(device const float4 *)xt;
+        const float4 xv1 = *(device const float4 *)(xt + 4u);
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+          sums[r][t] += dot(wv0[r], xv0) + dot(wv1[r], xv1);
+        }
+      }
+    }
+  } else if ((p.in_dim & 255u) == 0u) {
     for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
       float4 xv0[T], xv1[T];
       #pragma unroll
@@ -3602,9 +3907,8 @@ kernel void inkling_bf16_matvec_many_rows(
       for (uint r = 0; r < R; ++r) {
         const uint o = first + r;
         if (o < out_dim) {
-          device const bfloat *wo = w + ulong(o) * p.in_dim + i;
-          const float4 wv0 = float4(*(device const bfloat4 *)wo);
-          const float4 wv1 = float4(*(device const bfloat4 *)(wo + 4u));
+          float4 wv0, wv1;
+          load_bf16_8(w + ulong(o) * p.in_dim + i, aligned16, wv0, wv1);
           #pragma unroll
           for (uint t = 0; t < T; ++t) {
             sums[r][t] += dot(wv0, xv0[t]) + dot(wv1, xv1[t]);
@@ -3661,18 +3965,33 @@ typedef decltype(inkling_bf16_matvec_many_rows<2>) inkling_bf16_mv_many_r_t;
 template [[host_name("inkling_bf16_matvec_many_2")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<2>;
 template [[host_name("inkling_bf16_matvec_many_3")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<3>;
 template [[host_name("inkling_bf16_matvec_many_4")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<4>;
+template [[host_name("inkling_bf16_matvec_many_5")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<5>;
+template [[host_name("inkling_bf16_matvec_many_6")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<6>;
+template [[host_name("inkling_bf16_matvec_many_7")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<7>;
+template [[host_name("inkling_bf16_matvec_many_8")]] kernel inkling_bf16_mv_many_r_t inkling_bf16_matvec_many_rows<8>;
 
 typedef decltype(inkling_bf16_matvec_rows<1, 4, 2>) inkling_bf16_mv_t;
 template [[host_name("inkling_bf16_matvec_1")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<1, 4, 2>;
-template [[host_name("inkling_bf16_matvec_2")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<2, 4, 2>;
-template [[host_name("inkling_bf16_matvec_3")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<3, 4, 2>;
-template [[host_name("inkling_bf16_matvec_4")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<4, 4, 2>;
-template [[host_name("inkling_bf16_matvec_5")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<5, 2, 4>;
-template [[host_name("inkling_bf16_matvec_6")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<6, 2, 4>;
-template [[host_name("inkling_bf16_matvec_7")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<7, 2, 4>;
-template [[host_name("inkling_bf16_matvec_8")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<8, 2, 4>;
+template [[host_name("inkling_bf16_matvec_2")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<2, 2, 2>;
+template [[host_name("inkling_bf16_matvec_3")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<3, 2, 2>;
+template [[host_name("inkling_bf16_matvec_4")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<4, 2, 2>;
+template [[host_name("inkling_bf16_matvec_5")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<5, 2, 2>;
+template [[host_name("inkling_bf16_matvec_6")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<6, 2, 2>;
+template [[host_name("inkling_bf16_matvec_7")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<7, 2, 2>;
+template [[host_name("inkling_bf16_matvec_8")]] kernel inkling_bf16_mv_t inkling_bf16_matvec_rows<8, 2, 2>;
 
 struct F32MvParams { uint batch; uint in_dim; uint out_dim; uint sumsq_len; float rms_eps; };
+
+inline void load_f16_8(device const half *p, bool aligned16, thread float4 &w0, thread float4 &w1) {
+  if (aligned16) {
+    const uint4 q = *(device const uint4 *)p;
+    w0 = float4(as_type<half4>(q.xy));
+    w1 = float4(as_type<half4>(q.zw));
+  } else {
+    w0 = float4(*(device const half4 *)p);
+    w1 = float4(*(device const half4 *)(p + 4u));
+  }
+}
 
 // Batched y[b, t, o] = sum_k x[b, t, k] * W[b, o, k] for F32/F16 W [B, out, in]
 // and x [B, T, in] (in % 4 == 0). One simdgroup per (o, b) reads W once for
@@ -3693,12 +4012,25 @@ kernel void inkling_f32_matvec_t_rows(
   float sums[T];
   #pragma unroll
   for (uint t = 0; t < T; ++t) { sums[t] = 0.0f; }
-  for (uint i = lane * 4; i < p.in_dim; i += 128) {
-    const float4 wv = float4(*(device const vec<WT, 4> *)(wb + i));
-    #pragma unroll
-    for (uint t = 0; t < T; ++t) {
-      const float4 xv = *(device const float4 *)(xb + ulong(t) * p.in_dim + i);
-      sums[t] += dot(wv, xv);
+  if (sizeof(WT) == 2 && (p.in_dim & 255u) == 0u) {
+    const bool aligned16 = (ulong(wb) & 15ul) == 0ul;
+    for (uint i = lane * 8u; i < p.in_dim; i += 256u) {
+      float4 wv0, wv1;
+      load_f16_8((device const half *)(wb + i), aligned16, wv0, wv1);
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        device const float *xt = xb + ulong(t) * p.in_dim + i;
+        sums[t] += dot(wv0, *(device const float4 *)xt) + dot(wv1, *(device const float4 *)(xt + 4u));
+      }
+    }
+  } else {
+    for (uint i = lane * 4; i < p.in_dim; i += 128) {
+      const float4 wv = float4(*(device const vec<WT, 4> *)(wb + i));
+      #pragma unroll
+      for (uint t = 0; t < T; ++t) {
+        const float4 xv = *(device const float4 *)(xb + ulong(t) * p.in_dim + i);
+        sums[t] += dot(wv, xv);
+      }
     }
   }
   device float *yb = y + ulong(b) * T * p.out_dim;
@@ -3710,6 +4042,58 @@ kernel void inkling_f32_matvec_t_rows(
     }
   }
 }
+
+// 128-bit streaming F16 single-token split-K matvec_t: NSG simdgroups read 8
+// halves per lane (uint4) with zero warp tail on in_dim multiples of NSG*256.
+template <uint NSG>
+kernel void inkling_f16_matvec_t_1_half8(
+    device const half *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const float *part_sumsq [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant F32MvParams &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float partial[NSG];
+  const uint o = group.x;
+  const uint b = group.y;
+  if (o >= p.out_dim || b >= p.batch) { return; }
+  device const half *wb = w + (ulong(b) * p.out_dim + o) * p.in_dim;
+  device const float *xb = x + ulong(b) * p.in_dim;
+  const bool aligned16 = (ulong(wb) & 15ul) == 0ul;
+  float sum = 0.0f;
+  const uint tid = sg * 32u + lane;
+  for (uint i = tid * 8u; i < p.in_dim; i += NSG * 256u) {
+    float4 wv0, wv1;
+    load_f16_8(wb + i, aligned16, wv0, wv1);
+    const float4 xv0 = *(device const float4 *)(xb + i);
+    const float4 xv1 = *(device const float4 *)(xb + i + 4u);
+    sum += dot(wv0, xv0) + dot(wv1, xv1);
+  }
+  sum = simd_sum(sum);
+  if (lane == 0) { partial[sg] = sum; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float v = lane < NSG ? partial[lane] : 0.0f;
+    v = simd_sum(v);
+    float inv_rms = 1.0f;
+    if (p.sumsq_len != 0u) {
+      device const float *ps = part_sumsq + ulong(b) * p.sumsq_len;
+      float ss = 0.0f;
+      for (uint k = lane; k < p.sumsq_len; k += 32u) { ss += ps[k]; }
+      inv_rms = rsqrt(simd_sum(ss) / float(p.in_dim) + p.rms_eps);
+    }
+    if (lane == 0) {
+      y[ulong(b) * p.out_dim + o] = v * inv_rms;
+    }
+  }
+}
+
+template [[host_name("inkling_f16_mv_t_1_sg3")]]
+kernel decltype(inkling_f16_matvec_t_1_half8<3>) inkling_f16_matvec_t_1_half8<3>;
+template [[host_name("inkling_f16_mv_t_1_sg6")]]
+kernel decltype(inkling_f16_matvec_t_1_half8<6>) inkling_f16_matvec_t_1_half8<6>;
 
 // Single-token split-K version of inkling_f32_matvec_t_rows: NSG=6 simdgroups
 // (192 threads, stride 768) cooperate on each (o, b) output row so in_dim=2304
@@ -3890,8 +4274,8 @@ struct MvNtGateCombine1Params {
 };
 
 // Single-token fused forget_gain matvec + gate_combine + norm_weight multiply
-// + per-TG deterministic sum-of-squares emission (64 channels/TG -> 36 TGs FFN,
-// 108 TGs QKV; eliminates gate_combine_norm dispatch and intermediate fg buffer).
+// + per-TG deterministic sum-of-squares emission (32 channels/TG -> 72 TGs FFN,
+// 216 TGs QKV; eliminates gate_combine_norm dispatch and intermediate fg buffer).
 template <typename WT>
 kernel void inkling_mv_nt_gate_combine_1(
     device const WT *w [[buffer(0)]],
@@ -3908,32 +4292,36 @@ kernel void inkling_mv_nt_gate_combine_1(
     ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint NSG = 4;
   threadgroup float sx[64];
-  threadgroup float4 partial[NSG][32];
+  threadgroup float4 partial[NSG][16];
   const uint b = group.y;
   device const float *xb = reduced + ulong(b) * p.in_dim;
   if (tid < p.in_dim) { sx[tid] = xb[tid]; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint col = lane & 15u;
-  const uint is_gain = lane >> 4;
-  const uint o4 = (group.x * 16u + col) * 4u;
+  const uint col = lane & 7u;
+  const uint is_gain = (lane >> 3) & 1u;
+  const uint k_half = lane >> 4;
+  const uint o4 = (group.x * 8u + col) * 4u;
   float4 sum = float4(0.0f);
   if (o4 < p.hidden) {
     const uint stride = p.hidden * 2u;
     device const WT *wb = w + ulong(b) * p.in_dim * stride + is_gain * p.hidden + o4;
-    for (uint k = sg; k < p.in_dim; k += NSG) {
+    for (uint k = sg * 2u + k_half; k < p.in_dim; k += NSG * 2u) {
       const float4 wv = float4(*(device const vec<WT, 4> *)(wb + ulong(k) * stride));
       sum += sx[k] * wv;
     }
   }
-  partial[sg][lane] = sum;
+  sum += simd_shuffle_xor(sum, 16);
+  if (lane < 16u) {
+    partial[sg][lane] = sum;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
     float ss = 0.0f;
-    if (lane < 16u && o4 < p.hidden) {
+    if (lane < 8u && o4 < p.hidden) {
       const float4 f4 = (partial[0][lane] + partial[1][lane])
                       + (partial[2][lane] + partial[3][lane]);
-      const float4 g4 = (partial[0][lane + 16u] + partial[1][lane + 16u])
-                      + (partial[2][lane + 16u] + partial[3][lane + 16u]);
+      const float4 g4 = (partial[0][lane + 8u] + partial[1][lane + 8u])
+                      + (partial[2][lane + 8u] + partial[3][lane + 8u]);
       const float4 tf = tanh(clamp(f4, -20.0f, 20.0f));
       const float4 tg = tanh(clamp(g4, -20.0f, 20.0f));
       const uint xg = p.x_groups == 1u ? 0u : b;
@@ -4834,21 +5222,13 @@ impl CustomOp3 for Attention {
         {
             candle_core::bail!("Inkling 2 fused attention geometry differs")
         }
-        // For 1 token or short/sliding caches (<= 2048 keys), the higher-occupancy
-        // per-head kernel wins; for multi-token verification on longer full-attention
-        // contexts, sharing KV reads across the 3 GQA heads and 2-3 tokens cuts DRAM
-        // reads by 6x-9x.
-        let use_gqa3 = head_dim == 128 && heads == kv_heads * 3 && tokens >= 2 && keys > 2048;
+        // Share KV cache reads across the 3 GQA heads (and 2 queries during
+        // multi-token verification) whenever keys >= 64, cutting KV DRAM reads
+        // by 3x (single-token) to 6x (multi-token verification).
+        let use_gqa3 = head_dim == 128 && heads == kv_heads * 3 && keys >= 64;
         let (partial_name, groups_y, groups_z, partial_threads) = if use_gqa3 {
             if tokens == 1 {
                 ("inkling_attention_partial_gqa3_128_t1", kv_heads, 1, 256)
-            } else if tokens == 3 || tokens == 6 {
-                (
-                    "inkling_attention_partial_gqa3_128_t3",
-                    kv_heads,
-                    tokens.div_ceil(3),
-                    128,
-                )
             } else {
                 (
                     "inkling_attention_partial_gqa3_128_t2",
@@ -4865,16 +5245,17 @@ impl CustomOp3 for Attention {
             };
             (name, heads, tokens, 256)
         };
-        let combine_name = match head_dim {
-            64 => "inkling_attention_combine_64",
-            128 => "inkling_attention_combine_128",
-            _ => "inkling_attention_combine_256",
+        let (combine_name, combine_threads) = match head_dim {
+            64 => ("inkling_attention_combine_64", 32),
+            128 => ("inkling_attention_combine_128", 128),
+            _ => ("inkling_attention_combine_256", 32),
         };
-        // Enough splits to fill the GPU for a few queries, few for long
-        // chunks. A single split also finishes the output, with no merge.
+        // Enough splits to fill the GPU for a few queries, while keeping split
+        // counts bounded at long contexts so combine work stays small.
+        let keys_per_split = if keys > 1536 { 128 } else { KEYS_PER_SPLIT };
         let wanted = (TARGET_THREADGROUPS / (groups_y * groups_z)).max(1);
         let splits = keys
-            .div_ceil(KEYS_PER_SPLIT)
+            .div_ceil(keys_per_split)
             .min(wanted)
             .clamp(1, MAX_SPLITS);
         let chunk = keys.div_ceil(splits);
@@ -4935,11 +5316,11 @@ impl CustomOp3 for Attention {
             device,
             partial_name,
             &inputs,
-            tokens * heads * splits * (head_dim + 2),
+            tokens * heads * splits * (head_dim + 4),
             &params,
             (splits, groups_y, groups_z),
             partial_threads,
-            Shape::from((tokens, heads, splits, head_dim + 2)),
+            Shape::from((tokens, heads, splits, head_dim + 4)),
         )?;
         launch(
             device,
@@ -4948,7 +5329,7 @@ impl CustomOp3 for Attention {
             tokens * heads * head_dim,
             &params,
             (heads, tokens, 1),
-            32,
+            combine_threads,
             Shape::from((tokens, heads, head_dim)),
         )
     }
@@ -5940,8 +6321,14 @@ pub(super) fn qkv_prep_1(
 
     let terms = conv_width + if taps_b.is_some() { conv_width } else { 0 };
     let history = conv_width - 1;
-    let max_e = extent.min(first_position);
-    let bias_slices = (max_e + 1).div_ceil(256);
+    let write_extent = first_position >= extent;
+    let max_e = extent.saturating_sub(1).min(first_position);
+    let bias_slices = if extent == 0 {
+        1
+    } else {
+        (max_e + 1).div_ceil(256)
+    };
+    let qkv_threads = dim.next_multiple_of(32).max(256);
     let params = QkvPrep1Params {
         heads: to_u32(heads, "query heads")?,
         kv_heads: to_u32(kv_heads, "kv heads")?,
@@ -5954,7 +6341,7 @@ pub(super) fn qkv_prep_1(
         q_clip,
         rel_clip,
         q_post,
-        q_flags: u32::from(token_b.is_some()),
+        q_flags: u32::from(token_b.is_some()) | (u32::from(write_extent) << 1),
         first_position: u32::try_from(max_e).unwrap_or(u32::MAX),
         bias_slices: to_u32(bias_slices, "bias slices")?,
         width: to_u32(conv_width, "conv width")?,
@@ -6009,7 +6396,7 @@ pub(super) fn qkv_prep_1(
         ],
         &params,
         (heads * bias_slices + 2 * kv_heads, 1, 1),
-        256,
+        qkv_threads,
     )?;
     let state = wrap_output(&device, state, DType::F32, (2, history, channels));
     Ok((
@@ -6453,12 +6840,14 @@ pub(super) fn attention_batch_gated(
     }
     let kv_heads = kv_heads_opt.unwrap_or(1);
 
-    let use_gqa3 = head_dim == 128 && heads == kv_heads * 3 && batch >= 4;
-    let (partial_name, combine_name, groups_y) = if use_gqa3 {
+    let use_gqa3 = head_dim == 128 && heads == kv_heads * 3 && batch >= 2;
+    let (partial_name, combine_name, groups_y, partial_threads, combine_threads) = if use_gqa3 {
         (
             "inkling_attention_batch_partial_gqa3_128",
             "inkling_attention_batch_combine_128",
             kv_heads,
+            128,
+            128,
         )
     } else {
         match head_dim {
@@ -6466,16 +6855,22 @@ pub(super) fn attention_batch_gated(
                 "inkling_attention_batch_partial_64",
                 "inkling_attention_batch_combine_64",
                 heads,
+                256,
+                32,
             ),
             128 => (
                 "inkling_attention_batch_partial_128",
                 "inkling_attention_batch_combine_128",
                 heads,
+                256,
+                128,
             ),
             _ => (
                 "inkling_attention_batch_partial_256",
                 "inkling_attention_batch_combine_256",
                 heads,
+                256,
+                32,
             ),
         }
     };
@@ -6497,11 +6892,12 @@ pub(super) fn attention_batch_gated(
         for i in 0..chunk_len {
             let idx = chunk_start + i;
             let keys = kv_meta[idx].4;
+            let keys_per_split = if keys > 1536 { 128 } else { KEYS_PER_SPLIT };
             let lane_wanted = wanted.max(keys.div_ceil(1024));
             let s = if keys <= 1024 && wanted == 1 {
                 1
             } else {
-                keys.div_ceil(KEYS_PER_SPLIT)
+                keys.div_ceil(keys_per_split)
                     .min(lane_wanted)
                     .clamp(1, MAX_SPLITS)
             };
@@ -6563,12 +6959,12 @@ pub(super) fn attention_batch_gated(
                 &[(&out, out_off)],
                 &params,
                 (1, groups_y, chunk_len),
-                256,
+                partial_threads,
             )?;
         } else {
             let partial = new_output(
                 &device,
-                chunk_len * heads * max_splits * (head_dim + 2),
+                chunk_len * heads * max_splits * (head_dim + 4),
                 "inkling_attn_batch_partial",
             )?;
             encode(
@@ -6578,7 +6974,7 @@ pub(super) fn attention_batch_gated(
                 &[(&partial, 0)],
                 &params,
                 (max_splits, groups_y, chunk_len),
-                256,
+                partial_threads,
             )?;
             encode(
                 &device,
@@ -6587,7 +6983,7 @@ pub(super) fn attention_batch_gated(
                 &[(&out, out_off)],
                 &params,
                 (heads, chunk_len, 1),
-                32,
+                combine_threads,
             )?;
         }
     }
@@ -7209,6 +7605,7 @@ fn gate_combine_norm_inner(
     } else {
         "inkling_gate_combine_norm"
     };
+    let threads = if hidden <= 256 * 12 { 256 } else { 0 };
     let out = new_output(&device, rows * hidden, name)?;
     encode(
         &device,
@@ -7217,7 +7614,7 @@ fn gate_combine_norm_inner(
         &[(&out, 0)],
         &params,
         (rows, 1, 1),
-        0,
+        threads,
     )?;
     let shape = if group_major_out {
         Shape::from((groups, tokens, hidden))
@@ -7263,9 +7660,14 @@ pub(super) fn sigmoid_route(
     };
     let ids = new_output(&device, tokens * top_k, "inkling_route_ids")?;
     let weights = new_output(&device, tokens * top_k, "inkling_route_weights")?;
+    let route_kernel = if experts <= 128 {
+        "inkling_sigmoid_route_128"
+    } else {
+        "inkling_sigmoid_route"
+    };
     encode(
         &device,
-        "inkling_sigmoid_route",
+        route_kernel,
         &[(&logits.0, logits.1), (&bias.0, bias.1)],
         &[(&ids, 0), (&weights, 0)],
         &params,
@@ -7337,15 +7739,15 @@ pub(super) fn q8_rows(table: &Tensor, rows: usize, hidden: usize, ids: &Tensor) 
 /// Rows up to which [`bf16_matvec`] serves a BF16 projection.
 pub(super) const BF16_MATVEC_MAX_ROWS: usize = 8;
 
-const BF16_MV_KERNELS: [(&str, usize); 8] = [
-    ("inkling_bf16_matvec_1", 64),
-    ("inkling_bf16_matvec_2", 64),
-    ("inkling_bf16_matvec_3", 64),
-    ("inkling_bf16_matvec_4", 64),
-    ("inkling_bf16_matvec_5", 128),
-    ("inkling_bf16_matvec_6", 128),
-    ("inkling_bf16_matvec_7", 128),
-    ("inkling_bf16_matvec_8", 128),
+const BF16_MV_KERNELS: [(&str, usize, usize); 8] = [
+    ("inkling_bf16_matvec_1", 8, 64),
+    ("inkling_bf16_matvec_2", 4, 64),
+    ("inkling_bf16_matvec_3", 4, 64),
+    ("inkling_bf16_matvec_4", 4, 64),
+    ("inkling_bf16_matvec_5", 4, 64),
+    ("inkling_bf16_matvec_6", 4, 64),
+    ("inkling_bf16_matvec_7", 4, 64),
+    ("inkling_bf16_matvec_8", 4, 64),
 ];
 
 #[repr(C)]
@@ -7408,8 +7810,8 @@ pub(super) fn bf16_matvec_with_softcap(
             ];
             (MMA_KERNELS[rows - 5], out.div_ceil(8), 32)
         } else {
-            let (name, threads) = BF16_MV_KERNELS[rows - 1];
-            (name, out.div_ceil(8), threads)
+            let (name, rows_per_tg, threads) = BF16_MV_KERNELS[rows - 1];
+            (name, out.div_ceil(rows_per_tg), threads)
         };
         encode(
             &device,
@@ -7461,7 +7863,6 @@ pub(super) fn bf16_matvec_many_rms(
     if expected_rows == 0
         || expected_rows > BF16_MATVEC_MAX_ROWS
         || (expected_rows != 1 && rms.is_some())
-        || (expected_rows >= 5 && !in_dim.is_multiple_of(64))
     {
         if rms.is_some() {
             candle_core::bail!("Inkling 2 bf16_matvec_many_rms requires single-token input")
@@ -7524,9 +7925,9 @@ pub(super) fn bf16_matvec_many_rms(
         }
         None => None,
     };
-    let tiles0 = outs[0].div_ceil(8);
-    let tiles1 = outs[1].div_ceil(8);
-    let tiles2 = outs.get(2).map_or(0, |o| o.div_ceil(8));
+    let tiles0 = outs[0].div_ceil(4);
+    let tiles1 = outs[1].div_ceil(4);
+    let tiles2 = outs.get(2).map_or(0, |o| o.div_ceil(4));
     let total_tiles = tiles0 + tiles1 + tiles2;
     let params = Bf16MvManyParams {
         in_dim: to_u32(in_dim, "BF16 projection width")?,
@@ -7556,10 +7957,10 @@ pub(super) fn bf16_matvec_many_rms(
         2 => ("inkling_bf16_matvec_many_2", 64),
         3 => ("inkling_bf16_matvec_many_3", 64),
         4 => ("inkling_bf16_matvec_many_4", 64),
-        5 => ("inkling_bf16_mma_many_5", 32),
-        6 => ("inkling_bf16_mma_many_6", 32),
-        7 => ("inkling_bf16_mma_many_7", 32),
-        _ => ("inkling_bf16_mma_many_8", 32),
+        5 => ("inkling_bf16_matvec_many_5", 64),
+        6 => ("inkling_bf16_matvec_many_6", 64),
+        7 => ("inkling_bf16_matvec_many_7", 64),
+        _ => ("inkling_bf16_matvec_many_8", 64),
     };
     encode(
         &device,
@@ -7793,7 +8194,7 @@ pub(super) fn bf16_matvec_post_conv_1(
         ],
         &[(&out, 0), (&state, 0)],
         &params,
-        (out_dim.div_ceil(8), 1, 1),
+        (out_dim.div_ceil(4), 1, 1),
         64,
     )?;
     Ok((
@@ -8209,12 +8610,22 @@ pub(super) fn try_f32_matvec_t_rows_rms(
         sumsq_len: to_u32(rms_buf.as_ref().map_or(0, |v| v.1), "F32 mv_t sumsq")?,
         rms_eps: rms_buf.as_ref().map_or(0.0, |v| v.2),
     };
-    let kernel = if w_f16 {
-        F16_MV_T_KERNELS[tokens - 1]
+    let (kernel, threads) = if w_f16 && tokens == 1 {
+        if in_dim.is_multiple_of(1536) {
+            ("inkling_f16_mv_t_1_sg6", 192)
+        } else if in_dim.is_multiple_of(768) {
+            ("inkling_f16_mv_t_1_sg3", 96)
+        } else {
+            (F16_MV_T_KERNELS[0], 192)
+        }
+    } else if w_f16 {
+        (F16_MV_T_KERNELS[tokens - 1], 32)
     } else {
-        F32_MV_T_KERNELS[tokens - 1]
+        (
+            F32_MV_T_KERNELS[tokens - 1],
+            if tokens == 1 { 192 } else { 32 },
+        )
     };
-    let threads = if tokens == 1 { 192 } else { 32 };
     let y = new_output(&device, batch * tokens * out_dim, kernel)?;
     if tokens == 1 {
         let sumsq_in = rms_buf
@@ -8319,7 +8730,7 @@ pub(super) fn mv_nt_gate_combine_1(
     let (x_buf, x_off) = tensor_buffer(&x_h, "mv_nt_gc x")?;
     let (m_buf, m_off) = tensor_buffer(&m_h, "mv_nt_gc m")?;
     let (nw_buf, nw_off) = tensor_buffer(&nw_h, "mv_nt_gc norm")?;
-    let ntg = hidden.div_ceil(64);
+    let ntg = hidden.div_ceil(32);
     let params = MvNtGateCombine1Params {
         batch: to_u32(batch, "mv_nt_gc batch")?,
         in_dim: to_u32(k_dim, "mv_nt_gc k")?,

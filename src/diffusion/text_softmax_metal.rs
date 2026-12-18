@@ -3,7 +3,10 @@ use candle_core::backend::BackendStorage;
 use candle_core::metal_backend::DeviceId;
 use candle_core::{CpuStorage, CustomOp1, DType, Layout, MetalStorage, Result, Shape, Tensor};
 use candle_metal_kernels::metal::{ComputeCommandEncoder, ComputePipeline};
-use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode, MTLSize};
+use objc2_metal::{
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLMathFloatingPointFunctions,
+    MTLMathMode, MTLSize,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -17,8 +20,8 @@ fn admitted(rows: usize, cols: usize) -> bool {
         && (cols <= 1024 || rows >= 128)
         && rows.checked_mul(cols).is_some_and(|n| n <= MAX_VALUES)
 }
-static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, ComputePipeline>>> = OnceLock::new();
-fn pipeline(device: &candle_core::MetalDevice) -> Result<ComputePipeline> {
+static PIPELINES: OnceLock<Mutex<HashMap<DeviceId, Option<ComputePipeline>>>> = OnceLock::new();
+fn pipeline(device: &candle_core::MetalDevice) -> Result<Option<ComputePipeline>> {
     let mut cache = PIPELINES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -34,12 +37,17 @@ fn pipeline(device: &candle_core::MetalDevice) -> Result<ComputePipeline> {
         .new_library_with_source(SOURCE, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let f = lib
-        .get_function("softmax_row_f32", None)
+        .get_function("softmax_row_bf16", None)
         .map_err(candle_core::Error::wrap)?;
     let p = device
         .metal_device()
         .new_compute_pipeline_state_with_function(&f)
         .map_err(candle_core::Error::wrap)?;
+    let max_tg_mem = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    let p = (p.max_total_threads_per_threadgroup() >= 256
+        && p.as_ref().threadExecutionWidth() == 32
+        && p.as_ref().staticThreadgroupMemoryLength() <= max_tg_mem)
+        .then_some(p);
     if cache.len() >= 16 {
         cache.clear();
     }
@@ -57,14 +65,15 @@ pub(super) fn try_softmax(x: &Tensor) -> Result<Option<Tensor>> {
     if cols == 0 || !admitted(x.elem_count() / cols, cols) {
         return Ok(None);
     }
-    // Keep the native storage boundaries: BF16 scores -> F32 softmax -> BF16 probabilities.
-    let y = x
-        .contiguous()?
-        .to_dtype(DType::F32)?
-        .apply_op1_no_bwd(&Softmax)?;
-    Ok(Some(y.to_dtype(DType::BF16)?))
+    let Some(pipe) = pipeline(x.device().as_metal_device()?)? else {
+        return Ok(None);
+    };
+    // Read and write BF16 directly while performing the row reduction in F32.
+    Ok(Some(x.contiguous()?.apply_op1_no_bwd(&Softmax { pipe })?))
 }
-struct Softmax;
+struct Softmax {
+    pipe: ComputePipeline,
+}
 fn grid(n: usize) -> MTLSize {
     MTLSize {
         width: n,
@@ -87,28 +96,27 @@ impl CustomOp1 for Softmax {
             .ok_or_else(|| candle_core::Error::Msg("text softmax rank".into()))?;
         let offset = l
             .start_offset()
-            .checked_mul(4)
+            .checked_mul(2)
             .ok_or_else(|| candle_core::Error::Msg("text softmax offset".into()))?;
-        if x.dtype() != DType::F32
+        if x.dtype() != DType::BF16
             || !l.is_contiguous()
             || cols == 0
             || !admitted(n / cols, cols)
             || offset
-                .checked_add(n * 4)
+                .checked_add(n * 2)
                 .is_none_or(|end| end > x.buffer().length())
         {
             candle_core::bail!("text softmax span");
         }
         let dev = x.device();
-        let p = pipeline(dev)?;
         let out = dev
             .new_buffer_builder()
-            .with_size_for(n, DType::F32)
-            .with_label("text-softmax-f32")
+            .with_size_for(n, DType::BF16)
+            .with_label("text-softmax-bf16")
             .build()?;
         {
             let encoder = dev.command_encoder()?;
-            encoder.set_compute_pipeline_state(&p);
+            encoder.set_compute_pipeline_state(&self.pipe);
             let e: &ComputeCommandEncoder = encoder.as_ref();
             e.set_input_buffer(0, Some(x.buffer()), offset);
             e.set_output_buffer(1, Some(&out), 0);
@@ -116,7 +124,7 @@ impl CustomOp1 for Softmax {
             e.dispatch_thread_groups(grid((n / cols).div_ceil(8)), grid(256));
         }
         Ok((
-            MetalStorage::new(out, dev.clone(), n, DType::F32),
+            MetalStorage::new(out, dev.clone(), n, DType::BF16),
             l.shape().clone(),
         ))
     }
@@ -141,10 +149,12 @@ mod tests {
     fn views_f64_and_declines() -> Result<()> {
         let cpu = Tensor::zeros((2, 34), DType::BF16, &Device::Cpu)?;
         assert!(try_softmax(&cpu)?.is_none());
-        let Ok(dev) = Device::new_metal(0) else {
-            assert!(std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none());
+        let Some(dev) = crate::test_metal_device() else {
             return Ok(());
         };
+        if !super::super::text_linear_mps::supported_device(&dev) {
+            return Ok(());
+        }
         let values = (0..68).map(|i| (i as f32 - 33.0) / 8.0).collect::<Vec<_>>();
         let packed = values.iter().flat_map(|v| [*v, 0.0]).collect::<Vec<_>>();
         let x = Tensor::from_vec(packed, (2, 34, 2), &dev)?

@@ -354,9 +354,12 @@ fn pipeline(device: &candle_core::MetalDevice, name: &'static str) -> Result<Com
     if let Some(pipeline) = pipelines.lock().unwrap().get(&key) {
         return Ok(pipeline.clone());
     }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let library = device
         .metal_device()
-        .new_library_with_source(FUSED_ROUTE_MSL, None)
+        .new_library_with_source(FUSED_ROUTE_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     let function = library
         .get_function(name, None)

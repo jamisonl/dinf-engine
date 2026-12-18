@@ -1035,6 +1035,7 @@ impl DSparkDraft {
             .map(|feature| feature.narrow(0, rows - 1, 1))
             .collect::<candle_core::Result<Vec<_>>>()?;
         next.f_rnn = Some(self.mix(&last, self.layers.len(), &self.markov_norm)?);
+        super::profiling::mark_region(&self.device, "dspark.inject");
         next.next_position = start_pos + rows;
         *cache = next;
         Ok(())
@@ -1198,6 +1199,7 @@ impl DSparkDraft {
             }
         }
         let hidden = self.output_norm.forward(&x)?.narrow(0, 1, block_size - 1)?;
+        super::profiling::mark_region(&self.device, "dspark.layers");
         let steps = block_size - 1;
         #[cfg(target_os = "macos")]
         let base = match &self.draft_head {
@@ -1216,6 +1218,7 @@ impl DSparkDraft {
         let base = target
             .speculative_output_head(&hidden)?
             .to_dtype(DType::F32)?;
+        super::profiling::mark_region(&self.device, "dspark.head");
         let cat_ctx = Tensor::cat(&[&hidden, &f_rnn.broadcast_as((steps, self.hidden))?], 1)?;
         #[cfg(target_os = "macos")]
         let ctx_proj = if (1..=8).contains(&steps)
@@ -1229,6 +1232,7 @@ impl DSparkDraft {
         #[cfg(not(target_os = "macos"))]
         let ctx_proj = cat_ctx.matmul(&self.joint_context)?;
         let context = ctx_proj.broadcast_add(&self.joint_bias)?;
+        super::profiling::mark_region(&self.device, "dspark.ctx");
         #[cfg(target_os = "macos")]
         if let Some((fold_t, fold_format)) = &self.fold_t {
             let (cost_base, cost_slope) = if steps > 1 {
@@ -1260,6 +1264,7 @@ impl DSparkDraft {
                     *fold_format,
                     &self.fold_bias,
                 )?;
+                super::profiling::mark_region(&self.device, "dspark.markov");
                 anyhow::ensure!(
                     ids.iter().all(|&id| (id as usize) < self.vocab),
                     "DSpark drafted a token outside the vocabulary"
@@ -1285,6 +1290,7 @@ impl DSparkDraft {
                 *fold_format,
                 &self.fold_bias,
             )?;
+            super::profiling::mark_region(&self.device, "dspark.markov");
             anyhow::ensure!(
                 ids.iter().all(|&id| (id as usize) < self.vocab),
                 "DSpark drafted a token outside the vocabulary"

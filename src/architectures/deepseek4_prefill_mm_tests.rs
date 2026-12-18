@@ -472,31 +472,43 @@ fn packed_fixture(
     k: usize,
     seed: u64,
 ) -> Result<DeepSeek4QMatMul> {
-    let (block, scale_fixup): (usize, fn(&mut [u8])) = match dtype {
-        DeepSeek4DType::Q5K => (176, |b| {
+    let (block, block_elems, scale_fixup): (usize, usize, fn(&mut [u8])) = match dtype {
+        DeepSeek4DType::Q5K => (176, 256, |b| {
             b[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
             b[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
         }),
-        DeepSeek4DType::IQ1M => (56, |b| {
+        DeepSeek4DType::IQ1M => (56, 256, |b| {
             // The f16 scale is the top nibble of each of four u16 scales.
             b[49] &= 0x0f;
             b[51] &= 0x0f;
             b[53] = (b[53] & 0x0f) | 0xc0;
             b[55] = (b[55] & 0x0f) | 0x20;
         }),
-        DeepSeek4DType::IQ2XXS => (66, |b| {
+        DeepSeek4DType::IQ1S => (50, 256, |b| {
             b[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
         }),
-        DeepSeek4DType::IQ2XS => (74, |b| {
+        DeepSeek4DType::IQ2XXS => (66, 256, |b| {
             b[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
         }),
-        _ => anyhow::bail!("not a packed Coder format"),
+        DeepSeek4DType::IQ2XS => (74, 256, |b| {
+            b[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
+        }),
+        DeepSeek4DType::Q8_0 => (34, 32, |b| {
+            b[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+        }),
+        DeepSeek4DType::Q2K => (84, 256, |b| {
+            // Q2_K layout: scales[16], qs[64], d (f16 at 80..82), dmin (f16 at 82..84)
+            b[80..82].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+            b[82..84].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+        }),
+        _ => anyhow::bail!("not a packed prefill format"),
     };
-    anyhow::ensure!(weight_byte_len(dtype, out, k)? == out * k / 256 * block);
+    let byte_len = out * k / block_elems * block;
+    anyhow::ensure!(weight_byte_len(dtype, out, k)? == byte_len);
     let mut state = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
-    let mut bytes = (0..out * k / 256 * block)
+    let mut bytes = (0..byte_len)
         .map(|_| {
             state = state
                 .wrapping_mul(6364136223846793005)
@@ -535,8 +547,10 @@ fn packed_coder_prefill_matches_row_kernels_and_ignores_chunking() -> Result<()>
     for (index, dtype) in [
         DeepSeek4DType::Q5K,
         DeepSeek4DType::IQ1M,
+        DeepSeek4DType::IQ1S,
         DeepSeek4DType::IQ2XXS,
         DeepSeek4DType::IQ2XS,
+        DeepSeek4DType::Q8_0,
     ]
     .into_iter()
     .enumerate()
@@ -595,5 +609,382 @@ fn packed_coder_prefill_matches_row_kernels_and_ignores_chunking() -> Result<()>
             offset += separate.len();
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic Metal roofline microbenchmark for DeepSeek V4.1 Q8_0 and Q2_K"]
+fn bench_v41_kernel_roofline() -> Result<()> {
+    let d = Device::new_metal(0)?;
+    let md = d.as_metal_device()?;
+    pipelines(md)?;
+
+    fn bench(
+        d: &Device,
+        name: &str,
+        bytes: f64,
+        flops: f64,
+        warmup: usize,
+        iters: usize,
+        mut f: impl FnMut() -> Result<()>,
+    ) -> Result<f64> {
+        for _ in 0..warmup {
+            f()?;
+        }
+        d.synchronize()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f()?;
+        }
+        d.synchronize()?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let gbps = (bytes / 1e9) / (ms / 1e3);
+        let tflops = (flops / 1e12) / (ms / 1e3);
+        eprintln!("{name:<46} {ms:7.3} ms | {gbps:6.1} GB/s | {tflops:6.2} TFLOPS");
+        Ok(ms)
+    }
+
+    eprintln!("=== DECODE B=1 ROOFLINE (exact V4.1 Q2_K_S shapes) ===");
+    let x5120 = rows(&d, 1, 5120, 1)?;
+    let x1280 = rows(&d, 1, 1280, 2)?;
+    let x8192 = rows(&d, 1, 8192, 3)?;
+    let x2304 = rows(&d, 1, 2304, 4)?;
+    let x_grp = rows(&d, 8, 4096, 5)?;
+    let x_e6_2304 = rows(&d, 6, 2304, 6)?;
+
+    let v41_fix =
+        |dtype: DeepSeek4DType, out: usize, k: usize, seed: u64| -> Result<DeepSeek4QMatMul> {
+            let m = packed_fixture(&d, dtype, out, k, seed)?;
+            DeepSeek4QMatMul::new_v41_on_device(Arc::clone(&m.weights), &d)
+        };
+    let w_qa = v41_fix(DeepSeek4DType::Q8_0, 1280, 5120, 10)?;
+    let w_kv = v41_fix(DeepSeek4DType::Q8_0, 512, 5120, 11)?;
+    let w_qb = v41_fix(DeepSeek4DType::Q8_0, 32768, 1280, 12)?;
+    let w_oa = v41_fix(DeepSeek4DType::Q8_0, 8192, 4096, 13)?;
+    let w_ob = v41_fix(DeepSeek4DType::Q8_0, 5120, 8192, 14)?;
+    let w_sg = v41_fix(DeepSeek4DType::Q8_0, 2304, 5120, 15)?;
+    let w_su = v41_fix(DeepSeek4DType::Q8_0, 2304, 5120, 16)?;
+    let w_sd = v41_fix(DeepSeek4DType::Q8_0, 5120, 2304, 17)?;
+    let w_out = v41_fix(DeepSeek4DType::Q8_0, 129280, 5120, 18)?;
+
+    // Warm up GPU DVFS P-state (~30ms burn on 703 MB output_head) before timing.
+    for _ in 0..20 {
+        let _ = w_out.forward_v41_decode(&x5120, false)?;
+    }
+    d.synchronize()?;
+
+    let mut dec_layer_ms = 0.0;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 pair qa+kv [1792x5120]",
+        (1280 + 512) as f64 * 5120.0 / 32.0 * 34.0,
+        2.0 * 1792.0 * 5120.0,
+        5,
+        40,
+        || {
+            assert!(DeepSeek4QMatMul::forward_v41_q8_pair_bf16(&w_qa, &w_kv, &x5120)?.is_some());
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 qb [32768x1280]",
+        32768.0 * 1280.0 / 32.0 * 34.0,
+        2.0 * 32768.0 * 1280.0,
+        5,
+        40,
+        || {
+            let _ = w_qb.forward_v41_decode(&x1280, true)?;
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 out_a grp8 [8192x4096]",
+        8192.0 * 4096.0 / 32.0 * 34.0,
+        2.0 * 8192.0 * 4096.0,
+        5,
+        40,
+        || {
+            let _ = w_oa.forward_grouped_packed_bf16(&x_grp, 8)?;
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 out_b [5120x8192]",
+        5120.0 * 8192.0 / 32.0 * 34.0,
+        2.0 * 5120.0 * 8192.0,
+        5,
+        40,
+        || {
+            let _ = w_ob.forward_v41_decode(&x8192, true)?;
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 shared_gu [2x2304x5120]",
+        2.0 * 2304.0 * 5120.0 / 32.0 * 34.0,
+        4.0 * 2304.0 * 5120.0,
+        5,
+        40,
+        || {
+            assert!(
+                DeepSeek4QMatMul::forward_v41_pair_swiglu_bf16(&w_sg, &w_su, &x5120)?.is_some()
+            );
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q8 shared_down [5120x2304]",
+        5120.0 * 2304.0 / 32.0 * 34.0,
+        2.0 * 5120.0 * 2304.0,
+        5,
+        40,
+        || {
+            let _ = w_sd.forward_v41_decode(&x2304, true)?;
+            Ok(())
+        },
+    )?;
+
+    let e_gu: Vec<DeepSeek4QMatMul> = (0..12)
+        .map(|i| v41_fix(DeepSeek4DType::Q2K, 2304, 5120, 100 + i))
+        .collect::<Result<_>>()?;
+    let e_dn: Vec<DeepSeek4QMatMul> = (0..6)
+        .map(|i| v41_fix(DeepSeek4DType::Q2K, 5120, 2304, 200 + i))
+        .collect::<Result<_>>()?;
+    let gu_refs: [&DeepSeek4QMatMul; 12] = std::array::from_fn(|i| &e_gu[i]);
+    let dn_refs: [&DeepSeek4QMatMul; 6] = std::array::from_fn(|i| &e_dn[i]);
+    let rws = [0.25f32; 6];
+
+    dec_layer_ms += bench(
+        &d,
+        "dec Q2K 6x gu_swiglu [12x2304x5120]",
+        12.0 * 2304.0 * 5120.0 / 256.0 * 84.0,
+        2.0 * 12.0 * 2304.0 * 5120.0,
+        5,
+        40,
+        || {
+            assert!(
+                DeepSeek4QMatMul::forward_v41_experts_gate_up_swiglu(&x5120, &gu_refs)?.is_some()
+            );
+            Ok(())
+        },
+    )?;
+    dec_layer_ms += bench(
+        &d,
+        "dec Q2K 6x down_add [6x5120x2304]",
+        6.0 * 5120.0 * 2304.0 / 256.0 * 84.0,
+        2.0 * 6.0 * 5120.0 * 2304.0,
+        5,
+        40,
+        || {
+            assert!(
+                DeepSeek4QMatMul::forward_v41_experts_down_add_bf16(
+                    &x_e6_2304, &dn_refs, &rws, &x5120
+                )?
+                .is_some()
+            );
+            Ok(())
+        },
+    )?;
+    let out_ms = bench(
+        &d,
+        "dec Q8 output_head [129280x5120]",
+        129280.0 * 5120.0 / 32.0 * 34.0,
+        2.0 * 129280.0 * 5120.0,
+        3,
+        15,
+        || {
+            let _ = w_out.forward_v41_decode(&x5120, false)?;
+            Ok(())
+        },
+    )?;
+    eprintln!(
+        "=> Projected 40L linear + output head = {:.2} ms ({:.1} tok/s)",
+        40.0 * dec_layer_ms + out_ms,
+        1000.0 / (40.0 * dec_layer_ms + out_ms)
+    );
+
+    eprintln!(
+        "\n=== PREFILL ROOFLINE (T=512 dense Q8_0 + routed Q2_K, with PrefillScratchScope) ==="
+    );
+    let _scratch = PrefillScratchScope::enter(&d)?;
+    let _ = k64_pipelines(md)?;
+    let t = 512usize;
+    let xp5120 = rows(&d, t, 5120, 20)?;
+    let xp1280 = rows(&d, t, 1280, 21)?;
+    let xp8192 = rows(&d, t, 8192, 22)?;
+    let xp2304 = rows(&d, t, 2304, 23)?;
+    let xp_grp = rows(&d, t * 8, 4096, 24)?;
+    let mut pf_layer_ms = 0.0;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 qa [1280x5120]",
+        1280.0 * 5120.0 / 32.0 * 34.0,
+        2.0 * t as f64 * 1280.0 * 5120.0,
+        3,
+        15,
+        || {
+            let _ = w_qa.forward_prefill_rows_bf16(&xp5120)?;
+            Ok(())
+        },
+    )?;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 qb [32768x1280]",
+        32768.0 * 1280.0 / 32.0 * 34.0,
+        2.0 * t as f64 * 32768.0 * 1280.0,
+        3,
+        15,
+        || {
+            let _ = w_qb.forward_prefill_rows_bf16(&xp1280)?;
+            Ok(())
+        },
+    )?;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 out_a grp8 [8192x4096]",
+        8192.0 * 4096.0 / 32.0 * 34.0,
+        2.0 * t as f64 * 8192.0 * 4096.0,
+        3,
+        15,
+        || {
+            let _ = w_oa.forward_grouped_prefill_bf16(&xp_grp, 8, t)?;
+            Ok(())
+        },
+    )?;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 out_b [5120x8192]",
+        5120.0 * 8192.0 / 32.0 * 34.0,
+        2.0 * t as f64 * 5120.0 * 8192.0,
+        3,
+        15,
+        || {
+            let _ = w_ob.forward_prefill_rows_bf16(&xp8192)?;
+            Ok(())
+        },
+    )?;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 shared_gu [2x2304x5120]",
+        2.0 * 2304.0 * 5120.0 / 32.0 * 34.0,
+        4.0 * t as f64 * 2304.0 * 5120.0,
+        3,
+        15,
+        || {
+            let _ = DeepSeek4QMatMul::forward_prefill_pair_swiglu_bf16(&w_sg, &w_su, &xp5120)?;
+            Ok(())
+        },
+    )?;
+    pf_layer_ms += bench(
+        &d,
+        "pf512 Q8 shared_down [5120x2304]",
+        5120.0 * 2304.0 / 32.0 * 34.0,
+        2.0 * t as f64 * 5120.0 * 2304.0,
+        3,
+        15,
+        || {
+            let _ = w_sd.forward_prefill_rows_bf16(&xp2304)?;
+            Ok(())
+        },
+    )?;
+    let _ = bench(
+        &d,
+        "pf512 Q8 shared F16-chained GU+DN",
+        3.0 * 2304.0 * 5120.0 / 32.0 * 34.0,
+        6.0 * t as f64 * 2304.0 * 5120.0,
+        3,
+        15,
+        || {
+            let mid = dense_q8_pair_swiglu_bf16_f16out(
+                w_sg.raw_bytes(),
+                w_su.raw_bytes(),
+                &xp5120,
+                5120,
+                2304,
+            )?
+            .unwrap();
+            let _ = dense_q8_bf16(w_sd.raw_bytes(), &mid, 2304, 5120)?.unwrap();
+            Ok(())
+        },
+    )?;
+
+    // Simulate routed Q2K at T=512 (3072 routes / 256e) and T=4096 (24576 routes / 384e).
+    for (label, n_tok, n_exp) in [
+        (
+            "pf512 Q2K routed (3072r / 256e, avg 12)",
+            512usize,
+            256usize,
+        ),
+        (
+            "pf4096 Q2K routed (24576r / 384e, avg 64)",
+            4096usize,
+            384usize,
+        ),
+    ] {
+        let xp = rows(&d, n_tok, 5120, 30)?;
+        let total_r = 6 * n_tok;
+        let mut r_toks: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+        for r in 0..total_r {
+            // Zipf-like skew: ~50% routes to top 25% experts, rest spread over tail
+            let e = if (r % 2) == 0 {
+                (r * 131 + (r / 7) * 17) % (n_exp / 4)
+            } else {
+                (r * 131 + (r / 7) * 17) % n_exp
+            };
+            r_toks[e].push((r / 6) as u32);
+        }
+        let active: Vec<usize> = (0..n_exp).filter(|&i| !r_toks[i].is_empty()).collect();
+        let active_rows: Vec<Vec<u32>> = active.iter().map(|&i| r_toks[i].clone()).collect();
+        let gates_t: Vec<&Tensor> = active
+            .iter()
+            .map(|&i| e_gu[(i % 6) * 2].raw_bytes())
+            .collect();
+        let ups_t: Vec<&Tensor> = active
+            .iter()
+            .map(|&i| e_gu[(i % 6) * 2 + 1].raw_bytes())
+            .collect();
+        let dns_t: Vec<&Tensor> = active.iter().map(|&i| e_dn[i % 6].raw_bytes()).collect();
+        let mlp_ms = bench(
+            &d,
+            &format!("{label} FUSED MLP(F16+BF16)"),
+            active.len() as f64 * 3.0 * 2304.0 * 5120.0 / 256.0 * 84.0,
+            2.0 * total_r as f64 * 3.0 * 2304.0 * 5120.0,
+            2,
+            8,
+            || {
+                let _ = experts_packed_q2k_mlp(
+                    &gates_t,
+                    &ups_t,
+                    &dns_t,
+                    &active_rows,
+                    &xp,
+                    5120,
+                    2304,
+                    true,
+                )?
+                .unwrap();
+                Ok(())
+            },
+        )?;
+        eprintln!(
+            "   => {label} FUSED MLP = {:.2} ms/layer ({:.0} ms / 40L -> {:.0} tok/s MoE-only)",
+            mlp_ms,
+            40.0 * mlp_ms,
+            n_tok as f64 * 1000.0 / (40.0 * mlp_ms)
+        );
+        if n_tok == 512 {
+            pf_layer_ms += mlp_ms;
+        }
+    }
+    eprintln!(
+        "=> Projected 40L pf512 linear = {:.1} ms ({:.0} tok/s)",
+        40.0 * pf_layer_ms,
+        512.0 * 1000.0 / (40.0 * pf_layer_ms)
+    );
     Ok(())
 }

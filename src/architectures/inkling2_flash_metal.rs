@@ -274,9 +274,8 @@ struct InklingFlashRelParams {
 
 // FlashAttention with on-the-fly relative bias (rel[q, h, R] . basis_t[dist, R])
 // and fused sigmoid(gate) + transpose to [q_seq, heads * D] OutT.
-// Uses only 6 KiB shared scratch (matching base FlashAttention) by reading the
-// L1-resident pre-transposed F16 basis_t [extent + 1, R] directly and streaming
-// the F16 epilogue through two 4 KiB 32x64 passes.
+// Uses 32x64 Q/K tiles (12 KiB shared scratch), hoisted rel query vectors,
+// exp2 online softmax, interior-tile fast path, and direct cooperative-tensor stores.
 template <int D, int R, typename OutT, bool OUT_F16>
 kernel void inkling_flash_attention_rel(
     device half *q [[buffer(0)]],
@@ -292,15 +291,12 @@ kernel void inkling_flash_attention_rel(
     device OutT *out_gated [[buffer(10)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]]) {
-    // 6 KiB shared scratch:
-    //   loop:     s_data[IBQ*IBK] (4K) + p_data[IBQ*IBK] (2K)
-    //   epilogue: o_tg[IBQ*64] half (4K) aliased over tg_f32 in two passes when OUT_F16 && splits == 1.
-    threadgroup float tg_f32[IBQ * IBK + (IBQ * IBK) / 2];
+    constexpr int REL_IBK = 64;
+    constexpr int REL_ICOLS = REL_IBK / IPARTS;
+    threadgroup float s_data[IBQ * REL_IBK];
+    threadgroup half p_data[IBQ * REL_IBK];
     threadgroup float row_alpha[IBQ];
     threadgroup uint any_rescale[2];
-
-    threadgroup float *s_data = tg_f32;
-    threadgroup half *p_data = (threadgroup half *)(tg_f32 + IBQ * IBK);
 
     const int rows = int(p.q_seq);
     const uint gqa_idx = group.x % p.gqa;
@@ -317,17 +313,17 @@ kernel void inkling_flash_attention_rel(
     auto q_t = tensor(qh, dextents<int32_t, 2>(D, rows), array<int, 2>({1, int(p.q_row)}));
     auto k_t = tensor(kh, dextents<int32_t, 2>(D, int(p.kv_seq)), array<int, 2>({1, int(p.k_row)}));
     auto v_t = tensor(vh, dextents<int32_t, 2>(D, int(p.kv_seq)), array<int, 2>({1, int(p.v_row)}));
-    auto s_t = tensor(s_data, dextents<int32_t, 2>(IBK, IBQ));
-    auto p_t = tensor(p_data, dextents<int32_t, 2>(IBK, IBQ));
+    auto s_t = tensor(s_data, dextents<int32_t, 2>(REL_IBK, IBQ));
+    auto p_t = tensor(p_data, dextents<int32_t, 2>(REL_IBK, IBQ));
 
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            IBQ, IBK, IKC, false, true, false,
+            IBQ, REL_IBK, D, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<8>> qk;
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            IBQ, D, IBK, false, false, false,
+            IBQ, D, REL_IBK, false, false, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<8>> pv;
     auto scores = qk.template get_destination_cooperative_tensor<decltype(q_t), decltype(k_t), float>();
@@ -348,75 +344,103 @@ kernel void inkling_flash_attention_rel(
         any_rescale[1] = 0u;
     }
 
+    half4 rq[R / 4];
+    if (row_valid) {
+        device const half *rptr = rel + (ulong(query) * p.heads + head) * R;
+        #pragma unroll
+        for (int i = 0; i < R / 4; ++i) {
+            rq[i] = *(device const half4 *)(rptr + i * 4);
+        }
+    }
+
     const int last_row = min(q_start + IBQ, rows) - 1;
     const int first_position = int(p.q_offset) + q_start;
     const int last_position = int(p.q_offset) + last_row;
     int tile_begin = 0;
     if (p.window != 0) {
-        tile_begin = max(0, first_position - int(p.window) + 1) / IBK * IBK;
+        tile_begin = max(0, first_position - int(p.window) + 1) / REL_IBK * REL_IBK;
     }
     const int tile_end = min(int(p.kv_seq), last_position + 1);
-    const int blocks = max(0, tile_end - tile_begin + IBK - 1) / IBK;
+    const int blocks = max(0, tile_end - tile_begin + REL_IBK - 1) / REL_IBK;
     const int per_split = (blocks + int(p.splits) - 1) / int(p.splits);
-    const int kb_begin = tile_begin + int(split) * per_split * IBK;
-    const int kb_end = min(tile_end, kb_begin + per_split * IBK);
+    const int kb_begin = tile_begin + int(split) * per_split * REL_IBK;
+    const int kb_end = min(tile_end, kb_begin + per_split * REL_IBK);
 
     float row_max = IMASKED;
     float row_sum = 0.0f;
     if (split == 0 && row_valid) {
-        row_max = sinks[ulong(query) * p.heads + head];
+        row_max = sinks[ulong(query) * p.heads + head] * M_LOG2E_F;
         row_sum = 1.0f;
     }
-    for (int kb = kb_begin, rbuf = 0; kb < kb_end; kb += IBK, rbuf ^= 1) {
+    auto q_slice = q_t.slice(0, q_start);
+    for (int kb = kb_begin, rbuf = 0; kb < kb_end; kb += REL_IBK, rbuf ^= 1) {
         for (ushort i = 0; i < scores.get_capacity(); ++i) {
             scores[i] = 0.0f;
         }
-        for (int kc = 0; kc < D; kc += IKC) {
-            auto q_slice = q_t.slice(kc, q_start);
-            auto k_slice = k_t.slice(kc, kb);
-            qk.run(q_slice, k_slice, scores);
-        }
+        auto k_slice = k_t.slice(0, kb);
+        qk.run(q_slice, k_slice, scores);
         scores.store(s_t);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float values[ICOLS];
-        bool valid[ICOLS];
+        float values[REL_ICOLS];
+        bool valid[REL_ICOLS];
         float block_max = IMASKED;
         const bool tile_has_near =
-            (p.far_zero == 0u) || (max(0, first_position - (kb + IBK - 1)) < extent);
-        half4 rq[R / 4];
-        if (row_valid && tile_has_near) {
-            device const half *rptr = rel + (ulong(query) * p.heads + head) * R;
-            for (int i = 0; i < R / 4; ++i) {
-                rq[i] = *(device const half4 *)(rptr + i * 4);
+            (p.far_zero == 0u) || (max(0, first_position - (kb + REL_IBK - 1)) < extent);
+        const bool tile_all_valid = (q_start + IBQ <= rows)
+            && (kb + REL_IBK <= int(p.kv_seq))
+            && (kb + REL_IBK - 1 <= first_position)
+            && (p.window == 0 || (last_position - kb) < int(p.window));
+        if (tile_all_valid && !tile_has_near) {
+            threadgroup const float *srow = s_data + row * REL_IBK + part * REL_ICOLS;
+            #pragma unroll
+            for (int c = 0; c < REL_ICOLS; ++c) {
+                valid[c] = true;
+                values[c] = srow[c] * M_LOG2E_F;
+                block_max = max(block_max, values[c]);
             }
-        }
-        for (int c = 0; c < ICOLS; ++c) {
-            const int col = part * ICOLS + c;
-            const int key = kb + col;
-            valid[c] = row_valid && key < int(p.kv_seq) && key <= position
-                && (p.window == 0 || key + int(p.window) > position);
-            float bval = 0.0f;
-            if (valid[c] && tile_has_near) {
-                const int dist = position - key;
-                if (p.far_zero == 0u || dist < extent) {
-                    device const half4 *bc =
-                        (device const half4 *)(basis_t + ulong(min(dist, extent)) * R);
-                    half acc = dot(rq[0], bc[0]);
-                    for (int i = 1; i < R / 4; ++i) {
-                        acc += dot(rq[i], bc[i]);
+        } else {
+            threadgroup const float *srow = s_data + row * REL_IBK + part * REL_ICOLS;
+            #pragma unroll
+            for (int c = 0; c < REL_ICOLS; ++c) {
+                const int col = part * REL_ICOLS + c;
+                const int key = kb + col;
+                valid[c] = tile_all_valid || (row_valid && key < int(p.kv_seq) && key <= position
+                    && (p.window == 0 || key + int(p.window) > position));
+                float bval = 0.0f;
+                if (valid[c] && tile_has_near) {
+                    const int dist = position - key;
+                    if (p.far_zero == 0u || dist < extent) {
+                        if constexpr (R == 16) {
+                            const ulong boff = ulong(min(dist, extent)) * 16;
+                            const uint4 b0 = *(device const uint4 *)(basis_t + boff);
+                            const uint4 b1 = *(device const uint4 *)(basis_t + boff + 8);
+                            const half acc = dot(rq[0], as_type<half4>(b0.xy))
+                                           + dot(rq[1], as_type<half4>(b0.zw))
+                                           + dot(rq[2], as_type<half4>(b1.xy))
+                                           + dot(rq[3], as_type<half4>(b1.zw));
+                            bval = float(acc);
+                        } else {
+                            device const half4 *bc =
+                                (device const half4 *)(basis_t + ulong(min(dist, extent)) * R);
+                            half acc = dot(rq[0], bc[0]);
+                            #pragma unroll
+                            for (int i = 1; i < R / 4; ++i) {
+                                acc += dot(rq[i], bc[i]);
+                            }
+                            bval = float(acc);
+                        }
                     }
-                    bval = float(acc);
                 }
+                values[c] = valid[c] ? (srow[c] + bval) * M_LOG2E_F : IMASKED;
+                block_max = max(block_max, values[c]);
             }
-            values[c] = valid[c] ? s_data[row * IBK + col] + bval : IMASKED;
-            block_max = max(block_max, values[c]);
         }
         for (ushort offset = 1; offset < IPARTS; offset <<= 1) {
             block_max = max(block_max, simd_shuffle_xor(block_max, offset));
         }
         const float new_max = max(row_max, block_max);
-        const float alpha = row_sum > 0.0f ? exp(row_max - new_max) : 0.0f;
+        const float alpha = row_sum > 0.0f ? exp2(row_max - new_max) : 0.0f;
         if (part == 0) {
             row_alpha[row] = alpha;
             if (alpha != 1.0f) {
@@ -427,10 +451,21 @@ kernel void inkling_flash_attention_rel(
             any_rescale[rbuf ^ 1] = 0u;
         }
         float block_sum = 0.0f;
-        for (int c = 0; c < ICOLS; ++c) {
-            const float probability = valid[c] ? exp(values[c] - new_max) : 0.0f;
-            block_sum += probability;
-            p_data[row * IBK + part * ICOLS + c] = half(probability);
+        threadgroup half *prow = p_data + row * REL_IBK + part * REL_ICOLS;
+        if (tile_all_valid) {
+            #pragma unroll
+            for (int c = 0; c < REL_ICOLS; ++c) {
+                const float probability = exp2(values[c] - new_max);
+                block_sum += probability;
+                prow[c] = half(probability);
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < REL_ICOLS; ++c) {
+                const float probability = valid[c] ? exp2(values[c] - new_max) : 0.0f;
+                block_sum += probability;
+                prow[c] = half(probability);
+            }
         }
         for (ushort offset = 1; offset < IPARTS; offset <<= 1) {
             block_sum += simd_shuffle_xor(block_sum, offset);
@@ -456,7 +491,8 @@ kernel void inkling_flash_attention_rel(
         auto o_t = tensor(oh, dextents<int32_t, 2>(D, rows), array<int, 2>({1, o_row_stride}));
         output.store(o_t.slice(0, q_start));
         if (row_valid && part == 0) {
-            row_stats[(first_row + ulong(query)) * p.splits + split] = float2(row_max, row_sum);
+            row_stats[(first_row + ulong(query)) * p.splits + split] =
+                float2(row_sum > 0.0f ? (row_max * M_LN2_F) : IMASKED, row_sum);
         }
         return;
     }
@@ -467,6 +503,10 @@ kernel void inkling_flash_attention_rel(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    auto out_t = tensor(
+        out_gated,
+        dextents<int32_t, 2>(int(p.heads) * D, rows),
+        array<int, 2>({1, int(p.heads) * D}));
     if constexpr (!OUT_F16) {
         for (ushort i = 0; i < output.get_capacity(); ++i) {
             if (output.is_valid_element(i)) {
@@ -480,40 +520,24 @@ kernel void inkling_flash_attention_rel(
                 }
             }
         }
-        auto out_t = tensor(
-            out_gated,
-            dextents<int32_t, 2>(int(p.heads) * D, rows),
-            array<int, 2>({1, int(p.heads) * D}));
         output.store(out_t.slice(int(head) * D, q_start));
     } else {
-        threadgroup half *o_tg = (threadgroup half *)tg_f32;
-        for (int d_half = 0; d_half < D; d_half += 64) {
-            for (ushort i = 0; i < output.get_capacity(); ++i) {
-                if (output.is_valid_element(i)) {
-                    const auto at = output.get_multidimensional_index(i);
-                    const int d = int(at[0]);
-                    if (d >= d_half && d < d_half + 64) {
-                        const int r = int(at[1]);
-                        const int q_idx = q_start + r;
-                        if (q_idx < rows) {
-                            const float g = gate[ulong(q_idx) * p.gate_stride + head * D + d];
-                            o_tg[r * 64 + (d - d_half)] =
-                                half(output[i] * row_alpha[r] / (1.0f + exp(-g)));
-                        }
-                    }
+        auto out_h = pv.template get_destination_cooperative_tensor<decltype(p_t), decltype(v_t), half>();
+        for (ushort i = 0; i < output.get_capacity(); ++i) {
+            if (output.is_valid_element(i)) {
+                const auto at = output.get_multidimensional_index(i);
+                const int r = int(at[1]);
+                const int d = int(at[0]);
+                const int q_idx = q_start + r;
+                if (q_idx < rows) {
+                    const float g = gate[ulong(q_idx) * p.gate_stride + head * D + d];
+                    out_h[i] = half(output[i] * row_alpha[r] / (1.0f + exp(-g)));
+                } else {
+                    out_h[i] = 0.0h;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (row_valid) {
-                device half4 *dst = (device half4 *)(
-                    out_gated + ulong(query) * (p.heads * D) + head * D + d_half);
-                threadgroup const half4 *src = (threadgroup const half4 *)(o_tg + row * 64);
-                for (int v = part; v < 16; v += IPARTS) {
-                    dst[v] = src[v];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        out_h.store(out_t.slice(int(head) * D, q_start));
     }
 }
 
@@ -1032,7 +1056,7 @@ pub(super) fn try_attention_rel_gated(
     } else {
         TARGET_THREADGROUPS
             .div_ceil(tile_groups)
-            .min(visible.div_ceil(QUERY_TILE) / MIN_SPLIT_BLOCKS)
+            .min(visible.div_ceil(64) / MIN_SPLIT_BLOCKS)
             .max(1)
     };
     let params = RelParams {

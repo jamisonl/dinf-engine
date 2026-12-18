@@ -1040,7 +1040,8 @@ impl PreallocatedKvCache {
             .max()
             .unwrap_or(0);
 
-        if !self.must_detach_for_write(self.len) && required <= self.capacity {
+        let min_write_pos = positions.iter().copied().min().unwrap_or(self.len);
+        if !self.must_detach_for_write(min_write_pos) && required <= self.capacity {
             #[cfg(target_os = "macos")]
             if kv_append_metal::try_cast_append_ragged_pair(&self.k, &self.v, k, v, positions)? {
                 self.len = required;
@@ -1682,9 +1683,7 @@ pub(crate) fn commit_speculative_layer_cache(
     discarded_rows: usize,
 ) -> Result<()> {
     match cache {
-        LayerCache::DeepSeek41(_) => {
-            anyhow::bail!("V4.1 speculative commit is unsupported; restore a complete checkpoint")
-        }
+        LayerCache::DeepSeek41(cache) => cache.commit_speculative(committed_row, discarded_rows),
         LayerCache::Attention(cache) => cache.discard_newest(discarded_rows),
         LayerCache::DeepSeek4(_) => {
             anyhow::bail!("V4 speculative rollback requires a full checkpoint")
@@ -1773,6 +1772,28 @@ pub trait ModelArchitecture: Send + Sync {
     /// Whether independent draft blocks can share target matrix operations.
     fn supports_speculative_batch(&self) -> bool {
         false
+    }
+
+    /// Whether this architecture supports zero-weight prompt-lookup / n-gram
+    /// speculative verification via [`Self::forward_speculative_verify`].
+    fn supports_ngram_speculative(&self) -> bool {
+        false
+    }
+
+    /// Verify one contiguous single-sequence token block `[anchor, d_1, ..., d_k]`
+    /// causally, retaining O(1) rollback state so [`commit_speculative_layer_cache`]
+    /// can commit any accepted prefix `1..=tokens.len()`.
+    /// Returns F32 logits shaped `[tokens.len(), vocab_size]`.
+    fn forward_speculative_verify(
+        &self,
+        _tokens: &[u32],
+        _cache: &mut [Option<LayerCache>],
+        _start_pos: usize,
+    ) -> Result<Tensor> {
+        anyhow::bail!(
+            "prompt-lookup speculative verification is unsupported for {}",
+            self.family()
+        )
     }
 
     /// Whether batched decode and speculative verification support lanes with
@@ -2397,6 +2418,10 @@ pub(crate) fn publish_decode_layer_cache_views(
                 dense.k.dim(0)? == caches.len() && dense.v.dim(0)? == caches.len(),
                 "batched preallocated KV cache lane count changed"
             );
+            let protected_end = dense.start.saturating_add(dense.len);
+            dense
+                .state_owner
+                .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
             for (lane, cache) in caches.iter_mut().enumerate() {
                 cache[layer_idx] = Some(LayerCache::Attention(KvCache::PreallocatedF16(
                     PreallocatedKvCache {
@@ -2406,7 +2431,7 @@ pub(crate) fn publish_decode_layer_cache_views(
                         len: dense.len,
                         capacity: dense.capacity,
                         allocation_lanes: dense.allocation_lanes,
-                        state_owner: PreallocatedKvCache::new_owner(),
+                        state_owner: Arc::clone(&dense.state_owner),
                     },
                 )));
             }
@@ -2523,6 +2548,15 @@ pub(crate) fn publish_ragged_decode_layer_cache_views(
         dense.k.dim(0)? == caches.len() && dense.v.dim(0)? == caches.len(),
         "batched ragged KV cache lane count changed"
     );
+    let protected_end = valid_lengths
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(dense.len)
+        .max(dense.start.saturating_add(dense.len));
+    dense
+        .state_owner
+        .fetch_max(protected_end, std::sync::atomic::Ordering::AcqRel);
     for (lane, (cache, valid_len)) in caches.iter_mut().zip(valid_lengths).enumerate() {
         anyhow::ensure!(
             *valid_len <= dense.capacity,
@@ -2536,7 +2570,7 @@ pub(crate) fn publish_ragged_decode_layer_cache_views(
                 len: *valid_len,
                 capacity: dense.capacity,
                 allocation_lanes: dense.allocation_lanes,
-                state_owner: PreallocatedKvCache::new_owner(),
+                state_owner: Arc::clone(&dense.state_owner),
             },
         )));
     }
@@ -3453,17 +3487,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn sdpa_precision_test_device() -> Result<Option<Device>> {
-        match Device::new_metal(0) {
-            Ok(device) => Ok(Some(device)),
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(crate::test_metal_device())
     }
 
     #[cfg(target_os = "macos")]

@@ -885,3 +885,251 @@ fn rms_real_width_f64_and_source_layout_metal() -> Result<()> {
     );
     device.synchronize()
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_v41_fused_kernels_match_reference() -> Result<()> {
+    let Some(device) = crate::test_metal_device() else {
+        return Ok(());
+    };
+    let cpu = Device::Cpu;
+
+    // 1. Q8_0 HC single-row fused prep (`hc_prep_q8`) and multi-row (`hc_split_rows_q8`).
+    let mut fc_q8_bytes = vec![0u8; 24 * 640 * 34];
+    let mut fc_deq = vec![0.0f32; 24 * 20480];
+    for row in 0..24 {
+        for blk in 0..640 {
+            let off = (row * 640 + blk) * 34;
+            let d = half::f16::from_f32((((row * 13 + blk * 7) % 19) as f32 + 1.0) / 1024.0);
+            fc_q8_bytes[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            for j in 0..32 {
+                let q = (((row * 31 + blk * 17 + j * 5) % 25) as i8) - 12;
+                fc_q8_bytes[off + 2 + j] = q as u8;
+                fc_deq[row * 20480 + blk * 32 + j] = d.to_f32() * q as f32;
+            }
+        }
+    }
+    let fc_q8_t = Tensor::from_vec(fc_q8_bytes, 24 * 640 * 34, &device)?;
+    let fc_f32_t = tensor(&fc_deq, [24, 20480], &device)?;
+    let scale_v = [0.85f32, 1.15, 0.92];
+    let base_v: Vec<f32> = (0..24)
+        .map(|i| (i as f32 * 0.13 - 1.2).sin() * 0.4)
+        .collect();
+    let scale_t = tensor(&scale_v, [3], &device)?;
+    let base_t = tensor(&base_v, [24], &device)?;
+
+    let res1: Vec<f32> = (0..20480)
+        .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) / 40.0)
+        .collect();
+    let res1_t = tensor(&res1, [4, 5120], &device)?;
+    let pre_v = [0.2f32, 0.3, 0.15, 0.35];
+    let pre_t = tensor(&pre_v, [4], &device)?;
+    let norm_v: Vec<f32> = (0..5120).map(|i| 0.5 + (i % 17) as f32 * 0.05).collect();
+    let norm_t = tensor(&norm_v, [5120], &device)?;
+
+    let (split_q8, x_q8) = hc_prep_q8(
+        &res1_t, &fc_q8_t, &pre_t, &norm_t, &scale_t, &base_t, RMS_EPS,
+    )?;
+    let split_ref = hc_split(&res1_t, &fc_f32_t, &scale_t, &base_t)?;
+    let x_ref = hc_collapse_rms(&res1_t, &pre_t, &norm_t, RMS_EPS)?;
+    close(
+        &values(&split_q8.packed)?,
+        &values(&split_ref.packed)?,
+        2.0e-5,
+    );
+    close(&values(&x_q8)?, &values(&x_ref)?, 1.0e-5);
+
+    // Multi-row Q8_0 HC split (`rows = 17` spans 3 TGs with a tail TG of 1 row) + vectorized expand (`rows = 12`).
+    for rows in [9usize, 17] {
+        let res_rows_v: Vec<f32> = (0..rows * 20480)
+            .map(|i| (((i * 19 + 7) % 89) as f32 - 44.0) / 37.0)
+            .collect();
+        let res_rows_t = tensor(&res_rows_v, [rows, 4, 5120], &device)?;
+        let got_splits = hc_split_rows_q8(&res_rows_t, &fc_q8_t, &scale_t, &base_t)?;
+        let ref_splits = hc_split_rows(&res_rows_t, &fc_f32_t, &scale_t, &base_t)?;
+        close(&values(&got_splits)?, &values(&ref_splits)?, 2.0e-5);
+
+        let blk_v: Vec<f32> = (0..rows * 5120)
+            .map(|i| (((i * 23 + 3) % 73) as f32 - 36.0) / 30.0)
+            .collect();
+        let blk_t = tensor(&blk_v, [rows, 5120], &device)?;
+        let exp_rows = hc_expand_rows(&blk_t, &res_rows_t, &got_splits)?;
+        for r in [0usize, rows / 2, rows - 1] {
+            let split_r = HcSplit::from_backing(got_splits.get(r)?.contiguous()?)?;
+            let exp_one = hc_expand(
+                &blk_t.get(r)?.contiguous()?,
+                &res_rows_t.get(r)?.contiguous()?,
+                &split_r,
+            )?;
+            assert_eq!(values(&exp_rows.get(r)?.contiguous()?)?, values(&exp_one)?);
+        }
+    }
+
+    // 2. Fused `append_raw_rope_qdq` (empty prev, short prev, full 128-row ring shift).
+    let rope = Rope::for_layer(5)?;
+    let kv_v: Vec<f32> = (0..512)
+        .map(|i| ((i as f32 * 0.07) - 10.0).sin() * 1.7)
+        .collect();
+    let kv_t = tensor(&kv_v, [1, 512], &device)?;
+    let expected_new = quantize_dequantize(
+        &rope.apply(&kv_t, 77, false, false)?,
+        CacheFormat::RawKvFp8E8M0,
+    )?;
+    let appended_empty = append_raw_rope_qdq(None, &kv_t, &rope, 77)?;
+    assert_eq!(values(&appended_empty)?, values(&expected_new)?);
+
+    let prev_v: Vec<f32> = (0..128 * 512)
+        .map(|i| (((i * 13 + 5) % 61) as f32 - 30.0) / 25.0)
+        .collect();
+    let prev_t = tensor(&prev_v, [128, 512], &device)?;
+    let appended_ring = append_raw_rope_qdq(Some(&prev_t), &kv_t, &rope, 77)?;
+    let got_ring = values(&appended_ring)?;
+    assert_eq!(&got_ring[..127 * 512], &prev_v[512..]);
+    assert_eq!(&got_ring[127 * 512..], values(&expected_new)?.as_slice());
+
+    // 3. Fused `rope_qdq_index_q` vs separate `rope.apply` + `quantize_dequantize` (both F32 & BF16 inputs).
+    let iq_v: Vec<f32> = (0..32 * 128)
+        .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) / 31.0)
+        .collect();
+    let iq_t = tensor(&iq_v, [32, 128], &device)?;
+    for iq_in in [&iq_t, &bf16(&iq_t)?] {
+        let got_iq = rope_qdq_index_q(iq_in, &rope, 42)?;
+        let ref_iq = quantize_dequantize(
+            &rope.apply(iq_in, 42, false, false)?,
+            CacheFormat::IndexQkFp4E8M0,
+        )?;
+        assert_eq!(values(&got_iq)?, values(&ref_iq)?);
+    }
+
+    // 4. Direct-page 2-pass Flash-Decoding `decode_heads_direct_rope_bf16` vs CPU reference.
+    let q_v: Vec<f32> = (0..64 * 512)
+        .map(|i| (((i * 41 + 3) % 113) as f32 - 56.0) / 140.0)
+        .collect();
+    let sinks_v: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.08).collect();
+    let raw_v: Vec<f32> = (0..25 * 512)
+        .map(|i| (((i * 29 + 17) % 83) as f32 - 41.0) / 40.0)
+        .collect();
+    let chunk_rows = crate::architectures::deepseek41::cache::CHUNK_ROWS;
+    let page0_v: Vec<f32> = (0..chunk_rows * 512)
+        .map(|i| (((i * 17 + 7) % 79) as f32 - 39.0) / 40.0)
+        .collect();
+    let page1_v: Vec<f32> = (0..30 * 512)
+        .map(|i| (((i * 23 + 11) % 71) as f32 - 35.0) / 40.0)
+        .collect();
+    let sel_ids: Vec<f32> = [0u32, 5, 19, 127, 255, 256, 260, 285]
+        .iter()
+        .map(|&x| x as f32)
+        .collect();
+    let q_dev = tensor(&q_v, [64, 512], &device)?;
+    let raw_dev = tensor(&raw_v, [25, 512], &device)?;
+    let sinks_dev = tensor(&sinks_v, [64], &device)?;
+    let page0_dev = tensor(&page0_v, [chunk_rows, 512], &device)?;
+    let page1_dev = tensor(&page1_v, [30, 512], &device)?;
+    let ids_dev = tensor(&sel_ids, [sel_ids.len()], &device)?;
+    let visible = chunk_rows + 30;
+    let got_heads = decode_heads_direct_rope_bf16(
+        &q_dev,
+        &raw_dev,
+        Some(&ids_dev),
+        &[page0_dev, page1_dev],
+        visible,
+        &sinks_dev,
+        &rope,
+        310,
+    )?;
+    // Build CPU concatenated KV [raw; selected compressed] and compute CPU heads + inverse RoPE.
+    let mut kv_all = raw_v.clone();
+    for &id_f in &sel_ids {
+        let idx = id_f as usize;
+        if idx < chunk_rows {
+            kv_all.extend_from_slice(&page0_v[idx * 512..(idx + 1) * 512]);
+        } else {
+            let j = idx - chunk_rows;
+            kv_all.extend_from_slice(&page1_v[j * 512..(j + 1) * 512]);
+        }
+    }
+    let n_kv = 25 + sel_ids.len();
+    let q_rot_v = values(&rope.apply(&tensor(&q_v, [64, 512], &cpu)?, 310, false, false)?)?;
+    let scale_attn = (1.0 / 512.0f64.sqrt()) as f32;
+    let mut ref_heads = vec![0.0f32; 64 * 512];
+    for h in 0..64 {
+        let mut scores = Vec::with_capacity(n_kv);
+        let mut mx = sinks_v[h];
+        for k in 0..n_kv {
+            let mut dot = 0.0f32;
+            for d in 0..512 {
+                dot += q_rot_v[h * 512 + d] * kv_all[k * 512 + d];
+            }
+            let s = dot * scale_attn;
+            mx = mx.max(s);
+            scores.push(s);
+        }
+        let mut denom = (sinks_v[h] - mx).exp();
+        let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+        denom += exps.iter().sum::<f32>();
+        for (k, &e) in exps.iter().enumerate() {
+            for d in 0..512 {
+                ref_heads[h * 512 + d] += e * kv_all[k * 512 + d];
+            }
+        }
+        for d in 0..512 {
+            ref_heads[h * 512 + d] = bf16_scalar(ref_heads[h * 512 + d] / denom);
+        }
+    }
+    let ref_heads_t = rope.apply(&tensor(&ref_heads, [64, 512], &cpu)?, 310, true, true)?;
+    let got_h_v = values(&got_heads)?;
+    let ref_h_v = values(&ref_heads_t)?;
+    for (i, (&a, &b)) in got_h_v.iter().zip(&ref_h_v).enumerate() {
+        assert!(
+            (a - b).abs() <= b.abs() * (1.0 / 64.0) + 1.0e-3,
+            "decode_heads_direct elem {i}: got={a} ref={b}"
+        );
+    }
+
+    // 5. Vectorized `engram_add_weighted` (256-thr float4) & `rms_norm_pair` (float4).
+    let eng_kv_v: Vec<f32> = (0..5 * 5120)
+        .map(|i| (((i * 17 + 9) % 73) as f32 - 36.0) / 30.0)
+        .collect();
+    let eng_w_v: Vec<f32> = (0..4 * 5120)
+        .map(|i| 0.4 + (i % 19) as f32 * 0.03)
+        .collect();
+    let eng_got = engram_add_weighted(
+        &res1_t,
+        &tensor(&eng_kv_v, [5, 5120], &device)?,
+        &tensor(&eng_w_v, [4, 5120], &device)?,
+        RMS_EPS,
+    )?;
+    let eng_ref = engram_add_weighted(
+        &tensor(&res1, [4, 5120], &cpu)?,
+        &tensor(&eng_kv_v, [5, 5120], &cpu)?,
+        &tensor(&eng_w_v, [4, 5120], &cpu)?,
+        RMS_EPS,
+    )?;
+    close(&values(&eng_got)?, &values(&eng_ref)?, 1.0e-2);
+
+    let pair_in_v: Vec<f32> = (0..2048)
+        .map(|i| (((i * 23 + 5) % 89) as f32 - 44.0) / 29.0)
+        .collect();
+    let w_a_v: Vec<f32> = (0..1536).map(|i| 0.6 + (i % 13) as f32 * 0.04).collect();
+    let w_b_v: Vec<f32> = (0..512).map(|i| 0.7 + (i % 11) as f32 * 0.05).collect();
+    let (pa_got, pb_got) = rms_norm_pair(
+        &tensor(&pair_in_v, [1, 2048], &device)?,
+        &tensor(&w_a_v, [1536], &device)?,
+        &tensor(&w_b_v, [512], &device)?,
+        RMS_EPS,
+    )?;
+    let pa_ref = rms_norm(
+        &tensor(&pair_in_v[..1536], [1, 1536], &cpu)?,
+        &tensor(&w_a_v, [1536], &cpu)?,
+        RMS_EPS,
+    )?;
+    let pb_ref = rms_norm(
+        &tensor(&pair_in_v[1536..], [1, 512], &cpu)?,
+        &tensor(&w_b_v, [512], &cpu)?,
+        RMS_EPS,
+    )?;
+    close(&values(&pa_got)?, &values(&pa_ref)?, 1.0e-3);
+    close(&values(&pb_got)?, &values(&pb_ref)?, 1.0e-3);
+
+    device.synchronize()
+}

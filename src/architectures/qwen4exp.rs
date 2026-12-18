@@ -5560,13 +5560,19 @@ impl IndexedExperts {
     fn forward(&self, x: &Tensor, expert_ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = x.dims2()?;
         let (_, top_k) = expert_ids.dims2()?;
-        // The CUDA grouped kernels sort at most 8192 routes per launch on the device.
+        // The CUDA grouped kernels sort at most 8192 routes per launch on the device;
+        // Metal's compact fallback uses 8192 + batch * 4 bytes of threadgroup memory
+        // (max 32 KiB -> batch <= 6144).
         let max_route_rows = if x.device().is_cuda() {
             Self::MAX_ROUTE_ROWS.min(8192)
         } else {
             Self::MAX_ROUTE_ROWS
         };
-        let chunk_tokens = (max_route_rows / top_k).max(1);
+        let chunk_tokens = if x.device().is_metal() {
+            (max_route_rows / top_k.max(1)).clamp(1, 6144)
+        } else {
+            (max_route_rows / top_k.max(1)).max(1)
+        };
         #[cfg(feature = "cuda")]
         struct ClearCudaPromptCachesOnDrop(bool);
         #[cfg(feature = "cuda")]
@@ -5604,12 +5610,17 @@ impl IndexedExperts {
             #[cfg(target_os = "macos")]
             if let Some(plan) = plan.as_ref() {
                 super::profiling::mark_region(x.device(), "q4.moe.plan");
-                let activated = match self
-                    .gate_proj
-                    .forward_gate_up_silu_f16_with_metal_route_plan(&self.up_proj, &input, plan)?
-                {
-                    Some(act) => act,
-                    None => match self.gate_proj.forward_gate_up_silu_with_metal_route_plan(
+                let activated = if self.down_proj.accepts_metal_f16_input(x.device())
+                    && let Some(act) = self
+                        .gate_proj
+                        .forward_gate_up_silu_f16_with_metal_route_plan(
+                            &self.up_proj,
+                            &input,
+                            plan,
+                        )? {
+                    act
+                } else {
+                    match self.gate_proj.forward_gate_up_silu_with_metal_route_plan(
                         &self.up_proj,
                         &input,
                         plan,
@@ -5621,7 +5632,7 @@ impl IndexedExperts {
                             let up = self.up_proj.forward_with_metal_route_plan(&input, plan)?;
                             silu_mul(&gate, &up)?
                         }
-                    },
+                    }
                 };
                 super::profiling::mark_region(x.device(), "q4.moe.gate_up");
                 let down = self
@@ -7536,7 +7547,13 @@ impl Qwen4ExpStage {
                         );
                         t
                     }
-                    None => vec![self.ple_fallback_token; seq_len],
+                    None => {
+                        anyhow::ensure!(
+                            !self.layers.iter().any(|layer| layer.ple.is_some()),
+                            "Qwen4 with PLE layers requires explicit token IDs on StageInput::Activations"
+                        );
+                        vec![self.ple_fallback_token; seq_len]
+                    }
                 };
                 (emb.to_dtype(DType::F32)?, positions, row_tokens)
             }
@@ -7545,354 +7562,411 @@ impl Qwen4ExpStage {
         let axis_positions = resolve_axis_positions(start_pos, seq_len, positions.as_ref())?;
         let (rope_cos, rope_sin) = self.rope.cos_sin_for_axes(&axis_positions, &self.device)?;
 
-        // Extract or initialize model-wide cache in slot 0.
+        for &id in layer_ids {
+            anyhow::ensure!(
+                id < self.layers.len() || id == self.num_layers || id == self.num_layers + 1,
+                "Qwen4 failed to capture feature {id}"
+            );
+        }
+
+        // Validate model-wide cache in slot 0 BEFORE taking it so preflight
+        // errors never disturb the caller's live cache.
+        match cache[0].as_ref() {
+            Some(LayerCache::Qwen4(c)) => {
+                anyhow::ensure!(
+                    c.position == start_pos,
+                    "Qwen4 cache position {} != requested start_pos {start_pos}",
+                    c.position
+                );
+                anyhow::ensure!(
+                    c.layers.len() == self.layers.len() && c.ple_states.len() == self.layers.len(),
+                    "Qwen4 cache layer count ({}, {}) != stage layer count {}",
+                    c.layers.len(),
+                    c.ple_states.len(),
+                    self.layers.len()
+                );
+            }
+            None => {
+                anyhow::ensure!(
+                    start_pos == 0,
+                    "Qwen4 cache position 0 != requested start_pos {start_pos}"
+                );
+            }
+            Some(_) => anyhow::bail!("Qwen4 cache slot 0 holds another architecture's cache"),
+        }
+
+        let keep_speculative_snapshots = all_logits && seq_len > 1;
+        // Take the live cache so DeltaNet Metal ping-pong scratch buffers stay
+        // attached across passes. For multi-token / speculative passes (where
+        // DeltaNet never mutates in-place anyway), hold a shallow COW rollback
+        // checkpoint so any layer or head error restores `cache[0]` untouched.
+        let had_cache = cache[0].is_some();
         let mut q4_cache = match cache[0].take() {
             Some(LayerCache::Qwen4(c)) => c,
             None => Box::new(Qwen4Cache::new(&self.layers)),
-            Some(_) => anyhow::bail!("Qwen4 cache slot 0 holds another architecture's cache"),
+            Some(_) => unreachable!("validated above"),
         };
-        anyhow::ensure!(
-            q4_cache.position == start_pos,
-            "Qwen4 cache position {} != requested start_pos {start_pos}",
-            q4_cache.position
-        );
-        anyhow::ensure!(
-            q4_cache.layers.len() == self.layers.len()
-                && q4_cache.ple_states.len() == self.layers.len(),
-            "Qwen4 cache layer count ({}, {}) != stage layer count {}",
-            q4_cache.layers.len(),
-            q4_cache.ple_states.len(),
-            self.layers.len()
-        );
-
-        let keep_speculative_snapshots = all_logits && seq_len > 1;
-
-        let pool_rope = if seq_len == 1
-            && !keep_speculative_snapshots
-            && self.device.is_cuda()
-            && self.kpool > 0
-            && (start_pos + 1).is_multiple_of(self.kpool)
-        {
-            let pool_idx = start_pos / self.kpool;
-            let first_pos = q4_cache
-                .layers
-                .iter()
-                .find_map(|l| match l {
-                    Qwen4LayerCache::Qsa(Some(c)) => c.idx_pos.get(pool_idx * self.kpool),
-                    _ => None,
-                })
-                .unwrap_or(axis_positions[0]);
-            Some(self.rope.cos_sin_for_axes(&[first_pos], &self.device)?)
-        } else {
-            None
-        };
-
-        if seq_len == 1 {
-            // Segment 0 uploads `pool_rope` only on pool-completion steps, and
-            // QSA layers switch from dense to sparse past the dense budget.
-            let kpool = self.kpool.max(1);
-            let sparse =
-                self.indexer_top_k > 0 && (start_pos + 1) / kpool > self.indexer_top_k / kpool;
-            let pool_step = usize::from((start_pos + 1).is_multiple_of(kpool));
-            crate::decode_step_variant(pool_step + if sparse { 2 } else { 0 });
-        }
-
-        // Initialize HC residual streams: repeat inp_embd across `hc_count` streams -> [T, hc, hidden].
-        let mut res_hc = inp_embd
-            .unsqueeze(1)?
-            .broadcast_as((seq_len, self.hc_count, self.hidden_dim))?
-            .contiguous()?;
-        super::profiling::mark_region(&self.device, "q4.embed");
-        if let Some(t0) = t_embed_start {
-            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-            profile_record(|p| {
-                p.calls += 1;
-                p.tokens += seq_len as u64;
-                p.embed_ns += dt;
-            });
-        }
-
-        let mut captures: Vec<Option<Tensor>> = vec![None; layer_ids.len()];
-        let record_capture = |id: usize, tensor: &Tensor, out: &mut [Option<Tensor>]| {
-            for (slot, &wanted) in out.iter_mut().zip(layer_ids) {
-                if wanted == id {
-                    *slot = Some(tensor.clone());
-                }
-            }
-        };
-        // Feature `num_layers + 1` captures the raw input embeddings `inpL` for MTP.
-        if layer_ids.contains(&(self.num_layers + 1)) {
-            record_capture(self.num_layers + 1, &inp_embd, &mut captures);
-        }
-
-        // Cached normalization state carried from the previous block's post-combine.
-        let mut pre_normed_attn: Option<HcPreState> = None;
-        let last_layer = self.layers.len().saturating_sub(1);
-        for (il, layer) in self.layers.iter().enumerate() {
-            if seq_len == 1 {
-                crate::decode_layer_boundary(il);
-            }
-            if layer_ids.contains(&il) {
-                // DFlash2 reads `[T, hidden]` layer inputs as mean across HC streams.
-                let mean = res_hc.mean(1)?;
-                record_capture(il, &mean, &mut captures);
-            }
-
-            if let Some(ple) = &layer.ple {
-                pre_normed_attn = None;
-                let t0 = prof.then(|| sync_now(&self.device));
-                let ple_state = q4_cache.ple_states[il]
-                    .as_mut()
-                    .with_context(|| format!("missing Qwen4 PLE cache slot for layer {il}"))?;
-                let (updated, rb) = ple.forward(
-                    &res_hc,
-                    &ple_tokens,
-                    &mut ple_state.prev_tokens,
-                    &mut ple_state.conv_state,
-                    &mut ple_state.conv_owner,
-                    &mut ple_state.retired,
-                    keep_speculative_snapshots,
-                )?;
-                res_hc = updated;
-                ple_state.rollback = rb;
-                super::profiling::mark_region(&self.device, "q4.ple");
-                if let Some(t0) = t0 {
-                    let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-                    profile_record(|p| p.ple_ns += dt);
-                }
-            }
-
-            let t0 = prof.then(|| sync_now(&self.device));
-            let (attn_in, attn_inject) = match pre_normed_attn.take() {
-                Some(HcPreState::Normed(xn, half)) => {
-                    layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
-                }
-                #[cfg(target_os = "macos")]
-                Some(HcPreState::PartSq(psq)) => {
-                    match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
-                        Some(out) => out,
-                        None => layer.hc_attn.forward(&res_hc)?,
+        let rollback: Option<Box<Qwen4Cache>> =
+            if (keep_speculative_snapshots || seq_len > 1) && had_cache {
+                match q4_cache.checkpoint() {
+                    Ok(cp) => Some(Box::new(cp)),
+                    Err(err) => {
+                        cache[0] = Some(LayerCache::Qwen4(q4_cache));
+                        return Err(err);
                     }
                 }
-                None => layer.hc_attn.forward(&res_hc)?,
+            } else {
+                None
             };
-            let attn_inject = attn_inject.context("missing HC attention inject weights")?;
-            super::profiling::mark_region(&self.device, "q4.hc_attn");
-            let t1 = prof.then(|| sync_now(&self.device));
-            let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
-            #[cfg(target_os = "macos")]
-            let attn_hc_target = Some(HcCombineTarget {
-                residual: &res_hc,
-                inject: &attn_inject,
-                want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(seq_len),
-            });
-            let attn_out = match (&layer.mixer, &mut q4_cache.layers[il]) {
-                (TokenMixer::DeltaNet(dn), Qwen4LayerCache::DeltaNet(dn_cache)) => {
-                    let out = dn.forward_hc(
-                        &attn_in,
-                        dn_cache,
-                        keep_speculative_snapshots,
-                        #[cfg(target_os = "macos")]
-                        attn_hc_target,
-                    )?;
-                    super::profiling::mark_region(&self.device, "q4.deltanet");
-                    out
-                }
-                (TokenMixer::Qsa(qsa), Qwen4LayerCache::Qsa(qsa_cache)) => {
-                    let out = qsa.forward_hc(
-                        &attn_in,
-                        qsa_cache,
-                        &axis_positions,
-                        Some((&rope_cos, &rope_sin)),
-                        pool_rope.as_ref().map(|(c, s)| (c, s)),
-                        keep_speculative_snapshots,
-                        #[cfg(target_os = "macos")]
-                        attn_hc_target,
-                    )?;
-                    super::profiling::mark_region(&self.device, "q4.qsa");
-                    out
-                }
-                _ => anyhow::bail!("Qwen4 layer {il} cache kind mismatch"),
-            };
-            let t2 = prof.then(|| sync_now(&self.device));
-            let ffn_pre = match attn_out {
-                BlockOrHcOut::Dense(attn_out) => {
-                    let (new_res, ffn_xn, ffn_half) =
-                        hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
-                    res_hc = new_res;
-                    super::profiling::mark_region(&self.device, "q4.hc_acomb");
-                    Some(HcPreState::Normed(ffn_xn, ffn_half))
-                }
-                #[cfg(target_os = "macos")]
-                BlockOrHcOut::Combined(new_res, opt_psq) => {
-                    res_hc = new_res;
-                    opt_psq.map(HcPreState::PartSq)
-                }
-            };
-            let t3 = prof.then(|| sync_now(&self.device));
 
-            let (ffn_in, ffn_inject) = match ffn_pre {
-                Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
-                    .hc_ffn
-                    .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
-                #[cfg(target_os = "macos")]
-                Some(HcPreState::PartSq(psq)) => {
-                    match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
-                        Some(out) => out,
-                        None => layer.hc_ffn.forward(&res_hc)?,
-                    }
-                }
-                None => layer.hc_ffn.forward(&res_hc)?,
-            };
-            let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
-            super::profiling::mark_region(&self.device, "q4.hc_ffn");
-            let t4 = prof.then(|| sync_now(&self.device));
-            #[cfg(target_os = "macos")]
-            let ffn_hc_target = {
-                let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
-                    self.layers[il + 1].hc_attn.can_fuse_from_part_sq(seq_len)
-                } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
-                    self.hc_head.can_fuse_from_part_sq(seq_len)
-                } else {
-                    false
-                };
-                Some(HcCombineTarget {
-                    residual: &res_hc,
-                    inject: &ffn_inject,
-                    want_part_sq,
-                })
-            };
-            let ffn_out = layer.ffn.forward_for_hc_combine(
-                &ffn_in,
-                #[cfg(target_os = "macos")]
-                ffn_hc_target,
-            )?;
-            super::profiling::mark_region(&self.device, "q4.moe");
-            let t5 = prof.then(|| sync_now(&self.device));
-            match ffn_out {
-                BlockOrHcOut::Dense(ffn_out) => {
-                    if il < last_layer && self.layers[il + 1].ple.is_none() {
-                        let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
-                            &res_hc,
-                            &ffn_out,
-                            &ffn_inject,
-                            &self.layers[il + 1].hc_attn,
-                        )?;
-                        res_hc = next_res;
-                        pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
-                    } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
-                        let (next_res, head_xn) =
-                            hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
-                        res_hc = next_res;
-                        pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
-                    } else {
-                        res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
-                    }
-                    super::profiling::mark_region(&self.device, "q4.hc_fcomb");
-                }
-                #[cfg(target_os = "macos")]
-                BlockOrHcOut::Combined(next_res, opt_psq) => {
-                    res_hc = next_res;
-                    pre_normed_attn = opt_psq.map(HcPreState::PartSq);
-                }
-            }
-            if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
-                (t0, t1, t2, t3, t4, t5)
+        let run_result: Result<(StageOutput, Vec<Tensor>)> = (|| {
+            let pool_rope = if seq_len == 1
+                && !keep_speculative_snapshots
+                && self.device.is_cuda()
+                && self.kpool > 0
+                && (start_pos + 1).is_multiple_of(self.kpool)
             {
-                let t6 = sync_now(&self.device);
+                let pool_idx = start_pos / self.kpool;
+                let first_pos = q4_cache
+                    .layers
+                    .iter()
+                    .find_map(|l| match l {
+                        Qwen4LayerCache::Qsa(Some(c)) => c.idx_pos.get(pool_idx * self.kpool),
+                        _ => None,
+                    })
+                    .unwrap_or(axis_positions[0]);
+                Some(self.rope.cos_sin_for_axes(&[first_pos], &self.device)?)
+            } else {
+                None
+            };
+
+            if seq_len == 1 {
+                // Segment 0 uploads `pool_rope` only on pool-completion steps, and
+                // QSA layers switch from dense to sparse past the dense budget.
+                let kpool = self.kpool.max(1);
+                let sparse =
+                    self.indexer_top_k > 0 && (start_pos + 1) / kpool > self.indexer_top_k / kpool;
+                let pool_step = usize::from((start_pos + 1).is_multiple_of(kpool));
+                crate::decode_step_variant(pool_step + if sparse { 2 } else { 0 });
+            }
+
+            // Initialize HC residual streams: repeat inp_embd across `hc_count` streams -> [T, hc, hidden].
+            let mut res_hc = inp_embd
+                .unsqueeze(1)?
+                .broadcast_as((seq_len, self.hc_count, self.hidden_dim))?
+                .contiguous()?;
+            super::profiling::mark_region(&self.device, "q4.embed");
+            if let Some(t0) = t_embed_start {
+                let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
                 profile_record(|p| {
-                    p.hc_attn_ns += t1.duration_since(t0).as_nanos() as u64;
-                    if is_dn {
-                        p.deltanet_ns += t2.duration_since(t1).as_nanos() as u64;
-                    } else {
-                        p.qsa_ns += t2.duration_since(t1).as_nanos() as u64;
-                    }
-                    p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
-                    p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
-                    if !self.device.is_metal() {
-                        // Metal times routing, experts and the shared expert inside the FFN.
-                        p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
-                    }
-                    p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
+                    p.calls += 1;
+                    p.tokens += seq_len as u64;
+                    p.embed_ns += dt;
                 });
             }
-        }
 
-        q4_cache.position += seq_len;
-        cache[0] = Some(LayerCache::Qwen4(q4_cache));
+            let mut captures: Vec<Option<Tensor>> = vec![None; layer_ids.len()];
+            let record_capture = |id: usize, tensor: &Tensor, out: &mut [Option<Tensor>]| {
+                for (slot, &wanted) in out.iter_mut().zip(layer_ids) {
+                    if wanted == id {
+                        *slot = Some(tensor.clone());
+                    }
+                }
+            };
+            // Feature `num_layers + 1` captures the raw input embeddings `inpL` for MTP.
+            if layer_ids.contains(&(self.num_layers + 1)) {
+                record_capture(self.num_layers + 1, &inp_embd, &mut captures);
+            }
 
-        // Feature `num_layers` captures the wide trunk residual `[T, hc * hidden]` for MTP.
-        if layer_ids.contains(&self.num_layers) {
-            let flat_hc = res_hc.reshape((seq_len, self.hc_count * self.hidden_dim))?;
-            record_capture(self.num_layers, &flat_hc, &mut captures);
-        }
+            // Cached normalization state carried from the previous block's post-combine.
+            let mut pre_normed_attn: Option<HcPreState> = None;
+            let last_layer = self.layers.len().saturating_sub(1);
+            for (il, layer) in self.layers.iter().enumerate() {
+                if seq_len == 1 {
+                    crate::decode_layer_boundary(il);
+                }
+                if layer_ids.contains(&il) {
+                    // DFlash2 reads `[T, hidden]` layer inputs as mean across HC streams.
+                    let mean = res_hc.mean(1)?;
+                    record_capture(il, &mean, &mut captures);
+                }
 
-        let captured = captures
-            .into_iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                slot.with_context(|| format!("Qwen4 failed to capture feature {}", layer_ids[i]))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                if let Some(ple) = &layer.ple {
+                    pre_normed_attn = None;
+                    let t0 = prof.then(|| sync_now(&self.device));
+                    let ple_state = q4_cache.ple_states[il]
+                        .as_mut()
+                        .with_context(|| format!("missing Qwen4 PLE cache slot for layer {il}"))?;
+                    let (updated, rb) = ple.forward(
+                        &res_hc,
+                        &ple_tokens,
+                        &mut ple_state.prev_tokens,
+                        &mut ple_state.conv_state,
+                        &mut ple_state.conv_owner,
+                        &mut ple_state.retired,
+                        keep_speculative_snapshots,
+                    )?;
+                    res_hc = updated;
+                    ple_state.rollback = rb;
+                    super::profiling::mark_region(&self.device, "q4.ple");
+                    if let Some(t0) = t0 {
+                        let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+                        profile_record(|p| p.ple_ns += dt);
+                    }
+                }
 
-        if cache_only {
-            let dummy = Tensor::zeros((1, self.vocab_size), DType::F32, &self.device)?;
-            return Ok((StageOutput::Logits(dummy), captured));
-        }
+                let t0 = prof.then(|| sync_now(&self.device));
+                let (attn_in, attn_inject) = match pre_normed_attn.take() {
+                    Some(HcPreState::Normed(xn, half)) => {
+                        layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
+                    }
+                    #[cfg(target_os = "macos")]
+                    Some(HcPreState::PartSq(psq)) => {
+                        match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
+                            Some(out) => out,
+                            None => layer.hc_attn.forward(&res_hc)?,
+                        }
+                    }
+                    None => layer.hc_attn.forward(&res_hc)?,
+                };
+                let attn_inject = attn_inject.context("missing HC attention inject weights")?;
+                super::profiling::mark_region(&self.device, "q4.hc_attn");
+                let t1 = prof.then(|| sync_now(&self.device));
+                let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
+                #[cfg(target_os = "macos")]
+                let attn_hc_target = Some(HcCombineTarget {
+                    residual: &res_hc,
+                    inject: &attn_inject,
+                    want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(seq_len),
+                });
+                let attn_out = match (&layer.mixer, &mut q4_cache.layers[il]) {
+                    (TokenMixer::DeltaNet(dn), Qwen4LayerCache::DeltaNet(dn_cache)) => {
+                        let out = dn.forward_hc(
+                            &attn_in,
+                            dn_cache,
+                            keep_speculative_snapshots,
+                            #[cfg(target_os = "macos")]
+                            attn_hc_target,
+                        )?;
+                        super::profiling::mark_region(&self.device, "q4.deltanet");
+                        out
+                    }
+                    (TokenMixer::Qsa(qsa), Qwen4LayerCache::Qsa(qsa_cache)) => {
+                        let out = qsa.forward_hc(
+                            &attn_in,
+                            qsa_cache,
+                            &axis_positions,
+                            Some((&rope_cos, &rope_sin)),
+                            pool_rope.as_ref().map(|(c, s)| (c, s)),
+                            keep_speculative_snapshots,
+                            #[cfg(target_os = "macos")]
+                            attn_hc_target,
+                        )?;
+                        super::profiling::mark_region(&self.device, "q4.qsa");
+                        out
+                    }
+                    _ => anyhow::bail!("Qwen4 layer {il} cache kind mismatch"),
+                };
+                let t2 = prof.then(|| sync_now(&self.device));
+                let ffn_pre = match attn_out {
+                    BlockOrHcOut::Dense(attn_out) => {
+                        let (new_res, ffn_xn, ffn_half) = hc_combine_and_norm_half(
+                            &res_hc,
+                            &attn_out,
+                            &attn_inject,
+                            &layer.hc_ffn,
+                        )?;
+                        res_hc = new_res;
+                        super::profiling::mark_region(&self.device, "q4.hc_acomb");
+                        Some(HcPreState::Normed(ffn_xn, ffn_half))
+                    }
+                    #[cfg(target_os = "macos")]
+                    BlockOrHcOut::Combined(new_res, opt_psq) => {
+                        res_hc = new_res;
+                        opt_psq.map(HcPreState::PartSq)
+                    }
+                };
+                let t3 = prof.then(|| sync_now(&self.device));
 
-        let t_head = prof.then(|| sync_now(&self.device));
-        let (head_mixed, _) = match pre_normed_attn.take() {
-            Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
-            #[cfg(target_os = "macos")]
-            Some(HcPreState::PartSq(psq)) => {
-                match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
-                    Some(out) => out,
-                    None => self.hc_head.forward(&res_hc)?,
+                let (ffn_in, ffn_inject) = match ffn_pre {
+                    Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
+                        .hc_ffn
+                        .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
+                    #[cfg(target_os = "macos")]
+                    Some(HcPreState::PartSq(psq)) => {
+                        match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
+                            Some(out) => out,
+                            None => layer.hc_ffn.forward(&res_hc)?,
+                        }
+                    }
+                    None => layer.hc_ffn.forward(&res_hc)?,
+                };
+                let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
+                super::profiling::mark_region(&self.device, "q4.hc_ffn");
+                let t4 = prof.then(|| sync_now(&self.device));
+                #[cfg(target_os = "macos")]
+                let ffn_hc_target = {
+                    let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
+                        self.layers[il + 1].hc_attn.can_fuse_from_part_sq(seq_len)
+                    } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
+                        self.hc_head.can_fuse_from_part_sq(seq_len)
+                    } else {
+                        false
+                    };
+                    Some(HcCombineTarget {
+                        residual: &res_hc,
+                        inject: &ffn_inject,
+                        want_part_sq,
+                    })
+                };
+                let ffn_out = layer.ffn.forward_for_hc_combine(
+                    &ffn_in,
+                    #[cfg(target_os = "macos")]
+                    ffn_hc_target,
+                )?;
+                super::profiling::mark_region(&self.device, "q4.moe");
+                let t5 = prof.then(|| sync_now(&self.device));
+                match ffn_out {
+                    BlockOrHcOut::Dense(ffn_out) => {
+                        if il < last_layer && self.layers[il + 1].ple.is_none() {
+                            let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
+                                &res_hc,
+                                &ffn_out,
+                                &ffn_inject,
+                                &self.layers[il + 1].hc_attn,
+                            )?;
+                            res_hc = next_res;
+                            pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
+                        } else if il == last_layer && !cache_only && (all_logits || seq_len == 1) {
+                            let (next_res, head_xn) =
+                                hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
+                            res_hc = next_res;
+                            pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
+                        } else {
+                            res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
+                        }
+                        super::profiling::mark_region(&self.device, "q4.hc_fcomb");
+                    }
+                    #[cfg(target_os = "macos")]
+                    BlockOrHcOut::Combined(next_res, opt_psq) => {
+                        res_hc = next_res;
+                        pre_normed_attn = opt_psq.map(HcPreState::PartSq);
+                    }
+                }
+                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
+                    (t0, t1, t2, t3, t4, t5)
+                {
+                    let t6 = sync_now(&self.device);
+                    profile_record(|p| {
+                        p.hc_attn_ns += t1.duration_since(t0).as_nanos() as u64;
+                        if is_dn {
+                            p.deltanet_ns += t2.duration_since(t1).as_nanos() as u64;
+                        } else {
+                            p.qsa_ns += t2.duration_since(t1).as_nanos() as u64;
+                        }
+                        p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
+                        p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
+                        if !self.device.is_metal() {
+                            // Metal times routing, experts and the shared expert inside the FFN.
+                            p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
+                        }
+                        p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
+                    });
                 }
             }
-            None => {
-                let head_res = if all_logits || seq_len == 1 {
-                    res_hc
-                } else {
-                    res_hc.narrow(0, seq_len - 1, 1)?.contiguous()?
-                };
-                self.hc_head.forward(&head_res)?
+
+            // Feature `num_layers` captures the wide trunk residual `[T, hc * hidden]` for MTP.
+            if layer_ids.contains(&self.num_layers) {
+                let flat_hc = res_hc.reshape((seq_len, self.hc_count * self.hidden_dim))?;
+                record_capture(self.num_layers, &flat_hc, &mut captures);
             }
-        };
-        let logits = {
-            #[cfg(target_os = "macos")]
-            if self.device.is_metal() && head_mixed.rank() == 2 {
-                let rows = head_mixed.dim(0)?;
-                if (1..=8).contains(&rows)
-                    && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
-                {
-                    super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
-                } else if rows == 2 {
-                    self.lm_head
-                        .forward(&head_mixed.unsqueeze(0)?)?
-                        .squeeze(0)?
+
+            let captured = captures
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    slot.with_context(|| {
+                        format!("Qwen4 failed to capture feature {}", layer_ids[i])
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            if cache_only {
+                let dummy = Tensor::zeros((1, self.vocab_size), DType::F32, &self.device)?;
+                return Ok((StageOutput::Logits(dummy), captured));
+            }
+
+            let t_head = prof.then(|| sync_now(&self.device));
+            let (head_mixed, _) = match pre_normed_attn.take() {
+                Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => self.hc_head.forward(&res_hc)?,
+                    }
+                }
+                None => {
+                    let head_res = if all_logits || seq_len == 1 {
+                        res_hc
+                    } else {
+                        res_hc.narrow(0, seq_len - 1, 1)?.contiguous()?
+                    };
+                    self.hc_head.forward(&head_res)?
+                }
+            };
+            let logits = {
+                #[cfg(target_os = "macos")]
+                if self.device.is_metal() && head_mixed.rank() == 2 {
+                    let rows = head_mixed.dim(0)?;
+                    if (1..=8).contains(&rows)
+                        && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
+                    {
+                        super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
+                    } else if rows == 2 {
+                        self.lm_head
+                            .forward(&head_mixed.unsqueeze(0)?)?
+                            .squeeze(0)?
+                    } else {
+                        self.lm_head.forward(&head_mixed)?
+                    }
                 } else {
                     self.lm_head.forward(&head_mixed)?
                 }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.lm_head.forward(&head_mixed)?
+                }
+            };
+            super::profiling::mark_region(&self.device, "q4.head_lm");
+            if let Some(t0) = t_head {
+                let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+                profile_record(|p| p.head_lm_ns += dt);
+            }
+            let logits = if all_logits {
+                logits // [seq_len, vocab_size]
             } else {
-                self.lm_head.forward(&head_mixed)?
+                logits.squeeze(0)? // [vocab_size]
+            };
+            Ok((StageOutput::Logits(logits), captured))
+        })();
+
+        match run_result {
+            Ok(out) => {
+                // Drop rollback before publishing so DeltaNet's `initial_owner`
+                // drops back to refcount 1 before `commit_speculative()`.
+                drop(rollback);
+                q4_cache.position += seq_len;
+                cache[0] = Some(LayerCache::Qwen4(q4_cache));
+                Ok(out)
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                self.lm_head.forward(&head_mixed)?
+            Err(err) => {
+                if let Some(cp) = rollback {
+                    cache[0] = Some(LayerCache::Qwen4(cp));
+                }
+                Err(err)
             }
-        };
-        super::profiling::mark_region(&self.device, "q4.head_lm");
-        if let Some(t0) = t_head {
-            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-            profile_record(|p| p.head_lm_ns += dt);
         }
-        let logits = if all_logits {
-            logits // [seq_len, vocab_size]
-        } else {
-            logits.squeeze(0)? // [vocab_size]
-        };
-        Ok((StageOutput::Logits(logits), captured))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7989,6 +8063,17 @@ impl Qwen4ExpStage {
             .rope
             .cos_sin_for_axes(&all_axis_positions, &self.device)?;
 
+        // Take live caches (preserving DeltaNet Metal ping-pong scratch buffers)
+        // while keeping shallow COW rollback checkpoints so any mid-batch or
+        // head error restores every lane's cache untouched.
+        let mut rollbacks: Vec<Option<Box<Qwen4Cache>>> = Vec::with_capacity(n_lanes);
+        for cache in caches.iter() {
+            match cache[0].as_ref() {
+                Some(LayerCache::Qwen4(c)) => rollbacks.push(Some(Box::new(c.checkpoint()?))),
+                None => rollbacks.push(None),
+                Some(_) => unreachable!("validated above"),
+            }
+        }
         let mut q4_caches: Vec<Box<Qwen4Cache>> = caches
             .iter_mut()
             .map(|cache| match cache[0].take() {
@@ -7998,334 +8083,353 @@ impl Qwen4ExpStage {
             })
             .collect();
 
-        let mut res_hc = inp_embd
-            .unsqueeze(1)?
-            .broadcast_as((total_rows, self.hc_count, self.hidden_dim))?
-            .contiguous()?;
-        super::profiling::mark_region(&self.device, "q4.embed");
-        if let Some(t0) = t_embed_start {
-            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-            profile_record(|p| {
-                p.calls += 1;
-                p.tokens += total_rows as u64;
-                p.embed_ns += dt;
-            });
-        }
-
-        let mut lane_captures: Vec<Vec<Option<Tensor>>> =
-            (0..n_lanes).map(|_| vec![None; layer_ids.len()]).collect();
-        let record_batched_capture =
-            |id: usize, tensor: &Tensor, out: &mut [Vec<Option<Tensor>>]| -> Result<()> {
-                if !layer_ids.contains(&id) {
-                    return Ok(());
-                }
-                let mut offset = 0usize;
-                for (lane_idx, &rows) in lane_rows.iter().enumerate() {
-                    let slice = tensor.narrow(0, offset, rows)?.contiguous()?;
-                    offset += rows;
-                    for (slot, &wanted) in out[lane_idx].iter_mut().zip(layer_ids) {
-                        if wanted == id {
-                            *slot = Some(slice.clone());
-                        }
-                    }
-                }
-                Ok(())
-            };
-        record_batched_capture(self.num_layers + 1, &inp_embd, &mut lane_captures)?;
-
-        let lane_pos_slices: Vec<&[[u32; 3]]> =
-            lane_axis_positions.iter().map(Vec::as_slice).collect();
-
-        let mut pre_normed_attn: Option<HcPreState> = None;
-        let last_layer = self.layers.len().saturating_sub(1);
-        for (il, layer) in self.layers.iter().enumerate() {
-            if layer_ids.contains(&il) {
-                let mean = res_hc.mean(1)?;
-                record_batched_capture(il, &mean, &mut lane_captures)?;
-            }
-
-            if let Some(ple) = &layer.ple {
-                pre_normed_attn = None;
-                let t0 = prof.then(|| sync_now(&self.device));
-                let mut ple_states: Vec<&mut PleLayerState> = q4_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(lane_idx, c)| {
-                        c.ple_states[il].as_mut().with_context(|| {
-                            format!("missing Qwen4 PLE cache slot for lane {lane_idx} layer {il}")
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                res_hc = ple.forward_batch(
-                    &res_hc,
-                    lane_tokens,
-                    &mut ple_states,
-                    keep_speculative_snapshots,
-                )?;
-                super::profiling::mark_region(&self.device, "q4.ple");
-                if let Some(t0) = t0 {
-                    let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-                    profile_record(|p| p.ple_ns += dt);
-                }
-            }
-
-            let t0 = prof.then(|| sync_now(&self.device));
-            let (attn_in, attn_inject) = match pre_normed_attn.take() {
-                Some(HcPreState::Normed(xn, half)) => {
-                    layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
-                }
-                #[cfg(target_os = "macos")]
-                Some(HcPreState::PartSq(psq)) => {
-                    match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
-                        Some(out) => out,
-                        None => layer.hc_attn.forward(&res_hc)?,
-                    }
-                }
-                None => layer.hc_attn.forward(&res_hc)?,
-            };
-            let attn_inject = attn_inject.context("missing HC attention inject weights")?;
-            super::profiling::mark_region(&self.device, "q4.hc_attn");
-            let t1 = prof.then(|| sync_now(&self.device));
-            let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
-            #[cfg(target_os = "macos")]
-            let attn_hc_target = Some(HcCombineTarget {
-                residual: &res_hc,
-                inject: &attn_inject,
-                want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(total_rows),
-            });
-            let attn_out = match &layer.mixer {
-                TokenMixer::DeltaNet(dn) => {
-                    let mut dn_slots: Vec<&mut Qwen4DeltaNetLayerCache> = q4_caches
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(lane_idx, c)| match &mut c.layers[il] {
-                            Qwen4LayerCache::DeltaNet(slot) => Ok(slot),
-                            _ => anyhow::bail!(
-                                "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
-                            ),
-                        })
-                        .collect::<Result<_>>()?;
-                    let out = dn.forward_batch_hc(
-                        &attn_in,
-                        &lane_rows,
-                        &mut dn_slots,
-                        keep_speculative_snapshots,
-                        #[cfg(target_os = "macos")]
-                        attn_hc_target,
-                    )?;
-                    super::profiling::mark_region(&self.device, "q4.deltanet");
-                    out
-                }
-                TokenMixer::Qsa(qsa) => {
-                    let mut qsa_caches: Vec<&mut Option<QsaLayerCache>> = q4_caches
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(lane_idx, c)| match &mut c.layers[il] {
-                            Qwen4LayerCache::Qsa(slot) => Ok(slot),
-                            _ => anyhow::bail!(
-                                "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
-                            ),
-                        })
-                        .collect::<Result<_>>()?;
-                    let out = qsa.forward_batch_hc(
-                        &attn_in,
-                        &lane_rows,
-                        &mut qsa_caches,
-                        &lane_pos_slices,
-                        (&all_rope_cos, &all_rope_sin),
-                        keep_speculative_snapshots,
-                        #[cfg(target_os = "macos")]
-                        attn_hc_target,
-                    )?;
-                    super::profiling::mark_region(&self.device, "q4.qsa");
-                    out
-                }
-            };
-            let t2 = prof.then(|| sync_now(&self.device));
-            let ffn_pre = match attn_out {
-                BlockOrHcOut::Dense(attn_out) => {
-                    let (new_res, ffn_xn, ffn_half) =
-                        hc_combine_and_norm_half(&res_hc, &attn_out, &attn_inject, &layer.hc_ffn)?;
-                    res_hc = new_res;
-                    super::profiling::mark_region(&self.device, "q4.hc_acomb");
-                    Some(HcPreState::Normed(ffn_xn, ffn_half))
-                }
-                #[cfg(target_os = "macos")]
-                BlockOrHcOut::Combined(new_res, opt_psq) => {
-                    res_hc = new_res;
-                    opt_psq.map(HcPreState::PartSq)
-                }
-            };
-            let t3 = prof.then(|| sync_now(&self.device));
-
-            let (ffn_in, ffn_inject) = match ffn_pre {
-                Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
-                    .hc_ffn
-                    .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
-                #[cfg(target_os = "macos")]
-                Some(HcPreState::PartSq(psq)) => {
-                    match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
-                        Some(out) => out,
-                        None => layer.hc_ffn.forward(&res_hc)?,
-                    }
-                }
-                None => layer.hc_ffn.forward(&res_hc)?,
-            };
-            let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
-            super::profiling::mark_region(&self.device, "q4.hc_ffn");
-            let t4 = prof.then(|| sync_now(&self.device));
-            #[cfg(target_os = "macos")]
-            let ffn_hc_target = {
-                let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
-                    self.layers[il + 1]
-                        .hc_attn
-                        .can_fuse_from_part_sq(total_rows)
-                } else if il == last_layer {
-                    self.hc_head.can_fuse_from_part_sq(total_rows)
-                } else {
-                    false
-                };
-                Some(HcCombineTarget {
-                    residual: &res_hc,
-                    inject: &ffn_inject,
-                    want_part_sq,
-                })
-            };
-            let ffn_out = layer.ffn.forward_for_hc_combine(
-                &ffn_in,
-                #[cfg(target_os = "macos")]
-                ffn_hc_target,
-            )?;
-            super::profiling::mark_region(&self.device, "q4.moe");
-            let t5 = prof.then(|| sync_now(&self.device));
-            match ffn_out {
-                BlockOrHcOut::Dense(ffn_out) => {
-                    if il < last_layer && self.layers[il + 1].ple.is_none() {
-                        let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
-                            &res_hc,
-                            &ffn_out,
-                            &ffn_inject,
-                            &self.layers[il + 1].hc_attn,
-                        )?;
-                        res_hc = next_res;
-                        pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
-                    } else if il == last_layer {
-                        let (next_res, head_xn) =
-                            hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
-                        res_hc = next_res;
-                        pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
-                    } else {
-                        res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
-                    }
-                    super::profiling::mark_region(&self.device, "q4.hc_fcomb");
-                }
-                #[cfg(target_os = "macos")]
-                BlockOrHcOut::Combined(next_res, opt_psq) => {
-                    res_hc = next_res;
-                    pre_normed_attn = opt_psq.map(HcPreState::PartSq);
-                }
-            }
-            if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
-                (t0, t1, t2, t3, t4, t5)
-            {
-                let t6 = sync_now(&self.device);
+        let run_result: Result<Vec<(Tensor, Vec<Tensor>)>> = (|| {
+            let mut res_hc = inp_embd
+                .unsqueeze(1)?
+                .broadcast_as((total_rows, self.hc_count, self.hidden_dim))?
+                .contiguous()?;
+            super::profiling::mark_region(&self.device, "q4.embed");
+            if let Some(t0) = t_embed_start {
+                let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
                 profile_record(|p| {
-                    p.hc_attn_ns += t1.duration_since(t0).as_nanos() as u64;
-                    if is_dn {
-                        p.deltanet_ns += t2.duration_since(t1).as_nanos() as u64;
-                    } else {
-                        p.qsa_ns += t2.duration_since(t1).as_nanos() as u64;
-                    }
-                    p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
-                    p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
-                    if !self.device.is_metal() {
-                        p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
-                    }
-                    p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
+                    p.calls += 1;
+                    p.tokens += total_rows as u64;
+                    p.embed_ns += dt;
                 });
             }
-        }
 
-        for ((mut q4_cache, cache_slot), &rows) in q4_caches
-            .into_iter()
-            .zip(caches.iter_mut())
-            .zip(lane_rows.iter())
-        {
-            q4_cache.position += rows;
-            cache_slot[0] = Some(LayerCache::Qwen4(q4_cache));
-        }
+            let mut lane_captures: Vec<Vec<Option<Tensor>>> =
+                (0..n_lanes).map(|_| vec![None; layer_ids.len()]).collect();
+            let record_batched_capture =
+                |id: usize, tensor: &Tensor, out: &mut [Vec<Option<Tensor>>]| -> Result<()> {
+                    if !layer_ids.contains(&id) {
+                        return Ok(());
+                    }
+                    let mut offset = 0usize;
+                    for (lane_idx, &rows) in lane_rows.iter().enumerate() {
+                        let slice = tensor.narrow(0, offset, rows)?.contiguous()?;
+                        offset += rows;
+                        for (slot, &wanted) in out[lane_idx].iter_mut().zip(layer_ids) {
+                            if wanted == id {
+                                *slot = Some(slice.clone());
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+            record_batched_capture(self.num_layers + 1, &inp_embd, &mut lane_captures)?;
 
-        if layer_ids.contains(&self.num_layers) {
-            let flat_hc = res_hc.reshape((total_rows, self.hc_count * self.hidden_dim))?;
-            record_batched_capture(self.num_layers, &flat_hc, &mut lane_captures)?;
-        }
+            let lane_pos_slices: Vec<&[[u32; 3]]> =
+                lane_axis_positions.iter().map(Vec::as_slice).collect();
 
-        let t_head = prof.then(|| sync_now(&self.device));
-        let (head_mixed, _) = match pre_normed_attn.take() {
-            Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
-            #[cfg(target_os = "macos")]
-            Some(HcPreState::PartSq(psq)) => {
-                match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
-                    Some(out) => out,
-                    None => self.hc_head.forward(&res_hc)?,
+            let mut pre_normed_attn: Option<HcPreState> = None;
+            let last_layer = self.layers.len().saturating_sub(1);
+            for (il, layer) in self.layers.iter().enumerate() {
+                if layer_ids.contains(&il) {
+                    let mean = res_hc.mean(1)?;
+                    record_batched_capture(il, &mean, &mut lane_captures)?;
+                }
+
+                if let Some(ple) = &layer.ple {
+                    pre_normed_attn = None;
+                    let t0 = prof.then(|| sync_now(&self.device));
+                    let mut ple_states: Vec<&mut PleLayerState> =
+                        q4_caches
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(lane_idx, c)| {
+                                c.ple_states[il].as_mut().with_context(|| {
+                            format!("missing Qwen4 PLE cache slot for lane {lane_idx} layer {il}")
+                        })
+                            })
+                            .collect::<Result<_>>()?;
+                    res_hc = ple.forward_batch(
+                        &res_hc,
+                        lane_tokens,
+                        &mut ple_states,
+                        keep_speculative_snapshots,
+                    )?;
+                    super::profiling::mark_region(&self.device, "q4.ple");
+                    if let Some(t0) = t0 {
+                        let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+                        profile_record(|p| p.ple_ns += dt);
+                    }
+                }
+
+                let t0 = prof.then(|| sync_now(&self.device));
+                let (attn_in, attn_inject) = match pre_normed_attn.take() {
+                    Some(HcPreState::Normed(xn, half)) => {
+                        layer.hc_attn.forward_normed_half(&xn, half.as_ref())?
+                    }
+                    #[cfg(target_os = "macos")]
+                    Some(HcPreState::PartSq(psq)) => {
+                        match layer.hc_attn.try_forward_from_part_sq(&res_hc, &psq)? {
+                            Some(out) => out,
+                            None => layer.hc_attn.forward(&res_hc)?,
+                        }
+                    }
+                    None => layer.hc_attn.forward(&res_hc)?,
+                };
+                let attn_inject = attn_inject.context("missing HC attention inject weights")?;
+                super::profiling::mark_region(&self.device, "q4.hc_attn");
+                let t1 = prof.then(|| sync_now(&self.device));
+                let is_dn = matches!(&layer.mixer, TokenMixer::DeltaNet(_));
+                #[cfg(target_os = "macos")]
+                let attn_hc_target = Some(HcCombineTarget {
+                    residual: &res_hc,
+                    inject: &attn_inject,
+                    want_part_sq: layer.hc_ffn.can_fuse_from_part_sq(total_rows),
+                });
+                let attn_out = match &layer.mixer {
+                    TokenMixer::DeltaNet(dn) => {
+                        let mut dn_slots: Vec<&mut Qwen4DeltaNetLayerCache> = q4_caches
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(lane_idx, c)| match &mut c.layers[il] {
+                                Qwen4LayerCache::DeltaNet(slot) => Ok(slot),
+                                _ => anyhow::bail!(
+                                    "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
+                                ),
+                            })
+                            .collect::<Result<_>>()?;
+                        let out = dn.forward_batch_hc(
+                            &attn_in,
+                            &lane_rows,
+                            &mut dn_slots,
+                            keep_speculative_snapshots,
+                            #[cfg(target_os = "macos")]
+                            attn_hc_target,
+                        )?;
+                        super::profiling::mark_region(&self.device, "q4.deltanet");
+                        out
+                    }
+                    TokenMixer::Qsa(qsa) => {
+                        let mut qsa_caches: Vec<&mut Option<QsaLayerCache>> = q4_caches
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(lane_idx, c)| match &mut c.layers[il] {
+                                Qwen4LayerCache::Qsa(slot) => Ok(slot),
+                                _ => anyhow::bail!(
+                                    "Qwen4 lane {lane_idx} layer {il} cache kind mismatch"
+                                ),
+                            })
+                            .collect::<Result<_>>()?;
+                        let out = qsa.forward_batch_hc(
+                            &attn_in,
+                            &lane_rows,
+                            &mut qsa_caches,
+                            &lane_pos_slices,
+                            (&all_rope_cos, &all_rope_sin),
+                            keep_speculative_snapshots,
+                            #[cfg(target_os = "macos")]
+                            attn_hc_target,
+                        )?;
+                        super::profiling::mark_region(&self.device, "q4.qsa");
+                        out
+                    }
+                };
+                let t2 = prof.then(|| sync_now(&self.device));
+                let ffn_pre = match attn_out {
+                    BlockOrHcOut::Dense(attn_out) => {
+                        let (new_res, ffn_xn, ffn_half) = hc_combine_and_norm_half(
+                            &res_hc,
+                            &attn_out,
+                            &attn_inject,
+                            &layer.hc_ffn,
+                        )?;
+                        res_hc = new_res;
+                        super::profiling::mark_region(&self.device, "q4.hc_acomb");
+                        Some(HcPreState::Normed(ffn_xn, ffn_half))
+                    }
+                    #[cfg(target_os = "macos")]
+                    BlockOrHcOut::Combined(new_res, opt_psq) => {
+                        res_hc = new_res;
+                        opt_psq.map(HcPreState::PartSq)
+                    }
+                };
+                let t3 = prof.then(|| sync_now(&self.device));
+
+                let (ffn_in, ffn_inject) = match ffn_pre {
+                    Some(HcPreState::Normed(ffn_xn, ffn_half)) => layer
+                        .hc_ffn
+                        .forward_normed_half(&ffn_xn, ffn_half.as_ref())?,
+                    #[cfg(target_os = "macos")]
+                    Some(HcPreState::PartSq(psq)) => {
+                        match layer.hc_ffn.try_forward_from_part_sq(&res_hc, &psq)? {
+                            Some(out) => out,
+                            None => layer.hc_ffn.forward(&res_hc)?,
+                        }
+                    }
+                    None => layer.hc_ffn.forward(&res_hc)?,
+                };
+                let ffn_inject = ffn_inject.context("missing HC FFN inject weights")?;
+                super::profiling::mark_region(&self.device, "q4.hc_ffn");
+                let t4 = prof.then(|| sync_now(&self.device));
+                #[cfg(target_os = "macos")]
+                let ffn_hc_target = {
+                    let want_part_sq = if il < last_layer && self.layers[il + 1].ple.is_none() {
+                        self.layers[il + 1]
+                            .hc_attn
+                            .can_fuse_from_part_sq(total_rows)
+                    } else if il == last_layer {
+                        self.hc_head.can_fuse_from_part_sq(total_rows)
+                    } else {
+                        false
+                    };
+                    Some(HcCombineTarget {
+                        residual: &res_hc,
+                        inject: &ffn_inject,
+                        want_part_sq,
+                    })
+                };
+                let ffn_out = layer.ffn.forward_for_hc_combine(
+                    &ffn_in,
+                    #[cfg(target_os = "macos")]
+                    ffn_hc_target,
+                )?;
+                super::profiling::mark_region(&self.device, "q4.moe");
+                let t5 = prof.then(|| sync_now(&self.device));
+                match ffn_out {
+                    BlockOrHcOut::Dense(ffn_out) => {
+                        if il < last_layer && self.layers[il + 1].ple.is_none() {
+                            let (next_res, next_xn, next_half) = hc_combine_and_norm_half(
+                                &res_hc,
+                                &ffn_out,
+                                &ffn_inject,
+                                &self.layers[il + 1].hc_attn,
+                            )?;
+                            res_hc = next_res;
+                            pre_normed_attn = Some(HcPreState::Normed(next_xn, next_half));
+                        } else if il == last_layer {
+                            let (next_res, head_xn) =
+                                hc_combine_and_norm(&res_hc, &ffn_out, &ffn_inject, &self.hc_head)?;
+                            res_hc = next_res;
+                            pre_normed_attn = Some(HcPreState::Normed(head_xn, None));
+                        } else {
+                            res_hc = hc_combine(&res_hc, &ffn_out, &ffn_inject)?;
+                        }
+                        super::profiling::mark_region(&self.device, "q4.hc_fcomb");
+                    }
+                    #[cfg(target_os = "macos")]
+                    BlockOrHcOut::Combined(next_res, opt_psq) => {
+                        res_hc = next_res;
+                        pre_normed_attn = opt_psq.map(HcPreState::PartSq);
+                    }
+                }
+                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
+                    (t0, t1, t2, t3, t4, t5)
+                {
+                    let t6 = sync_now(&self.device);
+                    profile_record(|p| {
+                        p.hc_attn_ns += t1.duration_since(t0).as_nanos() as u64;
+                        if is_dn {
+                            p.deltanet_ns += t2.duration_since(t1).as_nanos() as u64;
+                        } else {
+                            p.qsa_ns += t2.duration_since(t1).as_nanos() as u64;
+                        }
+                        p.hc_attn_combine_ns += t3.duration_since(t2).as_nanos() as u64;
+                        p.hc_ffn_ns += t4.duration_since(t3).as_nanos() as u64;
+                        if !self.device.is_metal() {
+                            p.moe_experts_ns += t5.duration_since(t4).as_nanos() as u64;
+                        }
+                        p.hc_ffn_combine_ns += t6.duration_since(t5).as_nanos() as u64;
+                    });
                 }
             }
-            None => self.hc_head.forward(&res_hc)?,
-        };
-        let all_logits = {
-            #[cfg(target_os = "macos")]
-            if self.device.is_metal() && head_mixed.rank() == 2 {
-                let rows = head_mixed.dim(0)?;
-                if (1..=8).contains(&rows)
-                    && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
-                {
-                    super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
-                } else if rows == 2 {
-                    self.lm_head
-                        .forward(&head_mixed.unsqueeze(0)?)?
-                        .squeeze(0)?
+
+            if layer_ids.contains(&self.num_layers) {
+                let flat_hc = res_hc.reshape((total_rows, self.hc_count * self.hidden_dim))?;
+                record_batched_capture(self.num_layers, &flat_hc, &mut lane_captures)?;
+            }
+
+            let t_head = prof.then(|| sync_now(&self.device));
+            let (head_mixed, _) = match pre_normed_attn.take() {
+                Some(HcPreState::Normed(head_xn, _)) => self.hc_head.forward_normed(&head_xn)?,
+                #[cfg(target_os = "macos")]
+                Some(HcPreState::PartSq(psq)) => {
+                    match self.hc_head.try_forward_from_part_sq(&res_hc, &psq)? {
+                        Some(out) => out,
+                        None => self.hc_head.forward(&res_hc)?,
+                    }
+                }
+                None => self.hc_head.forward(&res_hc)?,
+            };
+            let all_logits = {
+                #[cfg(target_os = "macos")]
+                if self.device.is_metal() && head_mixed.rank() == 2 {
+                    let rows = head_mixed.dim(0)?;
+                    if (1..=8).contains(&rows)
+                        && let Some((w, out_dim, in_dim)) = self.lm_head.q8_0_weights()
+                    {
+                        super::qwen4_metal::q8_0_mv_multi(w, &head_mixed, out_dim, in_dim)?
+                    } else if rows == 2 {
+                        self.lm_head
+                            .forward(&head_mixed.unsqueeze(0)?)?
+                            .squeeze(0)?
+                    } else {
+                        self.lm_head.forward(&head_mixed)?
+                    }
                 } else {
                     self.lm_head.forward(&head_mixed)?
                 }
-            } else {
-                self.lm_head.forward(&head_mixed)?
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                self.lm_head.forward(&head_mixed)?
-            }
-        };
-        super::profiling::mark_region(&self.device, "q4.head_lm");
-        if let Some(t0) = t_head {
-            let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
-            profile_record(|p| p.head_lm_ns += dt);
-        }
-
-        let mut results = Vec::with_capacity(n_lanes);
-        let mut offset = 0usize;
-        for (lane_idx, (&rows, captures)) in lane_rows.iter().zip(lane_captures).enumerate() {
-            let lane_logits = all_logits.narrow(0, offset, rows)?.contiguous()?;
-            offset += rows;
-            let lane_logits = if squeeze_single_row_logits && rows == 1 {
-                lane_logits.squeeze(0)?
-            } else {
-                lane_logits
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.lm_head.forward(&head_mixed)?
+                }
             };
-            let captured = captures
-                .into_iter()
-                .enumerate()
-                .map(|(i, slot)| {
-                    slot.with_context(|| {
-                        format!(
-                            "Qwen4 lane {lane_idx} failed to capture feature {}",
-                            layer_ids[i]
-                        )
+            super::profiling::mark_region(&self.device, "q4.head_lm");
+            if let Some(t0) = t_head {
+                let dt = sync_now(&self.device).duration_since(t0).as_nanos() as u64;
+                profile_record(|p| p.head_lm_ns += dt);
+            }
+
+            let mut results = Vec::with_capacity(n_lanes);
+            let mut offset = 0usize;
+            for (lane_idx, (&rows, captures)) in lane_rows.iter().zip(lane_captures).enumerate() {
+                let lane_logits = all_logits.narrow(0, offset, rows)?.contiguous()?;
+                offset += rows;
+                let lane_logits = if squeeze_single_row_logits && rows == 1 {
+                    lane_logits.squeeze(0)?
+                } else {
+                    lane_logits
+                };
+                let captured = captures
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slot)| {
+                        slot.with_context(|| {
+                            format!(
+                                "Qwen4 lane {lane_idx} failed to capture feature {}",
+                                layer_ids[i]
+                            )
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            results.push((lane_logits, captured));
+                    .collect::<Result<Vec<_>>>()?;
+                results.push((lane_logits, captured));
+            }
+            Ok(results)
+        })();
+
+        match run_result {
+            Ok(results) => {
+                drop(rollbacks);
+                for ((mut q4_cache, cache_slot), &rows) in q4_caches
+                    .into_iter()
+                    .zip(caches.iter_mut())
+                    .zip(lane_rows.iter())
+                {
+                    q4_cache.position += rows;
+                    cache_slot[0] = Some(LayerCache::Qwen4(q4_cache));
+                }
+                Ok(results)
+            }
+            Err(err) => {
+                for (rollback, cache_slot) in rollbacks.into_iter().zip(caches.iter_mut()) {
+                    cache_slot[0] = rollback.map(LayerCache::Qwen4);
+                }
+                Err(err)
+            }
         }
-        Ok(results)
     }
 }
 

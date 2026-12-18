@@ -218,6 +218,8 @@ pub struct GenerationSession {
     pending_tokens: VecDeque<u32>,
     speculative_speed: SpeculativeSpeedMonitor,
     speculative_disabled: bool,
+    ngram_speculative_disabled: bool,
+    ngram_consecutive_misses: usize,
     speculative_stats: SpeculativeStats,
     prefill_stats: PrefillStats,
     finished: bool,
@@ -496,6 +498,8 @@ impl GenerationSession {
             pending_tokens: VecDeque::new(),
             speculative_speed: SpeculativeSpeedMonitor::default(),
             speculative_disabled: false,
+            ngram_speculative_disabled: false,
+            ngram_consecutive_misses: 0,
             speculative_stats: SpeculativeStats::default(),
             prefill_stats: PrefillStats::default(),
             finished: false,
@@ -585,12 +589,18 @@ impl GenerationSession {
             && policy.fallback
             && self.next_input_token.is_some()
             && self.speculative_speed.needs_probe();
-        if let Some(anchor) = self.next_input_token
-            && speculative_eligible
-            && !measure_scalar
-            && let Some(step) = self.step_speculative(stage, anchor)?
-        {
-            return Ok(Some(step));
+        if let Some(anchor) = self.next_input_token {
+            if speculative_eligible
+                && !measure_scalar
+                && let Some(step) = self.step_speculative(stage, anchor)?
+            {
+                return Ok(Some(step));
+            }
+            if self.ngram_speculative_eligible(stage)
+                && let Some(step) = self.step_ngram_speculative(stage, anchor)?
+            {
+                return Ok(Some(step));
+            }
         }
 
         let scalar_started = Instant::now();
@@ -618,11 +628,13 @@ impl GenerationSession {
                     embeddings,
                     std::mem::take(&mut self.prompt_bidirectional_spans),
                     positions,
-                ),
+                )
+                .with_tokens(self.prompt_tokens.clone()),
                 None => StageInput::activations_with_spans(
                     embeddings,
                     std::mem::take(&mut self.prompt_bidirectional_spans),
-                ),
+                )
+                .with_tokens(self.prompt_tokens.clone()),
             };
             (input, seq_len, 0)
         } else {
@@ -788,10 +800,12 @@ impl GenerationSession {
 
         let mut remaining = max_tokens;
         let mut device_synced = false;
+        let chunk_cap =
+            crate::DEFAULT_PREFILL_CHUNK_TOKENS.max(stage.uncontended_prefill_chunk_tokens());
         while remaining > 0 {
             let start = self.effective_skip;
             let mut end = start
-                .saturating_add(remaining.min(crate::DEFAULT_PREFILL_CHUNK_TOKENS))
+                .saturating_add(remaining.min(chunk_cap))
                 .min(self.prompt_tokens.len());
             if self.prompt_cache_scope.is_some() {
                 if let Some(boundary) = self.shared_prompt_prefix
@@ -1263,6 +1277,63 @@ impl GenerationSession {
             .map(Some)
     }
 
+    fn ngram_speculative_eligible(&self, stage: &PipelineStage) -> bool {
+        !self.ngram_speculative_disabled
+            && !self.finished
+            && !self.cache.has_embedded_prompt
+            && self.mrope_decode_delta.is_none()
+            && stage.ngram_speculative_available()
+            && (self.params.seed.is_none() && self.params.temperature > 0.0
+                || stage.options().speculative.allow_approximate)
+    }
+
+    fn step_ngram_speculative(
+        &mut self,
+        stage: &mut PipelineStage,
+        anchor: u32,
+    ) -> Result<Option<GenerationStep>> {
+        self.params.validate()?;
+        let remaining = self.params.max_tokens.saturating_sub(self.generated.len());
+        if remaining < 2 {
+            return Ok(None);
+        }
+        let pass_started = Instant::now();
+        let draft_started = Instant::now();
+        let min_n = if !stage.options().speculative.fallback {
+            4
+        } else if self.ngram_consecutive_misses >= 4 {
+            6
+        } else if self.ngram_consecutive_misses >= 2 {
+            5
+        } else {
+            4
+        };
+        let max_draft_cap = remaining.saturating_sub(1).min(7);
+        let proposed = propose_ngram_draft(
+            &self.prompt_tokens,
+            &self.generated,
+            anchor,
+            min_n,
+            max_draft_cap,
+            &self.stop_ids,
+        );
+        if proposed.is_empty() {
+            return Ok(None);
+        }
+        let draft_time = draft_started.elapsed();
+        let Some(verification) = stage.begin_ngram_speculative_verification(
+            &mut self.cache,
+            anchor,
+            proposed,
+            draft_time,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.finish_speculative(stage, anchor, verification, Some(pass_started))
+            .map(Some)
+    }
+
     fn finish_speculative(
         &mut self,
         stage: &mut PipelineStage,
@@ -1394,6 +1465,7 @@ impl GenerationSession {
         // earlier output was an accepted proposal and belongs in the replay.
         let accepted_to_replay = outputs.len() - 1;
         let draft_time = verification.draft_time;
+        let is_ngram = verification.is_ngram;
         let commit_started = Instant::now();
         if let Err(error) =
             stage.commit_speculative_verification(&mut self.cache, verification, accepted_to_replay)
@@ -1416,28 +1488,36 @@ impl GenerationSession {
         self.speculative_stats.commit_time += commit_time;
         let wall_time =
             pass_started.map_or(draft_time + target_time + commit_time, |t| t.elapsed());
-        self.speculative_speed.record_pass(outputs.len(), wall_time);
-        let policy = stage.options().speculative;
-        let elapsed_time_policy = policy.elapsed_time_fallback;
-        self.speculative_speed.floor_tenths = stage.speculative_fallback_floor_tenths();
-        let adaptive_fallback = self.speculative_speed.fallback_decision(
-            self.speculative_stats.passes,
-            !policy.fallback,
-            elapsed_time_policy,
-        );
-        if adaptive_fallback {
-            self.speculative_disabled = true;
-            self.speculative_stats.fell_back = true;
-            tracing::debug!(
-                total_passes = self.speculative_stats.passes,
-                adaptive_fallback,
+        if is_ngram {
+            if accepted > 0 {
+                self.ngram_consecutive_misses = 0;
+            } else {
+                self.ngram_consecutive_misses = self.ngram_consecutive_misses.saturating_add(1);
+            }
+        } else {
+            self.speculative_speed.record_pass(outputs.len(), wall_time);
+            let policy = stage.options().speculative;
+            let elapsed_time_policy = policy.elapsed_time_fallback;
+            self.speculative_speed.floor_tenths = stage.speculative_fallback_floor_tenths();
+            let adaptive_fallback = self.speculative_speed.fallback_decision(
+                self.speculative_stats.passes,
+                !policy.fallback,
                 elapsed_time_policy,
-                scalar_ms_per_token = self
-                    .speculative_speed
-                    .scalar_token_time()
-                    .map(|time| time.as_secs_f64() * 1_000.0),
-                "Speculative drafting disabled for this generation session"
             );
+            if adaptive_fallback {
+                self.speculative_disabled = true;
+                self.speculative_stats.fell_back = true;
+                tracing::debug!(
+                    total_passes = self.speculative_stats.passes,
+                    adaptive_fallback,
+                    elapsed_time_policy,
+                    scalar_ms_per_token = self
+                        .speculative_speed
+                        .scalar_token_time()
+                        .map(|time| time.as_secs_f64() * 1_000.0),
+                    "Speculative drafting disabled for this generation session"
+                );
+            }
         }
         self.speculative_stats.wall_time += wall_time;
         self.pending_tokens.extend(outputs);
@@ -1838,6 +1918,8 @@ impl GenerationSession {
         let exact = self.params.seed.is_some() || self.params.temperature <= 0.0;
         let approximate = stage.options().speculative.allow_approximate;
         self.speculative_disabled = !has_draft || !enabled || (exact && !approximate);
+        self.ngram_speculative_disabled =
+            !stage.ngram_speculative_available() || !enabled || (exact && !approximate);
         self.speculative_stats.fell_back |= has_draft && enabled && exact && !approximate;
     }
 
@@ -2151,6 +2233,100 @@ impl<T> ContinuousScheduler<T> {
             self.active.push_back(item);
         }
     }
+}
+
+/// Zero-weight prompt-lookup / n-gram drafter.
+///
+/// Searches the most recent 16,384 tokens of `prompt ++ generated` backwards
+/// for the longest exact suffix match ending in `anchor` (length `min_n..=6`),
+/// preferring longer matches and more recent positions on ties. Returns an
+/// empty `Vec` on misses so decode immediately falls back to scalar `B=1`
+/// with zero GPU overhead.
+fn propose_ngram_draft(
+    prompt: &[u32],
+    generated: &[u32],
+    anchor: u32,
+    min_n: usize,
+    max_draft_cap: usize,
+    stop_ids: &[u32],
+) -> Vec<u32> {
+    const MAX_N: usize = 6;
+    const MAX_SCAN: usize = 16_384;
+
+    if max_draft_cap == 0 || min_n == 0 {
+        return Vec::new();
+    }
+    let prompt_len = prompt.len();
+    let total_len = prompt_len + generated.len();
+    if total_len <= min_n {
+        return Vec::new();
+    }
+    let at = |idx: usize| -> u32 {
+        if idx < prompt_len {
+            prompt[idx]
+        } else {
+            generated[idx - prompt_len]
+        }
+    };
+    if at(total_len - 1) != anchor {
+        return Vec::new();
+    }
+    let max_n = MAX_N.min(total_len);
+    let mut tail = [0u32; MAX_N];
+    for (m, slot) in tail.iter_mut().enumerate().take(max_n) {
+        *slot = at(total_len - 1 - m);
+    }
+
+    let scan_floor = (min_n - 1).max(total_len.saturating_sub(MAX_SCAN));
+    let mut best_len = 0usize;
+    let mut best_pos = 0usize;
+    let mut i = total_len - 2;
+    loop {
+        if at(i) == anchor {
+            let limit = max_n.min(i + 1);
+            let mut matched = 1usize;
+            while matched < limit && at(i - matched) == tail[matched] {
+                matched += 1;
+            }
+            if matched >= min_n && matched > best_len {
+                best_len = matched;
+                best_pos = i;
+                if best_len == max_n {
+                    break;
+                }
+            }
+        }
+        if i <= scan_floor {
+            break;
+        }
+        i -= 1;
+    }
+
+    if best_len < min_n {
+        return Vec::new();
+    }
+
+    let adaptive_draft = match best_len {
+        5.. => 7,
+        4 => 5,
+        _ => 3,
+    };
+    let draft_len = adaptive_draft.min(max_draft_cap);
+    let period = (total_len - 1) - best_pos;
+    let mut out = Vec::with_capacity(draft_len);
+    for step in 0..draft_len {
+        let src = best_pos + 1 + step;
+        let tok = if src < total_len {
+            at(src)
+        } else {
+            out[step - period]
+        };
+        out.push(tok);
+        if stop_ids.contains(&tok) {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4177,6 +4353,228 @@ mod tests {
         embedded.discard_cache(&mut stage);
 
         stage.clear_prompt_cache();
+        Ok(())
+    }
+
+    #[test]
+    fn ngram_drafter_prefers_longest_then_most_recent_and_handles_stops_and_cycles() {
+        // Longer match (5-gram) beats a more recent shorter match (3-gram).
+        let prompt = vec![
+            1, 2, 3, 4, 5, 90, 91, 92, 93, 94, 95, 96, 97, // 5-gram [1,2,3,4,5] -> [90..96]
+            9, 3, 4, 5, 70, 71, 72, // 3-gram [3,4,5] -> [70,71,72]
+        ];
+        let generated = vec![1, 2, 3, 4, 5];
+        assert_eq!(
+            super::propose_ngram_draft(&prompt, &generated, 5, 3, 7, &[]),
+            vec![90, 91, 92, 93, 94, 95, 96]
+        );
+
+        // Equal-length matches prefer the more recent occurrence.
+        let prompt2 = vec![10, 20, 30, 100, 101, 102, 10, 20, 30, 200, 201, 202];
+        let gen2 = vec![10, 20, 30];
+        assert_eq!(
+            super::propose_ngram_draft(&prompt2, &gen2, 30, 3, 7, &[]),
+            vec![200, 201, 202]
+        );
+
+        // Stop IDs truncate the draft immediately after the stop token.
+        assert_eq!(
+            super::propose_ngram_draft(&prompt2, &gen2, 30, 3, 7, &[201]),
+            vec![200, 201]
+        );
+
+        // Periodic continuation extends across the end of history.
+        let prompt3 = vec![7, 8, 9, 7, 8, 9];
+        let gen3 = vec![7, 8, 9];
+        assert_eq!(
+            super::propose_ngram_draft(&prompt3, &gen3, 9, 3, 5, &[]),
+            vec![7, 8, 9, 7, 8]
+        );
+
+        // No 3-gram match returns empty (zero overhead fallback to scalar B=1).
+        assert!(super::propose_ngram_draft(&[1, 2, 3, 4], &[5, 6, 7], 7, 3, 7, &[]).is_empty());
+    }
+
+    #[test]
+    fn ngram_speculative_generation_matches_scalar_exact_and_zero_overhead_on_miss()
+    -> anyhow::Result<()> {
+        use crate::architectures::{LayerCache, ModelArchitecture, StageInput, StageOutput};
+        use candle_core::{DType, Device, Tensor};
+
+        /// Deterministic mock architecture whose next token echoes a periodic
+        /// pattern on matching prompts and varies on non-matching prompts,
+        /// using an Attention F16 KV cache that validates rollback length.
+        struct MockNgramArch {
+            vocab: usize,
+        }
+        impl MockNgramArch {
+            fn logits_for_token(&self, token: u32, pos: usize) -> Vec<f32> {
+                let mut row = vec![-10.0f32; self.vocab];
+                // Deterministic transition that repeats [4, 5, 6, 7, 8, 9] once entered,
+                // except at pos == 14 where it deliberately branches to token 12 to
+                // exercise partial-acceptance rollback!
+                let next = if pos == 14 {
+                    12
+                } else if (4..=8).contains(&token) {
+                    token + 1
+                } else if token == 9 {
+                    4
+                } else {
+                    ((token as usize + pos * 3 + 1) % self.vocab) as u32
+                };
+                row[next as usize] = 10.0;
+                row
+            }
+        }
+        impl ModelArchitecture for MockNgramArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                start_pos: usize,
+            ) -> anyhow::Result<StageOutput> {
+                let StageInput::Tokens(tokens) = input else {
+                    anyhow::bail!("tokens only")
+                };
+                anyhow::ensure!(tokens.len() == seq_len);
+                let dev = Device::Cpu;
+                let k = Tensor::zeros((1, 1, seq_len, 4), DType::F16, &dev)?;
+                let v = Tensor::zeros((1, 1, seq_len, 4), DType::F16, &dev)?;
+                let updated = match cache[0].take() {
+                    Some(LayerCache::Attention(crate::architectures::KvCache::F16 {
+                        k: pk,
+                        v: pv,
+                    })) => {
+                        anyhow::ensure!(pk.dim(2)? == start_pos);
+                        crate::architectures::KvCache::F16 {
+                            k: Tensor::cat(&[&pk, &k], 2)?,
+                            v: Tensor::cat(&[&pv, &v], 2)?,
+                        }
+                    }
+                    None => {
+                        anyhow::ensure!(start_pos == 0);
+                        crate::architectures::KvCache::F16 { k, v }
+                    }
+                    _ => anyhow::bail!("unexpected cache"),
+                };
+                cache[0] = Some(LayerCache::Attention(updated));
+                let last = *tokens.last().unwrap();
+                let logits = self.logits_for_token(last, start_pos + seq_len - 1);
+                Ok(StageOutput::Logits(Tensor::from_vec(
+                    logits, self.vocab, &dev,
+                )?))
+            }
+            fn supports_ngram_speculative(&self) -> bool {
+                true
+            }
+            fn forward_speculative_verify(
+                &self,
+                tokens: &[u32],
+                cache: &mut [Option<LayerCache>],
+                start_pos: usize,
+            ) -> anyhow::Result<Tensor> {
+                let dev = Device::Cpu;
+                let seq_len = tokens.len();
+                let k = Tensor::zeros((1, 1, seq_len, 4), DType::F16, &dev)?;
+                let v = Tensor::zeros((1, 1, seq_len, 4), DType::F16, &dev)?;
+                let updated = match cache[0].take() {
+                    Some(LayerCache::Attention(crate::architectures::KvCache::F16 {
+                        k: pk,
+                        v: pv,
+                    })) => {
+                        anyhow::ensure!(pk.dim(2)? == start_pos);
+                        crate::architectures::KvCache::F16 {
+                            k: Tensor::cat(&[&pk, &k], 2)?,
+                            v: Tensor::cat(&[&pv, &v], 2)?,
+                        }
+                    }
+                    _ => anyhow::bail!("missing cache"),
+                };
+                cache[0] = Some(LayerCache::Attention(updated));
+                let mut flat = Vec::with_capacity(seq_len * self.vocab);
+                for (r, &tok) in tokens.iter().enumerate() {
+                    flat.extend_from_slice(&self.logits_for_token(tok, start_pos + r));
+                }
+                Ok(Tensor::from_vec(flat, (seq_len, self.vocab), &dev)?)
+            }
+            fn family(&self) -> &str {
+                "mock_ngram"
+            }
+            fn hidden_dim(&self) -> usize {
+                4
+            }
+            fn layer_count(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                self.vocab
+            }
+        }
+
+        let (mut stage, _) = crate::session_state_tests::speculative_boundary_stage(64, None)?;
+        stage.speculative = None;
+        stage.speculative_cache = None;
+        stage.vocab_size = 32;
+        stage.cache = vec![None];
+        stage.arch = Box::new(MockNgramArch { vocab: 32 });
+        assert!(!stage.speculative_decoding_enabled());
+        assert!(stage.ngram_speculative_available());
+        stage.set_options(crate::EngineOptions {
+            speculative: crate::SpeculativeOptions {
+                allow_approximate: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 18,
+            ..Default::default()
+        };
+
+        // 1. Matching prompt: exercises full acceptance AND partial-acceptance rollback at pos 14.
+        let matching_prompt = vec![4, 5, 6, 7, 8, 9, 4, 5, 6];
+        let mut scalar =
+            GenerationSession::new(&stage, matching_prompt.clone(), params.clone(), vec![]);
+        scalar.set_speculative_decoding_enabled(&stage, false);
+        while !scalar.is_finished() {
+            scalar.step(&mut stage)?;
+        }
+        let scalar_tokens = scalar.generated().to_vec();
+        assert_eq!(scalar.speculative_stats().passes, 0);
+        scalar.discard_cache(&mut stage);
+
+        let mut spec = GenerationSession::new(&stage, matching_prompt, params.clone(), vec![]);
+        spec.set_speculative_decoding_enabled(&stage, true);
+        while !spec.is_finished() {
+            spec.step(&mut stage)?;
+        }
+        assert_eq!(spec.generated(), scalar_tokens.as_slice());
+        assert!(spec.speculative_stats().passes > 0);
+        assert!(spec.speculative_stats().accepted_tokens > 0);
+        spec.discard_cache(&mut stage);
+
+        // 2. Non-matching prompt: zero speculative passes, exact same tokens.
+        let miss_prompt = vec![0, 1, 2, 3, 15, 16];
+        let mut scalar2 =
+            GenerationSession::new(&stage, miss_prompt.clone(), params.clone(), vec![]);
+        scalar2.set_speculative_decoding_enabled(&stage, false);
+        while !scalar2.is_finished() {
+            scalar2.step(&mut stage)?;
+        }
+        let scalar2_tokens = scalar2.generated().to_vec();
+        scalar2.discard_cache(&mut stage);
+
+        let mut spec2 = GenerationSession::new(&stage, miss_prompt, params, vec![]);
+        spec2.set_speculative_decoding_enabled(&stage, true);
+        while !spec2.is_finished() {
+            spec2.step(&mut stage)?;
+        }
+        assert_eq!(spec2.generated(), scalar2_tokens.as_slice());
+        assert_eq!(spec2.speculative_stats().passes, 0);
+        spec2.discard_cache(&mut stage);
         Ok(())
     }
 }

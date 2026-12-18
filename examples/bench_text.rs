@@ -193,6 +193,7 @@ fn main() -> Result<()> {
         &device,
         kv_quant_bits,
     )?;
+    let ngram_spec = std::env::var("DINF_BENCH_NGRAM_SPEC").as_deref() == Ok("1");
     if let Some(draft) = &draft {
         // This run measures the draft, including where it is the slower path.
         stage.set_options(EngineOptions {
@@ -215,6 +216,16 @@ fn main() -> Result<()> {
                 // request, to measure the draft alone.
                 fallback: std::env::var("DINF_BENCH_DRAFT_FALLBACK").as_deref() != Ok("0"),
                 attach_slower_drafts: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+    } else if ngram_spec {
+        stage.set_options(EngineOptions {
+            speculative: SpeculativeOptions {
+                allow_approximate: std::env::var("DINF_ALLOW_APPROXIMATE_SPECULATIVE").as_deref()
+                    != Ok("0"),
+                fallback: std::env::var("DINF_BENCH_DRAFT_FALLBACK").as_deref() != Ok("0"),
                 ..Default::default()
             },
             ..Default::default()
@@ -281,7 +292,7 @@ fn main() -> Result<()> {
     let mut tg = Vec::new();
     for _ in 0..repeats {
         let mut session = GenerationSession::new(&stage, prompt.clone(), params.clone(), vec![]);
-        session.set_speculative_decoding_enabled(&stage, draft.is_some());
+        session.set_speculative_decoding_enabled(&stage, draft.is_some() || ngram_spec);
         if profile {
             dinf_engine::architectures::qwen35::reset_layer_profile();
             dinf_engine::architectures::qwen4exp::reset_layer_profile();
@@ -327,6 +338,8 @@ fn main() -> Result<()> {
         }
         let gpu_timing = std::env::var_os("DINF_BENCH_GPU_TIMING")
             .map(|_| dinf_engine::architectures::deepseek41::profile::GpuTimingGuard::enable());
+        let host_timing = std::env::var_os("DINF_BENCH_HOST_PROFILE")
+            .map(|_| dinf_engine::architectures::deepseek41::profile::HostGuard::enable());
         if regions {
             dinf_engine::architectures::profiling::reset_regions();
             dinf_engine::architectures::profiling::set_region_profiling(true);
@@ -338,6 +351,14 @@ fn main() -> Result<()> {
         device.synchronize()?;
         let decode = start.elapsed().as_secs_f64();
         report_memory(&device, "decode");
+        if host_timing.is_some() {
+            let snap = dinf_engine::architectures::deepseek41::profile::host_snapshot();
+            let wall_ns = (decode * 1e9) as u64;
+            let report =
+                dinf_engine::architectures::deepseek41::profile::host_report(&snap, wall_ns);
+            eprintln!("decode host_report: {}", report);
+        }
+        drop(host_timing);
         if gpu_timing.is_some() {
             let timing = dinf_engine::architectures::deepseek41::profile::gpu_timing_snapshot();
             eprintln!(
@@ -364,7 +385,7 @@ fn main() -> Result<()> {
             session.generated().len() == decode_tokens,
             "short generation"
         );
-        if draft.is_some() {
+        if draft.is_some() || ngram_spec {
             let stats = session.speculative_stats();
             eprintln!(
                 "draft passes={} drafted={} accepted={} ({:.1}%) tokens/pass={:.2} draft_ms={:.0} target_ms={:.0} commit_ms={:.0} fell_back={}",

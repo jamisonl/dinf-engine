@@ -992,7 +992,7 @@ prefill_attention_mpp(
 
 #define instantiate_kernel(name, func, ...) \
   template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) func<__VA_ARGS__>;
-instantiate_kernel("image_mpp_bf16_mask", prefill_attention_mpp,
-    bfloat, 64, 32, 128, 4, 1, true, false, true, bfloat)
+instantiate_kernel("image_mpp_bf16_causal", prefill_attention_mpp,
+    bfloat, 64, 32, 128, 4, 1, false, true, true, bfloat)
 instantiate_kernel("image_mpp_bf16", prefill_attention_mpp,
     bfloat, 64, 32, 128, 4, 1, false, false, true, bfloat)

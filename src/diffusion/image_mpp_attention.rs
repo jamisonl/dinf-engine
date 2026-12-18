@@ -12,16 +12,16 @@ use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
 };
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_MASK_BYTES: usize = 16 * 1024 * 1024;
+// Cover 1024x1024 and 2048x2048 (including Step-0 text+target and CFG batch=2):
+// at 2048x2048 with 4096 text tokens and batch=2, each tensor is 320 MiB.
+const MAX_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 3 * MAX_OUTPUT_BYTES;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     batch: usize,
     heads: usize,
     queries: usize,
     keys: usize,
-    mask_values: usize,
 }
 fn plan(q: &[usize], k: &[usize], v: &[usize], causal: bool, query_start: usize) -> Option<Plan> {
     let (&[b, h, qn, d], &[kb, kh, kn, kd], &[vb, vh, vn, vd]) = (q, k, v) else {
@@ -34,7 +34,9 @@ fn plan(q: &[usize], k: &[usize], v: &[usize], causal: bool, query_start: usize)
         || d != 128
         || (kb, kh, kd) != (b, h, d)
         || (vb, vh, vn, vd) != (b, h, kn, d)
-        || [b, h, qn, kn].into_iter().any(|n| n > i32::MAX as usize)
+        || [b, h, qn, kn]
+            .into_iter()
+            .any(|n| n > i32::MAX as usize - 64)
         || (causal && (query_start != 0 || qn > kn))
     {
         return None;
@@ -46,16 +48,11 @@ fn plan(q: &[usize], k: &[usize], v: &[usize], causal: bool, query_start: usize)
     if bytes > MAX_INPUT_BYTES || elements(q)?.checked_mul(2)? > MAX_OUTPUT_BYTES {
         return None;
     }
-    let mask_values = if causal { qn.checked_mul(kn)? } else { 1 };
-    if mask_values.checked_mul(2)? > MAX_MASK_BYTES {
-        return None;
-    }
     Some(Plan {
         batch: b,
         heads: h,
         queries: qn,
         keys: kn,
-        mask_values,
     })
 }
 fn supported_device(device: &candle_core::MetalDevice) -> bool {
@@ -105,7 +102,7 @@ fn pipelines(device: &candle_core::MetalDevice) -> Result<Option<Pipes>> {
                 }
                 Ok(p)
             };
-            Ok([make("image_mpp_bf16_mask")?, make("image_mpp_bf16")?])
+            Ok([make("image_mpp_bf16_causal")?, make("image_mpp_bf16")?])
         };
         match compile() {
             Ok(p) => Some(p),
@@ -142,10 +139,19 @@ pub(super) fn try_attention(
     let Some(p) = plan(q.dims(), k.dims(), v.dims(), causal, query_start) else {
         return Ok(None);
     };
-    let Some(pipes) = pipelines(q.device().as_metal_device()?)? else {
+    let dev = q.device().as_metal_device()?;
+    let max_buf = dev.metal_device().as_ref().maxBufferLength();
+    if [q, k, v].into_iter().any(|t| {
+        t.elem_count()
+            .checked_mul(2)
+            .is_none_or(|bytes| bytes > max_buf)
+    }) {
+        return Ok(None);
+    }
+    let Some(pipes) = pipelines(dev)? else {
         return Ok(None);
     };
-    // All copy, output and mask limits are checked before materializing views.
+    // All copy and output limits are checked before materializing views.
     Ok(Some(q.contiguous()?.apply_op3_no_bwd(
         &k.contiguous()?,
         &v.contiguous()?,
@@ -239,24 +245,6 @@ impl CustomOp3 for Attention {
             .with_size_for(n, DType::BF16)
             .with_label("image-mpp-attention-output")
             .build()?;
-        let mask = if self.causal {
-            (0..p.mask_values)
-                .map(|i| {
-                    half::bf16::from_f32(if i % p.keys <= i / p.keys {
-                        0.0
-                    } else {
-                        f32::NEG_INFINITY
-                    })
-                })
-                .collect::<Vec<_>>()
-        } else {
-            vec![half::bf16::ZERO]
-        };
-        let mask = dev
-            .new_buffer_builder()
-            .with_data(&mask)
-            .with_label("image-mpp-causal-mask")
-            .build()?;
         let params = Params {
             batch: p.batch as i32,
             heads: p.heads as i32,
@@ -271,7 +259,6 @@ impl CustomOp3 for Attention {
             v_strides: strides(p.heads, p.keys),
             o_strides: strides(p.heads, p.queries),
         };
-        let mask_strides = [0_i64, 0, p.keys as i64, 1];
         let encoder = dev.command_encoder()?;
         encoder.set_compute_pipeline_state(&self.pipe);
         let e: &ComputeCommandEncoder = encoder.as_ref();
@@ -280,8 +267,6 @@ impl CustomOp3 for Attention {
         e.set_input_buffer(2, Some(v.buffer()), vo);
         e.set_output_buffer(3, Some(&output), 0);
         e.set_bytes(4, &params);
-        e.set_bytes(5, &mask_strides);
-        e.set_input_buffer(6, Some(&mask), 0);
         e.dispatch_thread_groups(
             MTLSize {
                 width: p.queries.div_ceil(64),
@@ -325,6 +310,38 @@ mod tests {
             )
             .is_some()
         );
+        // Full 4096-token causal prompt (register DO_CAUSAL, no mask buffer) and
+        // 1024x1024 / 2048x2048 target attention must be admitted.
+        assert!(
+            plan(
+                &[1, 32, 4096, 128],
+                &[1, 32, 4096, 128],
+                &[1, 32, 4096, 128],
+                true,
+                0
+            )
+            .is_some()
+        );
+        assert!(
+            plan(
+                &[1, 32, 4096, 128],
+                &[1, 32, 4352, 128],
+                &[1, 32, 4352, 128],
+                false,
+                256
+            )
+            .is_some()
+        );
+        assert!(
+            plan(
+                &[1, 32, 16384, 128],
+                &[1, 32, 20480, 128],
+                &[1, 32, 20480, 128],
+                false,
+                4096
+            )
+            .is_some()
+        );
         for (q, k, v, c, s) in [
             ([1, 1, 32, 128], [1, 1, 32, 128], [1, 1, 32, 128], true, 1),
             ([1, 1, 33, 128], [1, 1, 32, 128], [1, 1, 32, 128], true, 0),
@@ -341,16 +358,9 @@ mod tests {
                 0,
             ),
             (
-                [1, 1, 4096, 128],
-                [1, 1, 4096, 128],
-                [1, 1, 4096, 128],
-                true,
-                0,
-            ),
-            (
-                [1, 32, 16384, 128],
-                [1, 32, 16384, 128],
-                [1, 32, 16384, 128],
+                [1, 32, 131072, 128],
+                [1, 32, 131072, 128],
+                [1, 32, 131072, 128],
                 false,
                 0,
             ),

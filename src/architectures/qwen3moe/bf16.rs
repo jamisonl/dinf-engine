@@ -764,16 +764,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn grouped_metal_bf16_matches_scalar_routes_and_chunk_partitions() -> Result<()> {
-        let device = match Device::new_metal(0) {
-            Ok(device) => device,
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
         };
         let (count, hidden, width) = (4, 32, 64);
         let gate = bank([count, width, hidden], 3)?;
@@ -883,16 +875,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn single_row_metal_bf16_matches_selected_f32_mv() -> Result<()> {
-        let device = match Device::new_metal(0) {
-            Ok(device) => device,
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
         };
         let (count, hidden, width) = (4, 32, 64);
         let gate = bank([count, width, hidden], 3)?;
@@ -1234,32 +1218,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn selected_bf16_metal_experts_match_eager_f32_routes() -> Result<()> {
-        let device = match Device::new_metal(0) {
-            Ok(device) => device,
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
         };
         compare_selected_routes(&device)
     }
 
     #[cfg(target_os = "macos")]
     fn compare_metal_fallback(hidden: usize, width: usize, up_dtype: GgmlDType) -> Result<()> {
-        let device = match Device::new_metal(0) {
-            Ok(device) => device,
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
         };
         let gate = bank([2, width, hidden], 3)?;
         let up_values = bank([2, width, hidden], 7)?.dequantize(&Device::Cpu)?;
@@ -1359,16 +1327,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn packed_metal_bf16_keeps_weight_range_and_f32_activations() -> Result<()> {
-        let device = match Device::new_metal(0) {
-            Ok(device) => device,
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
         };
         // The first activation lies halfway between BF16 numbers. Rounding it
         // to BF16 would change each output by 32768. Both cases also reject an

@@ -773,19 +773,41 @@ impl HeadwiseMatMul {
     }
 
     fn forward(&self, x: &Tensor, _prefill: bool) -> Result<Tensor> {
-        let (_tokens, heads, _) = x.dims3()?;
+        let (tokens, heads, _) = x.dims3()?;
         match self {
             #[cfg(any(target_os = "macos", feature = "cuda"))]
             Self::Indexed(matmul) => {
-                let ids = Tensor::arange(0u32, heads as u32, x.device())?
-                    .reshape((1, heads))?
-                    .repeat((_tokens, 1))?;
+                // Keep tokens * heads within Metal compact threadgroup/u16 row
+                // ID limits and CUDA's 8192-route grouped-sort cap.
+                const MAX_HEADWISE_ROUTES: usize = 4096;
+                let chunk_tokens = (MAX_HEADWISE_ROUTES / heads.max(1)).max(1);
                 let x = x.to_dtype(DType::F32)?.contiguous()?;
-                if _prefill {
-                    matmul.forward_prefill(&x, &ids)
-                } else {
-                    matmul.forward(&x, &ids)
+                if tokens <= chunk_tokens {
+                    let ids = Tensor::arange(0u32, heads as u32, x.device())?
+                        .reshape((1, heads))?
+                        .repeat((tokens, 1))?;
+                    return if _prefill {
+                        matmul.forward_prefill(&x, &ids)
+                    } else {
+                        matmul.forward(&x, &ids)
+                    };
                 }
+                let base_ids =
+                    Tensor::arange(0u32, heads as u32, x.device())?.reshape((1, heads))?;
+                let mut chunks = Vec::with_capacity(tokens.div_ceil(chunk_tokens));
+                for start in (0..tokens).step_by(chunk_tokens) {
+                    let len = (tokens - start).min(chunk_tokens);
+                    let x_chunk = x.narrow(0, start, len)?.contiguous()?;
+                    let ids = base_ids.repeat((len, 1))?;
+                    let out = if _prefill {
+                        matmul.forward_prefill(&x_chunk, &ids)?
+                    } else {
+                        matmul.forward(&x_chunk, &ids)?
+                    };
+                    chunks.push(out);
+                }
+                let refs: Vec<&Tensor> = chunks.iter().collect();
+                Tensor::cat(&refs, 0).map_err(Into::into)
             }
             Self::Dense(weights) => {
                 let mut outputs = Vec::with_capacity(heads);

@@ -68,6 +68,91 @@ fn read_exact_at_moving_cursor(
     Ok(())
 }
 
+/// Read contiguous bytes starting at `offset` directly into multiple target
+/// buffers using a single vectored positional read (`preadv`) on macOS.
+pub(crate) fn read_exact_vectored_at(
+    file: &File,
+    bufs: &mut [&mut [u8]],
+    offset: u64,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if bufs.len() == 1 {
+            return read_exact_at(file, bufs[0], offset);
+        }
+        const MAX_STACK_IOV: usize = 16;
+        if bufs.len() <= MAX_STACK_IOV {
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; MAX_STACK_IOV];
+            let mut count = 0usize;
+            for slice in bufs.iter_mut() {
+                if !slice.is_empty() {
+                    iovs[count] = libc::iovec {
+                        iov_base: slice.as_mut_ptr().cast::<libc::c_void>(),
+                        iov_len: slice.len(),
+                    };
+                    count += 1;
+                }
+            }
+            let fd = file.as_raw_fd();
+            let mut cur = 0usize;
+            let mut cur_offset = offset;
+            while cur < count {
+                let off = libc::off_t::try_from(cur_offset)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                // SAFETY: `iovs[cur..count]` points to valid disjoint `&mut [u8]`
+                // spans borrowed for the duration of this call.
+                let n = unsafe {
+                    libc::preadv(
+                        fd,
+                        iovs[cur..count].as_ptr(),
+                        (count - cur) as libc::c_int,
+                        off,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if n == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                let mut advanced = n as usize;
+                cur_offset = cur_offset
+                    .checked_add(advanced as u64)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                while cur < count && advanced > 0 {
+                    if advanced >= iovs[cur].iov_len {
+                        advanced -= iovs[cur].iov_len;
+                        cur += 1;
+                    } else {
+                        // SAFETY: `advanced < iovs[cur].iov_len` stays inside the slice.
+                        iovs[cur].iov_base =
+                            unsafe { iovs[cur].iov_base.cast::<u8>().add(advanced).cast() };
+                        iovs[cur].iov_len -= advanced;
+                        advanced = 0;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    let mut cur_offset = offset;
+    for slice in bufs.iter_mut() {
+        read_exact_at(file, slice, cur_offset)?;
+        cur_offset = cur_offset
+            .checked_add(slice.len() as u64)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    }
+    Ok(())
+}
+
 /// Test fixtures extend files far past their written bytes. Unix makes such
 /// files sparse; Windows allocates them unless the file is marked sparse.
 #[cfg(test)]

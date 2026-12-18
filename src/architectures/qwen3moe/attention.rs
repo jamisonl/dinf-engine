@@ -225,17 +225,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn metal_device() -> Result<Option<Device>> {
-        match Device::new_metal(0) {
-            Ok(device) => Ok(Some(device)),
-            Err(error)
-                if std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none()
-                    && std::env::var_os("DINF_REQUIRE_METAL").is_none() =>
-            {
-                eprintln!("Metal unavailable: {error}");
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(crate::test_metal_device())
     }
 
     #[cfg(target_os = "macos")]

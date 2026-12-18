@@ -302,7 +302,18 @@ fn validate_header_budget<R: Read + Seek>(file: &mut R, file_size: u64) -> Resul
                 && tensor_type == 20
                 && dimensions == 2
                 && shape[..2] == [256, 768022850];
-            let disk_engram = maya_engram || coder_engram;
+            let flash_1214_engram = split_no
+                == Some(crate::deepseek41_1214::ENGRAM_PART_INDEX as u64)
+                && split_count == Some(6)
+                && split_tensors == Some(1043)
+                && tensor_count == 1
+                && file_size
+                    == crate::deepseek41_1214::PARTS[crate::deepseek41_1214::ENGRAM_PART_INDEX].0
+                && name.matches(b"per_layer_token_embd.weight")
+                && tensor_type == 20
+                && dimensions == 2
+                && shape[..2] == [256, 768022850];
+            let disk_engram = maya_engram || coder_engram || flash_1214_engram;
             // The official Inkling 2 MXFP8 expert banks keep each 32-weight
             // block's UE8M0 exponent as one byte beside the F8_E4M3 weights:
             // `[in / 32, out, experts]`, within the usual caps.
@@ -1144,6 +1155,60 @@ mod tests {
         file.as_file()
             .set_len_sparse(crate::gsq_coder::PARTS[5].0 + 1)
             .unwrap();
+        assert!(validate_gguf_header_budget(file.as_file_mut()).is_err());
+    }
+
+    #[test]
+    fn flash_1214_engram_cap_exception_is_exact() {
+        use crate::deepseek4_gguf::{RawGgufContent, fixtures::sparse};
+        use candle_core::quantized::gguf_file::Value;
+        let engram_bytes =
+            crate::deepseek41_1214::PARTS[crate::deepseek41_1214::ENGRAM_PART_INDEX].0;
+        let md = std::collections::HashMap::from([
+            (
+                "split.no".into(),
+                Value::U16(crate::deepseek41_1214::ENGRAM_PART_INDEX as u16),
+            ),
+            ("split.count".into(), Value::U16(6)),
+            ("split.tensors.count".into(), Value::U32(1043)),
+        ]);
+        let name = "per_layer_token_embd.weight";
+        let (mut file, _) = sparse(&md, &[(name, &[768022850, 256], 20, 0)]);
+        file.as_file().set_len_sparse(engram_bytes).unwrap();
+        validate_gguf_header_budget(file.as_file_mut()).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let content = RawGgufContent::read(file.as_file_mut()).unwrap();
+        assert!(
+            content
+                .load_tensor(file.as_file_mut(), name, &candle_core::Device::Cpu)
+                .is_err()
+        );
+
+        for (key, value) in [
+            ("split.no", 5),
+            ("split.count", 7),
+            ("split.tensors.count", 1044),
+        ] {
+            let mut changed = md.clone();
+            changed.insert(key.into(), Value::U32(value));
+            let (mut file, _) = sparse(&changed, &[(name, &[768022850, 256], 20, 0)]);
+            file.as_file().set_len_sparse(engram_bytes).unwrap();
+            assert!(
+                validate_gguf_header_budget(file.as_file_mut()).is_err(),
+                "accepted wrong {key}"
+            );
+        }
+        for (name, shape, dtype) in [
+            ("other.weight", [768022850, 256], 20),
+            (name, [768022851, 256], 20),
+            (name, [768022850, 256], 0),
+        ] {
+            let (mut file, _) = sparse(&md, &[(name, &shape, dtype, 0)]);
+            file.as_file().set_len_sparse(engram_bytes).unwrap();
+            assert!(validate_gguf_header_budget(file.as_file_mut()).is_err());
+        }
+        let (mut file, _) = sparse(&md, &[(name, &[768022850, 256], 20, 0)]);
+        file.as_file().set_len_sparse(engram_bytes + 1).unwrap();
         assert!(validate_gguf_header_budget(file.as_file_mut()).is_err());
     }
 

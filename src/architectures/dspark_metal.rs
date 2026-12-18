@@ -242,7 +242,77 @@ kernel void dspark_quantize_f16_to_q4_0(
   }
 }
 
-template <uint T, uint R, uint NSG>
+inline float dspark_q4_0_half_dot(device const uchar *blk, float sumy, thread const float *yl, uint il) {
+  const float d = float(*(device const half *)blk);
+  const ushort4 qs = *(device const packed_ushort4 *)(blk + 2 + il);
+  float2 acc = float2(0.0f);
+  acc.x += yl[0] * float(qs.x & 0x000Fu) + yl[1] * float(qs.x & 0x0F00u)
+         + yl[2] * float(qs.y & 0x000Fu) + yl[3] * float(qs.y & 0x0F00u)
+         + yl[4] * float(qs.z & 0x000Fu) + yl[5] * float(qs.z & 0x0F00u)
+         + yl[6] * float(qs.w & 0x000Fu) + yl[7] * float(qs.w & 0x0F00u);
+  acc.y += yl[8]  * float(qs.x & 0x00F0u) + yl[9]  * float(qs.x & 0xF000u)
+         + yl[10] * float(qs.y & 0x00F0u) + yl[11] * float(qs.y & 0xF000u)
+         + yl[12] * float(qs.z & 0x00F0u) + yl[13] * float(qs.z & 0xF000u)
+         + yl[14] * float(qs.w & 0x00F0u) + yl[15] * float(qs.w & 0xF000u);
+  return d * (sumy * -8.0f + acc.x + acc.y);
+}
+
+// Single-row Q4_0 matvec: 16 lanes per 2 rows (4 rows/SG, 2 SGs/TG = 8 rows/TG)
+// so in_dim=2304 (72 blocks) executes 9 exact iterations with zero warp tail.
+kernel void dspark_q4_0_mv_1(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant Q8MvParams &p [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  const uint nb = p.in_dim >> 5;
+  const ushort sub = lane & 15u;
+  const uint half_sg = lane >> 4;
+  const uint first_row = (group.x * 2u + simd) * 4u + half_sg * 2u;
+  const uint ix = sub >> 1;
+  const uint il = (sub & 1u) << 3;
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  device const uchar *r0 = first_row + 0u < p.out_dim ? w + ulong(first_row + 0u) * ulong(nb) * 18ul : w;
+  device const uchar *r1 = first_row + 1u < p.out_dim ? w + ulong(first_row + 1u) * ulong(nb) * 18ul : w;
+  for (uint ib = ix; ib < nb; ib += 8u) {
+    device const float4 *xb = (device const float4 *)(x + (ib << 5) + il);
+    const float4 a0 = xb[0];
+    const float4 a1 = xb[1];
+    const float4 b0 = xb[4];
+    const float4 b1 = xb[5];
+    const float sumy = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w))
+                     + ((b0.x + b0.y) + (b0.z + b0.w)) + ((b1.x + b1.y) + (b1.z + b1.w));
+    const float yl[16] = {
+      a0.x, a0.y * (1.0f / 256.0f), a0.z, a0.w * (1.0f / 256.0f),
+      a1.x, a1.y * (1.0f / 256.0f), a1.z, a1.w * (1.0f / 256.0f),
+      b0.x * (1.0f / 16.0f), b0.y * (1.0f / 4096.0f), b0.z * (1.0f / 16.0f), b0.w * (1.0f / 4096.0f),
+      b1.x * (1.0f / 16.0f), b1.y * (1.0f / 4096.0f), b1.z * (1.0f / 16.0f), b1.w * (1.0f / 4096.0f),
+    };
+    const ulong boff = ulong(ib) * 18ul;
+    if (first_row + 0u < p.out_dim) { s0 += dspark_q4_0_half_dot(r0 + boff, sumy, yl, il); }
+    if (first_row + 1u < p.out_dim) { s1 += dspark_q4_0_half_dot(r1 + boff, sumy, yl, il); }
+  }
+  s0 += simd_shuffle_xor(s0, 8);
+  s0 += simd_shuffle_xor(s0, 4);
+  s0 += simd_shuffle_xor(s0, 2);
+  s0 += simd_shuffle_xor(s0, 1);
+  s1 += simd_shuffle_xor(s1, 8);
+  s1 += simd_shuffle_xor(s1, 4);
+  s1 += simd_shuffle_xor(s1, 2);
+  s1 += simd_shuffle_xor(s1, 1);
+  if (sub == 0u) {
+    if (first_row + 0u < p.out_dim) { y[first_row + 0u] = s0; }
+    if (first_row + 1u < p.out_dim) { y[first_row + 1u] = s1; }
+  }
+}
+
+// Multi-row Q4_0 matvec: 16 lanes per 2 output rows (4 rows/SG, 2 SGs/TG = 8 rows/TG)
+// so in_dim=2304 (72 blocks) executes 9 exact iterations with zero warp tail,
+// packed_ushort4 weight loads, and half4 register reuse of x across both rows.
+template <uint T>
 kernel void dspark_q4_0_mv_rows(
     device const uchar *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -251,72 +321,86 @@ kernel void dspark_q4_0_mv_rows(
     uint3 group [[threadgroup_position_in_grid]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  const uint nb = p.in_dim / 32;
-  const uint row_bytes = nb * 18;
-  const uint first = (group.x * NSG + simd) * R;
-  const uint ix = lane / 2; // 0..15 (16 blocks per step)
-  const uint il = lane % 2; // 0..1 (8 bytes = 8 lo + 8 hi weights per lane)
+  constexpr uint R = 2;
+  const uint nb = p.in_dim >> 5;
+  const ulong row_bytes = ulong(nb) * 18ul;
+  const ushort sub = lane & 15u;
+  const uint half_sg = lane >> 4;
+  const uint first_row = (group.x * 2u + simd) * 4u + half_sg * 2u;
+  const uint ix = sub >> 1;
+  const uint il = (sub & 1u) << 3;
   float sums[R][T];
   #pragma unroll
   for (uint r = 0; r < R; ++r) {
     #pragma unroll
-    for (uint t = 0; t < T; ++t) {
-      sums[r][t] = 0.0f;
-    }
+    for (uint t = 0; t < T; ++t) { sums[r][t] = 0.0f; }
   }
-  for (uint ib = ix; ib < nb; ib += 16) {
-    const uint x_lo = ib * 32 + il * 8;
-    const uint x_hi = x_lo + 16;
+  device const uchar *rptr[R];
+  #pragma unroll
+  for (uint r = 0; r < R; ++r) {
+    rptr[r] = (first_row + r < p.out_dim) ? (w + ulong(first_row + r) * row_bytes) : w;
+  }
+  for (uint ib = ix; ib < nb; ib += 8u) {
+    const uint x_lo = (ib << 5) + il;
+    const uint x_hi = x_lo + 16u;
+    half4 xl0[T], xl1[T], xh0[T], xh1[T];
+    #pragma unroll
+    for (uint t = 0; t < T; ++t) {
+      device const float4 *xl = (device const float4 *)(x + ulong(t) * p.in_dim + x_lo);
+      device const float4 *xh = (device const float4 *)(x + ulong(t) * p.in_dim + x_hi);
+      xl0[t] = half4(xl[0]);
+      xl1[t] = half4(xl[1]);
+      xh0[t] = half4(xh[0]);
+      xh1[t] = half4(xh[1]);
+    }
+    const ulong boff = ulong(ib) * 18ul;
     #pragma unroll
     for (uint r = 0; r < R; ++r) {
-      const uint o = first + r;
-      if (o < p.out_dim) {
-        device const uchar *blk = w + ulong(o) * row_bytes + ulong(ib) * 18;
+      if (first_row + r < p.out_dim) {
+        device const uchar *blk = rptr[r] + boff;
         const float d = float(*(device const half *)blk);
-        device const ushort *q16 = (device const ushort *)(blk + 2 + il * 8);
-        const uint p0 = q16[0];
-        const uint p1 = q16[1];
-        const uint p2 = q16[2];
-        const uint p3 = q16[3];
-        const float4 lo0 = float4(int(p0 & 15) - 8, int((p0 >> 8) & 15) - 8,
-                                  int(p1 & 15) - 8, int((p1 >> 8) & 15) - 8);
-        const float4 lo1 = float4(int(p2 & 15) - 8, int((p2 >> 8) & 15) - 8,
-                                  int(p3 & 15) - 8, int((p3 >> 8) & 15) - 8);
-        const float4 hi0 = float4(int((p0 >> 4) & 15) - 8, int(p0 >> 12) - 8,
-                                  int((p1 >> 4) & 15) - 8, int(p1 >> 12) - 8);
-        const float4 hi1 = float4(int((p2 >> 4) & 15) - 8, int(p2 >> 12) - 8,
-                                  int((p3 >> 4) & 15) - 8, int(p3 >> 12) - 8);
+        const ushort4 qs = *(device const packed_ushort4 *)(blk + 2 + il);
+        const half4 lo0 = half4(qs.x & 0x000Fu, (qs.x >> 8) & 0x000Fu,
+                                qs.y & 0x000Fu, (qs.y >> 8) & 0x000Fu) - 8.0h;
+        const half4 lo1 = half4(qs.z & 0x000Fu, (qs.z >> 8) & 0x000Fu,
+                                qs.w & 0x000Fu, (qs.w >> 8) & 0x000Fu) - 8.0h;
+        const half4 hi0 = half4((qs.x >> 4) & 0x000Fu, qs.x >> 12,
+                                (qs.y >> 4) & 0x000Fu, qs.y >> 12) - 8.0h;
+        const half4 hi1 = half4((qs.z >> 4) & 0x000Fu, qs.z >> 12,
+                                (qs.w >> 4) & 0x000Fu, qs.w >> 12) - 8.0h;
         #pragma unroll
         for (uint t = 0; t < T; ++t) {
-          device const float4 *xl = (device const float4 *)(x + ulong(t) * p.in_dim + x_lo);
-          device const float4 *xh = (device const float4 *)(x + ulong(t) * p.in_dim + x_hi);
-          sums[r][t] += (dot(lo0, xl[0]) + dot(lo1, xl[1]) + dot(hi0, xh[0]) + dot(hi1, xh[1])) * d;
+          sums[r][t] += (float(dot(lo0, xl0[t]) + dot(lo1, xl1[t]))
+                       + float(dot(hi0, xh0[t]) + dot(hi1, xh1[t]))) * d;
         }
       }
     }
   }
   #pragma unroll
   for (uint r = 0; r < R; ++r) {
-    const uint o = first + r;
+    const uint o = first_row + r;
     #pragma unroll
     for (uint t = 0; t < T; ++t) {
-      const float total = simd_sum(sums[r][t]);
-      if (lane == 0 && o < p.out_dim) {
-        y[ulong(t) * p.out_dim + o] = total;
+      float s = sums[r][t];
+      s += simd_shuffle_xor(s, 8);
+      s += simd_shuffle_xor(s, 4);
+      s += simd_shuffle_xor(s, 2);
+      s += simd_shuffle_xor(s, 1);
+      if (sub == 0u && o < p.out_dim) {
+        y[ulong(t) * p.out_dim + o] = s;
       }
     }
   }
 }
 
-typedef decltype(dspark_q4_0_mv_rows<1, 4, 2>) dspark_q4_mv_fn;
-template [[host_name("dspark_q4_mv_1")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<1, 4, 2>;
-template [[host_name("dspark_q4_mv_2")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<2, 4, 2>;
-template [[host_name("dspark_q4_mv_3")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<3, 4, 2>;
-template [[host_name("dspark_q4_mv_4")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<4, 4, 2>;
-template [[host_name("dspark_q4_mv_5")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<5, 2, 4>;
-template [[host_name("dspark_q4_mv_6")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<6, 2, 4>;
-template [[host_name("dspark_q4_mv_7")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<7, 2, 4>;
-template [[host_name("dspark_q4_mv_8")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<8, 2, 4>;
+typedef decltype(dspark_q4_0_mv_rows<2>) dspark_q4_mv_fn;
+template [[host_name("dspark_q4_mv_2")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<2>;
+template [[host_name("dspark_q4_mv_3")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<3>;
+template [[host_name("dspark_q4_mv_4")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<4>;
+template [[host_name("dspark_q4_mv_5")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<5>;
+template [[host_name("dspark_q4_mv_6")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<6>;
+template [[host_name("dspark_q4_mv_7")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<7>;
+template [[host_name("dspark_q4_mv_8")]] kernel dspark_q4_mv_fn dspark_q4_0_mv_rows<8>;
 
 // ---- Fused feature mix + RMSNorm ----
 
@@ -1485,9 +1569,12 @@ fn library(device: &candle_core::MetalDevice) -> Result<candle_metal_kernels::me
     if let Some(lib) = libraries.lock().unwrap().get(&device.id()) {
         return Ok(lib.clone());
     }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let lib = device
         .metal_device()
-        .new_library_with_source(DSPARK_MSL, None)
+        .new_library_with_source(DSPARK_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     libraries.lock().unwrap().insert(device.id(), lib.clone());
     Ok(lib)
@@ -1617,7 +1704,7 @@ const Q8_SWIGLU_KERNELS: [&str; 8] = [
 ];
 
 const Q4_MV_KERNELS: [&str; 8] = [
-    "dspark_q4_mv_1",
+    "dspark_q4_0_mv_1",
     "dspark_q4_mv_2",
     "dspark_q4_mv_3",
     "dspark_q4_mv_4",
@@ -1824,7 +1911,7 @@ pub(super) fn q4_0_matvec_rows(
         flags: 0,
     };
     let name = Q4_MV_KERNELS[rows - 1];
-    let threads = if rows <= 4 { 64 } else { 128 };
+    let threads = 64;
     let encoder = device.command_encoder()?;
     encoder.set_label(name);
     let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();

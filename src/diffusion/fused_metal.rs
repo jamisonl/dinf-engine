@@ -11,9 +11,21 @@ use candle_core::{
 use candle_metal_kernels::metal::{ComputePipeline, Library};
 #[cfg(target_arch = "aarch64")]
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
-use objc2_metal::{MTLCompileOptions, MTLSize};
 #[cfg(target_arch = "aarch64")]
-use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLGPUFamily};
+use objc2_metal::MTLGPUFamily;
+use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLSize};
+
+fn legacy_norm_threads(width: usize, max_threads: usize) -> Option<usize> {
+    if width == 0 || max_threads < 32 {
+        return None;
+    }
+    let max_pow2 = 1usize << max_threads.ilog2();
+    let threads = (width / 2)
+        .next_power_of_two()
+        .clamp(32, 1024)
+        .min(max_pow2);
+    (threads >= 32 && threads.is_power_of_two()).then_some(threads)
+}
 
 struct Programs {
     library: Library,
@@ -150,22 +162,42 @@ impl CustomOp2 for NormScale {
             operation
         };
         let pipeline = pipeline(device, operation, x.dtype())?;
-        // Preserve the legacy reduction unless the native BF16 path is selected.
-        let threads = (width / 2)
-            .next_power_of_two()
-            .clamp(32, 1024)
-            .min(pipeline.max_total_threads_per_threadgroup());
-        #[cfg(target_arch = "aarch64")]
-        let threads = if self.native_bf16 {
-            let threads = native_norm_threads(xl.dims(), x.dtype(), self.eps).ok_or_else(|| {
-                candle_core::Error::Msg("native norm shape exceeds bounds".into())
-            })?;
-            if !native_norm_pipeline_admits(device, &pipeline, threads) {
-                candle_core::bail!("native norm pipeline exceeds device limits");
+        // Preserve the legacy power-of-two reduction unless the native BF16 path is selected.
+        let threads = {
+            #[cfg(target_arch = "aarch64")]
+            let use_native = self.native_bf16;
+            #[cfg(not(target_arch = "aarch64"))]
+            let use_native = false;
+            if use_native {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let threads =
+                        native_norm_threads(xl.dims(), x.dtype(), self.eps).ok_or_else(|| {
+                            candle_core::Error::Msg("native norm shape exceeds bounds".into())
+                        })?;
+                    if !native_norm_pipeline_admits(device, &pipeline, threads) {
+                        candle_core::bail!("native norm pipeline exceeds device limits");
+                    }
+                    threads
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                unreachable!()
+            } else {
+                let threads =
+                    legacy_norm_threads(width, pipeline.max_total_threads_per_threadgroup())
+                        .ok_or_else(|| {
+                            candle_core::Error::Msg(
+                                "diffusion normalization threadgroup limit below 32".into(),
+                            )
+                        })?;
+                if pipeline.as_ref().threadExecutionWidth() != 32
+                    || pipeline.as_ref().staticThreadgroupMemoryLength()
+                        > device.metal_device().as_ref().maxThreadgroupMemoryLength()
+                {
+                    candle_core::bail!("diffusion normalization pipeline exceeds device limits");
+                }
+                threads
             }
-            threads
-        } else {
-            threads
         };
         let output = device
             .new_buffer_builder()
@@ -394,7 +426,7 @@ fn native_norm_threads(dims: &[usize], dtype: DType, eps: f32) -> Option<usize> 
     }
     let width = *dims.last()?;
     let count = dims.iter().try_fold(1_usize, |n, d| n.checked_mul(*d))?;
-    if width > 4096 || count > 16 * 1024 * 1024 {
+    if width > 4096 || u32::try_from(count).is_err() {
         return None;
     }
     Some(width.div_ceil(4))
@@ -431,6 +463,14 @@ pub(super) fn try_native_norm_scale(
         return Ok(None);
     }
     let device = input.device().as_metal_device()?;
+    let max_buffer_bytes = device.metal_device().as_ref().maxBufferLength();
+    if input
+        .elem_count()
+        .checked_mul(DType::BF16.size_in_bytes())
+        .is_none_or(|bytes| bytes > max_buffer_bytes)
+    {
+        return Ok(None);
+    }
     let os =
         NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
             majorVersion: 15,
@@ -478,6 +518,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_norm_threads_rounds_non_pow2_limits_down() {
+        // Non-power-of-two pipeline threadgroup caps must round down to a power of
+        // two so row_sum never drops partial sums in shared[64..final_stride].
+        assert_eq!(legacy_norm_threads(4096, 768), Some(512));
+        assert_eq!(legacy_norm_threads(4096, 640), Some(512));
+        assert_eq!(legacy_norm_threads(4096, 896), Some(512));
+        assert_eq!(legacy_norm_threads(4096, 384), Some(256));
+        assert_eq!(legacy_norm_threads(4096, 1024), Some(1024));
+        assert_eq!(legacy_norm_threads(128, 768), Some(64));
+        assert_eq!(legacy_norm_threads(31, 768), Some(32));
+        assert_eq!(legacy_norm_threads(4096, 31), None);
+        assert_eq!(legacy_norm_threads(0, 1024), None);
+    }
+
+    #[test]
     #[cfg(target_arch = "aarch64")]
     fn native_bf16_norm_checks_bounds_before_copies() -> Result<()> {
         assert_eq!(
@@ -488,8 +543,21 @@ mod tests {
             native_norm_threads(&[1, 4096, 1, 4096], DType::BF16, 1e-6),
             Some(1024)
         );
+        // Step 0 at 1024x1024 (text + 4096 tokens) and 2048x2048 (text + 16384 tokens)
+        // must both stay on the native BF16 norm path without falling back.
+        assert_eq!(
+            native_norm_threads(&[4097, 4096], DType::BF16, 1e-6),
+            Some(1024)
+        );
+        assert_eq!(
+            native_norm_threads(&[20480, 4096], DType::BF16, 1e-6),
+            Some(1024)
+        );
         assert_eq!(native_norm_threads(&[1, 4097], DType::BF16, 1e-6), None);
-        assert_eq!(native_norm_threads(&[4097, 4096], DType::BF16, 1e-6), None);
+        assert_eq!(
+            native_norm_threads(&[1_048_576, 4096], DType::BF16, 1e-6),
+            None
+        );
         assert_eq!(
             native_norm_threads(&[usize::MAX, 2], DType::BF16, 1e-6),
             None
@@ -514,7 +582,7 @@ mod tests {
         assert!(try_native_norm_scale(&x, &x.narrow(0, 0, 1)?, 1e-6)?.is_none());
         assert!(try_native_norm_scale(&x, &cpu, 1e-6)?.is_none());
         // This huge view uses one stored value. A decline must precede its copy.
-        let large = Tensor::zeros((1, 1), DType::BF16, &device)?.broadcast_as((4097, 4096))?;
+        let large = Tensor::zeros((1, 1), DType::BF16, &device)?.broadcast_as((1_048_576, 4096))?;
         assert!(try_native_norm_scale(&large, &large, 1e-6)?.is_none());
         Ok(())
     }

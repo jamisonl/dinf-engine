@@ -171,7 +171,12 @@ impl QwenImagePipeline {
     /// loading tensor weights or reserving a generation slot.
     pub fn validate_request(&self, prompt: &str, options: &ImageGenerationOptions) -> Result<()> {
         validate_options(prompt, options)?;
-        prompt_tokens(&self.tokenizer, prompt)?;
+        let (ids, _) = prompt_tokens(&self.tokenizer, prompt)?;
+        validate_prompt_ids(
+            &ids,
+            self.text_config.text_config.max_position_embeddings,
+            self.text_config.text_config.vocab_size,
+        )?;
         FlowMatchEuler::new(
             &self.scheduler_config,
             options.steps,
@@ -194,6 +199,11 @@ impl QwenImagePipeline {
         validate_options(prompt, options)?;
         check_cancelled(cancelled)?;
         let (ids, drop_index) = prompt_tokens(&self.tokenizer, prompt)?;
+        validate_prompt_ids(
+            &ids,
+            self.text_config.text_config.max_position_embeddings,
+            self.text_config.text_config.vocab_size,
+        )?;
         let h = options.height as usize / 16;
         let w = options.width as usize / 16;
         let schedule = FlowMatchEuler::new(&self.scheduler_config, options.steps, h * w)?;
@@ -383,6 +393,24 @@ fn prompt_tokens(tokenizer: &Tokenizer, prompt: &str) -> Result<(Vec<u32>, usize
     Ok((ids, system.len()))
 }
 
+fn validate_prompt_ids(
+    ids: &[u32],
+    max_position_embeddings: usize,
+    vocab_size: usize,
+) -> Result<()> {
+    ensure!(
+        ids.len() <= max_position_embeddings,
+        "encoded prompt length {} exceeds text encoder max_position_embeddings {max_position_embeddings}",
+        ids.len()
+    );
+    if let Some(&bad_id) = ids.iter().find(|&&id| id as usize >= vocab_size) {
+        anyhow::bail!(
+            "encoded prompt contains token ID {bad_id} outside text encoder vocab_size {vocab_size}"
+        );
+    }
+    Ok(())
+}
+
 fn initial_noise(
     seed: u64,
     channels: usize,
@@ -480,6 +508,9 @@ mod tests {
         );
         assert!(validate_options("a cat", &defaults).is_ok());
         assert!(check_cancelled(&AtomicBool::new(true)).is_err());
+        assert!(validate_prompt_ids(&[0, 1, 7], 4, 8).is_ok());
+        assert!(validate_prompt_ids(&[0, 1, 2, 3, 4], 4, 8).is_err());
+        assert!(validate_prompt_ids(&[0, 8], 4, 8).is_err());
     }
 }
 

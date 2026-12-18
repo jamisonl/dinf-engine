@@ -148,7 +148,7 @@ pub struct Gemma4Stage {
     embedding: Option<GemmaEmbedding>,
     blocks: Vec<TransformerBlock>,
     output_norm: Option<RmsNorm>,
-    lm_head: Option<QMatMul>,
+    lm_head: Option<GemmaQMatMul>,
     is_head: bool,
     is_tail: bool,
     hidden_dim: usize,
@@ -500,6 +500,7 @@ struct RopeTables {
 struct RopeTableEntry {
     start_pos: usize,
     seq_len: usize,
+    positions: Vec<usize>,
     cos: Tensor,
     sin: Tensor,
 }
@@ -516,6 +517,7 @@ impl RopeTables {
         let mut entries = self.entries.lock().unwrap();
         let slot = &mut entries[usize::from(sliding)];
         if let Some(entry) = slot.as_ref()
+            && entry.positions.is_empty()
             && entry.start_pos == start_pos
             && entry.seq_len == seq_len
             && entry.cos.device().same_device(device)
@@ -526,6 +528,33 @@ impl RopeTables {
         *slot = Some(RopeTableEntry {
             start_pos,
             seq_len,
+            positions: Vec::new(),
+            cos: cos.clone(),
+            sin: sin.clone(),
+        });
+        Ok((cos, sin))
+    }
+
+    fn get_positions(
+        &self,
+        sliding: bool,
+        positions: &[usize],
+        device: &Device,
+        build: impl FnOnce() -> Result<(Tensor, Tensor)>,
+    ) -> Result<(Tensor, Tensor)> {
+        let mut entries = self.entries.lock().unwrap();
+        let slot = &mut entries[usize::from(sliding)];
+        if let Some(entry) = slot.as_ref()
+            && entry.positions.as_slice() == positions
+            && entry.cos.device().same_device(device)
+        {
+            return Ok((entry.cos.clone(), entry.sin.clone()));
+        }
+        let (cos, sin) = build()?;
+        *slot = Some(RopeTableEntry {
+            start_pos: 0,
+            seq_len: positions.len(),
+            positions: positions.to_vec(),
             cos: cos.clone(),
             sin: sin.clone(),
         });
@@ -533,9 +562,17 @@ impl RopeTables {
     }
 }
 
+enum MlpInputProjections {
+    #[cfg(target_os = "macos")]
+    Grouped { projection: GemmaQMatMul },
+    Separate {
+        gate_proj: GemmaQMatMul,
+        up_proj: GemmaQMatMul,
+    },
+}
+
 struct Mlp {
-    gate_proj: GemmaQMatMul,
-    up_proj: GemmaQMatMul,
+    input_projections: MlpInputProjections,
     down_proj: GemmaQMatMul,
 }
 
@@ -561,11 +598,81 @@ impl GemmaQMatMul {
         Ok(Self::Candle(qtensor_to_qmatmul(qt)?))
     }
 
+    #[cfg(target_os = "macos")]
+    fn try_grouped(qts: &[Arc<QTensor>], device: &Device) -> Result<Option<Self>> {
+        Ok(
+            super::tensor_qmatmul_metal::MetalTensorQMatMul::try_from_qtensors(qts, device)?
+                .map(Self::MetalTensor),
+        )
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::Candle(matmul) => matmul.forward(x).map_err(Into::into),
             #[cfg(target_os = "macos")]
-            Self::MetalTensor(matmul) => matmul.forward(x).map_err(Into::into),
+            Self::MetalTensor(matmul) => {
+                // Batched decode presents [batch, 1, hidden] or [batch, hidden].
+                // Flattening batch into the token dimension lets MetalTensorQMatMul
+                // read each quantized weight once across all lanes via K-split GEMM.
+                if x.rank() == 3 && x.dim(0)? > 1 && x.dim(1)? == 1 {
+                    let (batch, _, in_dim) = x.dims3()?;
+                    let flat = x.reshape((1, batch, in_dim))?;
+                    let out = matmul.forward(&flat)?;
+                    let out_dim = out.dim(2)?;
+                    return out.reshape((batch, 1, out_dim)).map_err(Into::into);
+                }
+                if x.rank() == 2 && x.dim(0)? > 1 {
+                    let (batch, in_dim) = x.dims2()?;
+                    let flat = x.reshape((1, batch, in_dim))?;
+                    let out = matmul.forward(&flat)?;
+                    let out_dim = out.dim(2)?;
+                    return out.reshape((batch, out_dim)).map_err(Into::into);
+                }
+                matmul.forward(x).map_err(Into::into)
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_geglu(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::MetalTensor(matmul) => {
+                if x.rank() == 3 && x.dim(0)? > 1 && x.dim(1)? == 1 {
+                    let (batch, _, in_dim) = x.dims3()?;
+                    let flat = x.reshape((1, batch, in_dim))?;
+                    let Some(out) = matmul.forward_geglu(&flat)? else {
+                        return Ok(None);
+                    };
+                    let out_dim = out.dim(2)?;
+                    return Ok(Some(out.reshape((batch, 1, out_dim))?));
+                }
+                matmul.forward_geglu(x).map_err(Into::into)
+            }
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_geglu_half(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.forward_geglu_half(x).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn supports_half_input(&self, tokens: usize) -> bool {
+        match self {
+            Self::MetalTensor(matmul) => matmul.supports_half_input(tokens),
+            Self::Candle(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_half_input(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::MetalTensor(matmul) => matmul.forward_half_input(x).map_err(Into::into),
+            Self::Candle(_) => Ok(None),
         }
     }
 
@@ -683,25 +790,63 @@ impl Attention {
             let q = outputs.pop().unwrap();
             (q, k, v)
         } else {
-            let started = profile.then(Instant::now);
-            let q = self.q_proj.forward(x)?;
-            if let Some(started) = started {
-                finish_profile_region(x.device(), started, &Q_PROJ_NS)?;
-            }
-            let started = profile.then(Instant::now);
-            let k = self.k_proj.forward(x)?;
-            if let Some(started) = started {
-                finish_profile_region(x.device(), started, &K_PROJ_NS)?;
-            }
-            let started = profile.then(Instant::now);
-            let v = match &self.v_proj {
-                Some(v_proj) => v_proj.forward(x)?,
-                None => k.clone(),
+            #[cfg(target_os = "macos")]
+            let shared_half_qkv = if !profile
+                && b_sz == 1
+                && seq_len >= 32
+                && x.dtype() == DType::F32
+                && self.q_proj.supports_half_input(seq_len)
+                && self.k_proj.supports_half_input(seq_len)
+                && self
+                    .v_proj
+                    .as_ref()
+                    .is_none_or(|v| v.supports_half_input(seq_len))
+            {
+                let x_half = x.to_dtype(DType::F16)?.contiguous()?;
+                match (
+                    self.q_proj.forward_half_input(&x_half)?,
+                    self.k_proj.forward_half_input(&x_half)?,
+                ) {
+                    (Some(q), Some(k)) => {
+                        let v = match &self.v_proj {
+                            Some(v_proj) => match v_proj.forward_half_input(&x_half)? {
+                                Some(v) => v,
+                                None => v_proj.forward(x)?,
+                            },
+                            None => k.clone(),
+                        };
+                        Some((q, k, v))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
-            if let Some(started) = started {
-                finish_profile_region(x.device(), started, &V_PROJ_NS)?;
+            #[cfg(not(target_os = "macos"))]
+            let shared_half_qkv: Option<(Tensor, Tensor, Tensor)> = None;
+            if let Some(qkv) = shared_half_qkv {
+                qkv
+            } else {
+                let started = profile.then(Instant::now);
+                let q = self.q_proj.forward(x)?;
+                if let Some(started) = started {
+                    finish_profile_region(x.device(), started, &Q_PROJ_NS)?;
+                }
+                let started = profile.then(Instant::now);
+                let k = self.k_proj.forward(x)?;
+                if let Some(started) = started {
+                    finish_profile_region(x.device(), started, &K_PROJ_NS)?;
+                }
+                let started = profile.then(Instant::now);
+                let v = match &self.v_proj {
+                    Some(v_proj) => v_proj.forward(x)?,
+                    None => k.clone(),
+                };
+                if let Some(started) = started {
+                    finish_profile_region(x.device(), started, &V_PROJ_NS)?;
+                }
+                (q, k, v)
             }
-            (q, k, v)
         };
 
         let started = profile.then(Instant::now);
@@ -722,145 +867,258 @@ impl Attention {
                 )
             },
         )?;
-        // Per-head RMSNorm, NeoX rotation and the [batch, heads, seq, dim]
-        // layout in one dispatch each for Q and K. The tables hold exactly
-        // this step's rows, so they start at row zero.
-        let fused_norm_rope: Option<(Tensor, Tensor, Tensor)> = {
-            #[cfg(target_os = "macos")]
-            {
-                if self.rope_dim == self.head_dim && !profile {
-                    let q = super::fused_norm_metal::try_fused_head_rms_norm_rope(
-                        &q,
-                        &self.q_norm.weight,
-                        &cos,
-                        &sin,
-                        0,
-                        b_sz,
-                        seq_len,
-                        self.num_heads,
+        // On Metal, fuse Q/K per-head RMSNorm + NeoX RoPE, unweighted V
+        // per-head RMSNorm, and F16 KV cache append into one dispatch whenever
+        // dense F16 cache storage is active (or initialized on first prefill).
+        #[cfg(target_os = "macos")]
+        let metal_fused_qkv_kv: Option<(Tensor, Tensor, Tensor)> = if self.rope_dim == self.head_dim
+            && !profile
+            && super::fused_norm_metal::can_fuse_qkv_head_rms_norm_rope_kv_append(
+                &q,
+                &k,
+                &v,
+                &self.q_norm.weight,
+                &self.k_norm.weight,
+                &cos,
+                &sin,
+                0,
+                b_sz,
+                seq_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            ) {
+            match kv_cache {
+                Some(KvCache::PreallocatedF16(dense)) => {
+                    let (k_cache, v_cache, append_start) = dense.reserve(seq_len)?;
+                    if let Some(q_out) =
+                        super::fused_norm_metal::try_fused_qkv_head_rms_norm_rope_kv_append(
+                            &q,
+                            &k,
+                            &v,
+                            &self.q_norm.weight,
+                            &self.k_norm.weight,
+                            &cos,
+                            &sin,
+                            &k_cache,
+                            &v_cache,
+                            append_start,
+                            0,
+                            b_sz,
+                            seq_len,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.q_norm.eps as f32,
+                            self.k_norm.eps as f32,
+                            self.rms_norm_eps as f32,
+                        )?
+                    {
+                        dense.commit(seq_len)?;
+                        let (k_active, v_active) = dense.active_f16()?;
+                        Some((q_out, k_active, v_active))
+                    } else {
+                        None
+                    }
+                }
+                None if self.quant_config.is_none() && b_sz == 1 => {
+                    let mut fresh = super::PreallocatedKvCache::empty_f16(
+                        self.num_kv_heads,
                         self.head_dim,
-                        self.q_norm.eps as f32,
+                        seq_len,
+                        q.device(),
                     )?;
-                    let k = super::fused_norm_metal::try_fused_head_rms_norm_rope(
+                    let (k_cache, v_cache, append_start) = fresh.reserve(seq_len)?;
+                    if let Some(q_out) =
+                        super::fused_norm_metal::try_fused_qkv_head_rms_norm_rope_kv_append(
+                            &q,
+                            &k,
+                            &v,
+                            &self.q_norm.weight,
+                            &self.k_norm.weight,
+                            &cos,
+                            &sin,
+                            &k_cache,
+                            &v_cache,
+                            append_start,
+                            0,
+                            b_sz,
+                            seq_len,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.q_norm.eps as f32,
+                            self.k_norm.eps as f32,
+                            self.rms_norm_eps as f32,
+                        )?
+                    {
+                        fresh.commit(seq_len)?;
+                        let (k_active, v_active) = fresh.active_f16()?;
+                        *kv_cache = Some(KvCache::PreallocatedF16(fresh));
+                        Some((q_out, k_active, v_active))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let metal_fused_qkv_kv: Option<(Tensor, Tensor, Tensor)> = None;
+
+        let (q, mut k, mut v, rotation) = if let Some((q, k, v)) = metal_fused_qkv_kv {
+            super::profiling::mark_region(x.device(), "attn.norm_rope_kv");
+            (q, k, v, None)
+        } else {
+            // Per-head RMSNorm, NeoX rotation and the [batch, heads, seq, dim]
+            // layout in one dispatch each for Q and K. The tables hold exactly
+            // this step's rows, so they start at row zero.
+            let fused_norm_rope: Option<(Tensor, Tensor, Tensor)> = {
+                #[cfg(target_os = "macos")]
+                {
+                    if self.rope_dim == self.head_dim && !profile {
+                        let q = super::fused_norm_metal::try_fused_head_rms_norm_rope(
+                            &q,
+                            &self.q_norm.weight,
+                            &cos,
+                            &sin,
+                            0,
+                            b_sz,
+                            seq_len,
+                            self.num_heads,
+                            self.head_dim,
+                            self.q_norm.eps as f32,
+                        )?;
+                        let k = super::fused_norm_metal::try_fused_head_rms_norm_rope(
+                            &k,
+                            &self.k_norm.weight,
+                            &cos,
+                            &sin,
+                            0,
+                            b_sz,
+                            seq_len,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.k_norm.eps as f32,
+                        )?;
+                        let v = super::fused_norm_metal::try_fused_head_rms_norm_no_weight(
+                            &v,
+                            b_sz,
+                            seq_len,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.rms_norm_eps as f32,
+                        )?;
+                        match (q, k, v) {
+                            (Some(q), Some(k), Some(v)) => Some((q, k, v)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            };
+            if let Some(started) = started.filter(|_| fused_norm_rope.is_some()) {
+                finish_profile_region(x.device(), started, &ROPE_NS)?;
+            }
+            // CUDA: the three head norms, both rotations and the head layout in
+            // one launch. The profile keeps the separate steps it reports.
+            // For one token whose cache has room, the same launch also writes
+            // the new key and value rows into the cache.
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            let mut appended = false;
+            #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+            let appended = false;
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            let fused_norm_rope = if fused_norm_rope.is_none() && !profile {
+                use super::qwen35_decode_layout_cuda::{
+                    DecodeQkvDimensions, KvAppendSlot, try_forward_qkv_head_norm_rope,
+                };
+                let norm_rope = |append: Option<KvAppendSlot>| {
+                    try_forward_qkv_head_norm_rope(
+                        &q,
                         &k,
+                        &v,
+                        &self.q_norm.weight,
                         &self.k_norm.weight,
                         &cos,
                         &sin,
-                        0,
-                        b_sz,
+                        [
+                            self.q_norm.eps as f32,
+                            self.k_norm.eps as f32,
+                            self.rms_norm_eps as f32,
+                        ],
+                        DecodeQkvDimensions {
+                            batch: b_sz,
+                            num_heads: self.num_heads,
+                            num_kv_heads: self.num_kv_heads,
+                            head_dim: self.head_dim,
+                            rope_dims: self.rope_dim.min(self.head_dim),
+                            position: 0,
+                        },
                         seq_len,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        self.k_norm.eps as f32,
-                    )?;
-                    let v = super::fused_norm_metal::try_fused_head_rms_norm_no_weight(
-                        &v,
-                        b_sz,
-                        seq_len,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        self.rms_norm_eps as f32,
-                    )?;
-                    match (q, k, v) {
-                        (Some(q), Some(k), Some(v)) => Some((q, k, v)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
-        };
-        if let Some(started) = started.filter(|_| fused_norm_rope.is_some()) {
-            finish_profile_region(x.device(), started, &ROPE_NS)?;
-        }
-        // CUDA: the three head norms, both rotations and the head layout in
-        // one launch. The profile keeps the separate steps it reports.
-        // For one token whose cache has room, the same launch also writes
-        // the new key and value rows into the cache.
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-        let mut appended = false;
-        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
-        let appended = false;
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-        let fused_norm_rope = if fused_norm_rope.is_none() && !profile {
-            use super::qwen35_decode_layout_cuda::{
-                DecodeQkvDimensions, KvAppendSlot, try_forward_qkv_head_norm_rope,
-            };
-            let norm_rope = |append: Option<KvAppendSlot>| {
-                try_forward_qkv_head_norm_rope(
-                    &q,
-                    &k,
-                    &v,
-                    &self.q_norm.weight,
-                    &self.k_norm.weight,
-                    &cos,
-                    &sin,
-                    [
-                        self.q_norm.eps as f32,
-                        self.k_norm.eps as f32,
-                        self.rms_norm_eps as f32,
-                    ],
-                    DecodeQkvDimensions {
-                        batch: b_sz,
-                        num_heads: self.num_heads,
-                        num_kv_heads: self.num_kv_heads,
-                        head_dim: self.head_dim,
-                        rope_dims: self.rope_dim.min(self.head_dim),
-                        position: 0,
+                        append,
+                    )
+                };
+                let slot = match kv_cache.as_ref() {
+                    Some(KvCache::PreallocatedF16(dense)) if seq_len == 1 => dense
+                        .append_slot(seq_len)
+                        .map(|(k, v, start)| KvAppendSlot { k, v, start }),
+                    _ => None,
+                };
+                match slot {
+                    Some(slot) => match norm_rope(Some(slot))? {
+                        Some(fused) => {
+                            appended = true;
+                            Some(fused)
+                        }
+                        None => norm_rope(None)?,
                     },
-                    seq_len,
-                    append,
-                )
-            };
-            let slot = match kv_cache.as_ref() {
-                Some(KvCache::PreallocatedF16(dense)) if seq_len == 1 => dense
-                    .append_slot(seq_len)
-                    .map(|(k, v, start)| KvAppendSlot { k, v, start }),
-                _ => None,
-            };
-            match slot {
-                Some(slot) => match norm_rope(Some(slot))? {
-                    Some(fused) => {
-                        appended = true;
-                        Some(fused)
-                    }
                     None => norm_rope(None)?,
-                },
-                None => norm_rope(None)?,
-            }
-        } else {
-            fused_norm_rope
-        };
-        let (q, k, v) = if let Some(fused) = fused_norm_rope {
-            fused
-        } else {
-            let (q, k, v) = self.norm_and_rope(q, k, v, b_sz, seq_len, &cos, &sin)?;
-            (q, k, v)
-        };
+                }
+            } else {
+                fused_norm_rope
+            };
+            let (q, k, v) = if let Some(fused) = fused_norm_rope {
+                fused
+            } else {
+                let (q, k, v) = self.norm_and_rope(q, k, v, b_sz, seq_len, &cos, &sin)?;
+                (q, k, v)
+            };
 
-        let started = profile.then(Instant::now);
-        super::profiling::mark_region(x.device(), "attn.norm_rope");
-        let (q, mut k, mut v, rotation) = match kv_cache {
-            // The launch above wrote the rows; count them and take the views.
-            #[cfg(feature = "cuda")]
-            Some(KvCache::PreallocatedF16(dense)) if appended => {
-                dense.commit_append(seq_len);
-                let (k, v) = dense.active_f16()?;
-                (q, k, v, None)
+            let started = profile.then(Instant::now);
+            super::profiling::mark_region(x.device(), "attn.norm_rope");
+            let prepared = match kv_cache {
+                // The launch above wrote the rows; count them and take the views.
+                #[cfg(feature = "cuda")]
+                Some(KvCache::PreallocatedF16(dense)) if appended => {
+                    dense.commit_append(seq_len);
+                    let (k, v) = dense.active_f16()?;
+                    (q, k, v, None)
+                }
+                _ => {
+                    debug_assert!(!appended);
+                    super::prepare_quantized_attention(
+                        kv_cache,
+                        q,
+                        k,
+                        v,
+                        self.quant_config.as_deref(),
+                    )?
+                }
+            };
+            super::profiling::mark_region(x.device(), "attn.kv_append");
+            if let Some(started) = started {
+                finish_profile_region(x.device(), started, &KV_UPDATE_NS)?;
             }
-            _ => {
-                debug_assert!(!appended);
-                super::prepare_quantized_attention(kv_cache, q, k, v, self.quant_config.as_deref())?
-            }
+            prepared
         };
-        super::profiling::mark_region(x.device(), "attn.kv_append");
-        if let Some(started) = started {
-            finish_profile_region(x.device(), started, &KV_UPDATE_NS)?;
-        }
 
         if seq_len == 1
             && let Some(window) = self.sliding_window
@@ -874,8 +1132,37 @@ impl Attention {
         }
 
         let started = profile.then(Instant::now);
+        #[cfg(target_os = "macos")]
+        if !profile
+            && seq_len >= 32
+            && b_sz == 1
+            && rotation.is_none()
+            && bidirectional_spans.is_empty()
+            && self.o_proj.supports_half_input(seq_len)
+            && let Some(attn_tm_f16) =
+                super::flash_attention_metal::try_flash_attention_token_major_f16(
+                    &q,
+                    &k,
+                    &v,
+                    self.sliding_window.unwrap_or(0),
+                    self.scale as f32,
+                )?
+        {
+            super::profiling::mark_region(x.device(), "attn.sdpa");
+            if let Some(output) = self.o_proj.forward_half_input(&attn_tm_f16)? {
+                super::profiling::mark_region(x.device(), "attn.o_proj");
+                return Ok(output);
+            }
+        }
         let decode = if seq_len == 1 {
-            super::try_cuda_decode_sdpa(&q, &k, &v, self.scale as f32)?
+            #[cfg(target_os = "macos")]
+            {
+                super::sdpa_f16kv_metal::try_decode_gqa(&q, &k, &v, self.scale as f32)?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                super::try_cuda_decode_sdpa(&q, &k, &v, self.scale as f32)?
+            }
         } else {
             None
         };
@@ -922,7 +1209,9 @@ impl Attention {
         }
         let started = profile.then(Instant::now);
         #[cfg(target_os = "macos")]
-        let attn_output = if let Some(output) =
+        let attn_output = if seq_len == 1 && attn_output.is_contiguous() {
+            attn_output.to_dtype(x.dtype())?.reshape((b_sz, 1, ()))?
+        } else if let Some(output) =
             super::qkv_layout_metal::try_fused_attention_output_layout(&attn_output)?
         {
             output
@@ -960,6 +1249,7 @@ impl Attention {
         #[cfg(not(target_os = "macos"))]
         let attn_output = attn_output.to_dtype(x.dtype())?;
         let output = self.o_proj.forward(&attn_output)?;
+        super::profiling::mark_region(x.device(), "attn.o_proj");
         if let Some(started) = started {
             finish_profile_region(x.device(), started, &O_PROJ_NS)?;
         }
@@ -1117,27 +1407,57 @@ impl Attention {
         let q = self.q_norm.forward(&q)?;
         let k = self.k_norm.forward(&k)?;
         let v = rms_norm_no_weight(&v, self.rms_norm_eps)?;
+        let (cos, sin) = self.rope_tables.get_positions(
+            self.sliding_window.is_some(),
+            positions,
+            q.device(),
+            || {
+                rope_cos_sin_positions(
+                    self.rope_dim,
+                    self.rope_theta,
+                    positions,
+                    q.device(),
+                    self.rope_freqs.as_ref(),
+                )
+            },
+        )?;
+        let lane_indices: Vec<usize> = (0..batch).collect();
+        let (q, k) = if let Some((q_rot, k_rot)) =
+            super::try_metal_ragged_rope(&q, &k, &cos, &sin, &lane_indices, true)?
+        {
+            (q_rot, k_rot)
+        } else {
+            let mut qs = Vec::with_capacity(batch);
+            let mut ks = Vec::with_capacity(batch);
+            for lane in 0..batch {
+                let cos_l = cos.narrow(0, lane, 1)?;
+                let sin_l = sin.narrow(0, lane, 1)?;
+                qs.push(apply_rotary_emb(
+                    &q.narrow(0, lane, 1)?,
+                    self.rope_dim,
+                    &cos_l,
+                    &sin_l,
+                )?);
+                ks.push(apply_rotary_emb(
+                    &k.narrow(0, lane, 1)?,
+                    self.rope_dim,
+                    &cos_l,
+                    &sin_l,
+                )?);
+            }
+            let q_refs: Vec<&Tensor> = qs.iter().collect();
+            let k_refs: Vec<&Tensor> = ks.iter().collect();
+            (Tensor::cat(&q_refs, 0)?, Tensor::cat(&k_refs, 0)?)
+        };
         let n_rep = self.num_heads / self.num_kv_heads;
         let mut outputs = Vec::with_capacity(batch);
 
-        for lane in 0..batch {
-            let (cos, sin) = rope_cos_sin(
-                self.rope_dim,
-                self.rope_theta,
-                positions[lane],
-                1,
-                q.device(),
-                self.rope_freqs.as_ref(),
-            )?;
-            let q = apply_rotary_emb(&q.narrow(0, lane, 1)?, self.rope_dim, &cos, &sin)?;
-            let k = apply_rotary_emb(&k.narrow(0, lane, 1)?, self.rope_dim, &cos, &sin)?;
+        for (lane, cache) in caches.iter_mut().enumerate().take(batch) {
+            let q = q.narrow(0, lane, 1)?;
+            let k = k.narrow(0, lane, 1)?;
             let v = v.narrow(0, lane, 1)?;
-            let (mut k, mut v) = super::kv_cache_update_native(
-                &mut *caches[lane],
-                k,
-                v,
-                self.quant_config.as_deref(),
-            )?;
+            let (mut k, mut v) =
+                super::kv_cache_update_native(cache, k, v, self.quant_config.as_deref())?;
             if let Some(window) = self.sliding_window {
                 let kv_seq = k.dim(2)?;
                 if kv_seq > window {
@@ -1146,7 +1466,13 @@ impl Attention {
                     v = v.narrow(2, offset, window)?;
                 }
             }
-            let output = if let Some(output) =
+            #[cfg(target_os = "macos")]
+            let metal_gqa = super::sdpa_f16kv_metal::try_decode_gqa(&q, &k, &v, self.scale as f32)?;
+            #[cfg(not(target_os = "macos"))]
+            let metal_gqa: Option<Tensor> = None;
+            let output = if let Some(output) = metal_gqa {
+                output
+            } else if let Some(output) =
                 super::try_fused_f16_sdpa(&q, &k, &v, false, self.scale as f32)?
             {
                 output
@@ -1160,10 +1486,7 @@ impl Attention {
         }
 
         let output_refs = outputs.iter().collect::<Vec<_>>();
-        let output = Tensor::cat(&output_refs, 0)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((batch, 1, ()))?;
+        let output = Tensor::cat(&output_refs, 0)?.reshape((batch, 1, ()))?;
         self.o_proj.forward(&output)
     }
 }
@@ -1171,11 +1494,52 @@ impl Attention {
 impl Mlp {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let profile = layer_profile_enabled();
+        #[cfg(target_os = "macos")]
+        if let MlpInputProjections::Grouped { projection } = &self.input_projections {
+            if !profile
+                && x.rank() == 3
+                && self.down_proj.supports_half_input(x.dim(1)?)
+                && let Some(activated_half) = projection.forward_geglu_half(x)?
+            {
+                super::profiling::mark_region(x.device(), "ffn.gate_up");
+                if let Some(output) = self.down_proj.forward_half_input(&activated_half)? {
+                    super::profiling::mark_region(x.device(), "ffn.down");
+                    return Ok(output);
+                }
+            }
+            if !profile && let Some(activated) = projection.forward_geglu(x)? {
+                super::profiling::mark_region(x.device(), "ffn.gate_up");
+                let output = self.down_proj.forward(&activated)?;
+                super::profiling::mark_region(x.device(), "ffn.down");
+                return Ok(output);
+            }
+            let started = profile.then(Instant::now);
+            let gate_up = projection.forward(x)?;
+            if let Some(started) = started {
+                finish_profile_region(x.device(), started, &FFN_GATE_NS)?;
+            }
+            let started = profile.then(Instant::now);
+            let activated = geglu_packed(&gate_up)?;
+            super::profiling::mark_region(x.device(), "ffn.gate_up");
+            if let Some(started) = started {
+                finish_profile_region(x.device(), started, &FFN_ACTIVATION_NS)?;
+            }
+            let started = profile.then(Instant::now);
+            let output = self.down_proj.forward(&activated)?;
+            super::profiling::mark_region(x.device(), "ffn.down");
+            if let Some(started) = started {
+                finish_profile_region(x.device(), started, &FFN_DOWN_NS)?;
+            }
+            return Ok(output);
+        }
+        let MlpInputProjections::Separate { gate_proj, up_proj } = &self.input_projections else {
+            unreachable!()
+        };
         #[cfg(feature = "cuda")]
         if !profile
             && let (Some(gate), Some(up), Some(down)) = (
-                self.gate_proj.candle(),
-                self.up_proj.candle(),
+                gate_proj.candle(),
+                up_proj.candle(),
                 self.down_proj.candle(),
             )
             && let Some(activated) = super::dense_qmatmul_cuda::gelu_gate_up(x, gate, up)?
@@ -1187,7 +1551,7 @@ impl Mlp {
         }
         #[cfg(feature = "cuda")]
         let grouped = if !profile {
-            match (self.gate_proj.candle(), self.up_proj.candle()) {
+            match (gate_proj.candle(), up_proj.candle()) {
                 (Some(gate), Some(up)) => super::dense_qmatmul_cuda::forward(x, &[gate, up])?,
                 _ => None,
             }
@@ -1203,12 +1567,12 @@ impl Mlp {
             (gate, up)
         } else {
             let started = profile.then(Instant::now);
-            let up = self.up_proj.forward(x)?;
+            let up = up_proj.forward(x)?;
             if let Some(started) = started {
                 finish_profile_region(x.device(), started, &FFN_UP_NS)?;
             }
             let started = profile.then(Instant::now);
-            let gate = self.gate_proj.forward(x)?;
+            let gate = gate_proj.forward(x)?;
             if let Some(started) = started {
                 finish_profile_region(x.device(), started, &FFN_GATE_NS)?;
             }
@@ -1216,11 +1580,13 @@ impl Mlp {
         };
         let started = profile.then(Instant::now);
         let activated = gelu_mul(&gate, &up)?;
+        super::profiling::mark_region(x.device(), "ffn.gate_up");
         if let Some(started) = started {
             finish_profile_region(x.device(), started, &FFN_ACTIVATION_NS)?;
         }
         let started = profile.then(Instant::now);
         let output = self.down_proj.forward(&activated)?;
+        super::profiling::mark_region(x.device(), "ffn.down");
         if let Some(started) = started {
             finish_profile_region(x.device(), started, &FFN_DOWN_NS)?;
         }
@@ -1264,8 +1630,11 @@ impl TransformerBlock {
                 return self.moe_tail(moe, residual, &x_attn, next_norm);
             }
             let (attn_out, ffn_in) = self.post_attention(residual, &x_attn)?;
+            super::profiling::mark_region(residual.device(), "post_attn");
             let ffn_out = self.feed_forward(&attn_out, &ffn_in)?;
-            return self.post_ffn(&attn_out, &ffn_out, next_norm);
+            let out = self.post_ffn(&attn_out, &ffn_out, next_norm)?;
+            super::profiling::mark_region(residual.device(), "post_ffn");
+            return Ok(out);
         }
         let started = profile.then(Instant::now);
         let x_attn = self.attn_post_norm.forward(&x_attn)?;
@@ -1514,12 +1883,26 @@ fn qtensor_to_qmatmul(qt: Arc<QTensor>) -> Result<QMatMul> {
     QMatMul::from_arc(qt).map_err(Into::into)
 }
 
-fn lm_head_forward(lm_head: &QMatMul, hidden: &Tensor) -> Result<Tensor> {
-    #[cfg(feature = "cuda")]
-    if let Some(logits) = super::dense_qmatmul_cuda::forward_one_to_f32(hidden, lm_head)? {
+fn apply_logit_softcap(logits: Tensor, cap: f64) -> Result<Tensor> {
+    if cap <= 0.0 {
         return Ok(logits);
     }
-    lm_head.forward(hidden).map_err(Into::into)
+    #[cfg(target_os = "macos")]
+    if let Some(capped) = super::fused_norm_metal::try_fused_logit_softcap(&logits, cap as f32)? {
+        return Ok(capped);
+    }
+    let logits = (logits * (1.0 / cap))?.tanh()?;
+    Ok((logits * cap)?)
+}
+
+fn lm_head_forward(lm_head: &GemmaQMatMul, hidden: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(candle_head) = lm_head.candle()
+        && let Some(logits) = super::dense_qmatmul_cuda::forward_one_to_f32(hidden, candle_head)?
+    {
+        return Ok(logits);
+    }
+    lm_head.forward(hidden)
 }
 
 impl Gemma4Stage {
@@ -1555,10 +1938,12 @@ impl Gemma4Stage {
             let embd = tensors
                 .get("token_embd.weight")
                 .context("missing token_embd.weight for head stage")?;
-            // On CUDA the packed table stays packed and lookups dequantize
-            // only the selected rows; a dense F32 copy of a 262k-row table
-            // costs several GiB of device memory.
-            if device.is_cuda() && embd.device().is_cuda() {
+            // On CUDA and Metal the packed table stays packed and lookups
+            // dequantize only the selected rows; a dense F32 copy of a 262k-row
+            // table costs several GiB of device memory and startup time.
+            if (device.is_cuda() && embd.device().is_cuda())
+                || (device.is_metal() && embd.device().is_metal())
+            {
                 Some(GemmaEmbedding::Packed(Arc::clone(embd)))
             } else {
                 Some(GemmaEmbedding::Dense(embd.as_ref().dequantize(&device)?))
@@ -1599,7 +1984,7 @@ impl Gemma4Stage {
                 .remove("output.weight")
                 .or_else(|| tensors.remove("token_embd.weight"))
                 .context("missing output.weight or token_embd.weight for tail stage")?;
-            Some(qtensor_to_qmatmul(head)?)
+            Some(GemmaQMatMul::from_qtensor(head, &device)?)
         } else {
             None
         };
@@ -1657,7 +2042,11 @@ impl Gemma4Stage {
 
         let mut normed = None;
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            let next_norm = self.blocks.get(layer_idx + 1).map(|next| &next.attn_norm);
+            let next_norm = self
+                .blocks
+                .get(layer_idx + 1)
+                .map(|next| &next.attn_norm)
+                .or(self.output_norm.as_ref());
             let mut layer_caches = Vec::with_capacity(batch);
             for cache in &mut next_caches {
                 let kv = match cache[layer_idx].take() {
@@ -1680,12 +2069,12 @@ impl Gemma4Stage {
             }
         }
 
-        let normed = self.output_norm.as_ref().unwrap().forward(&hidden_states)?;
-        let mut logits = lm_head_forward(self.lm_head.as_ref().unwrap(), &normed.squeeze(1)?)?;
-        if self.final_logit_softcapping > 0.0 {
-            logits = (logits * (1.0 / self.final_logit_softcapping))?.tanh()?;
-            logits = (logits * self.final_logit_softcapping)?;
-        }
+        let normed = match normed {
+            Some(normed) => normed,
+            None => self.output_norm.as_ref().unwrap().forward(&hidden_states)?,
+        };
+        let logits = lm_head_forward(self.lm_head.as_ref().unwrap(), &normed.squeeze(1)?)?;
+        let logits = apply_logit_softcap(logits, self.final_logit_softcapping)?;
         let outputs = (0..batch)
             .map(|lane| logits.narrow(0, lane, 1)?.squeeze(0).map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
@@ -1735,12 +2124,21 @@ impl Gemma4Stage {
         };
         validate_attention_spans(&bidirectional_spans, start_pos, seq_len)?;
 
+        let fuse_output_norm = self.is_tail && output_logits && seq_len == 1;
         let mut normed = None;
         for (i, block) in self.blocks.iter().enumerate() {
             if seq_len == 1 {
                 crate::decode_layer_boundary(i);
             }
-            let next_norm = self.blocks.get(i + 1).map(|next| &next.attn_norm);
+            let next_norm = self
+                .blocks
+                .get(i + 1)
+                .map(|next| &next.attn_norm)
+                .or_else(|| {
+                    fuse_output_norm
+                        .then_some(self.output_norm.as_ref())
+                        .flatten()
+                });
             let carried = normed.take();
             (hidden_states, normed) = with_kv_cache(&mut cache[i], |kv| {
                 block.forward(
@@ -1756,18 +2154,23 @@ impl Gemma4Stage {
         }
 
         if self.is_tail && output_logits {
-            let normed = self.output_norm.as_ref().unwrap().forward(&hidden_states)?;
             let last_hidden = if seq_len > 1 {
-                normed.i((.., seq_len - 1, ..))?
+                let last_token = hidden_states.i((.., seq_len - 1, ..))?.contiguous()?;
+                self.output_norm.as_ref().unwrap().forward(&last_token)?
             } else {
-                normed.squeeze(1)?
+                match normed {
+                    Some(normed) => normed.squeeze(1)?,
+                    None => self
+                        .output_norm
+                        .as_ref()
+                        .unwrap()
+                        .forward(&hidden_states)?
+                        .squeeze(1)?,
+                }
             };
             let logits = lm_head_forward(self.lm_head.as_ref().unwrap(), &last_hidden)?;
-            let mut logits = logits.squeeze(0)?;
-            if self.final_logit_softcapping > 0.0 {
-                logits = (logits * (1.0 / self.final_logit_softcapping))?.tanh()?;
-                logits = (logits * self.final_logit_softcapping)?;
-            }
+            let logits = apply_logit_softcap(logits.squeeze(0)?, self.final_logit_softcapping)?;
+            super::profiling::mark_region(logits.device(), "lm_head");
             Ok(StageOutput::Logits(logits))
         } else {
             Ok(StageOutput::Activations(hidden_states.squeeze(0)?))
@@ -1869,7 +2272,11 @@ impl ModelArchitecture for Gemma4Stage {
         let mut next_batch_cache = Vec::with_capacity(self.blocks.len());
         let mut normed = None;
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            let next_norm = self.blocks.get(layer_idx + 1).map(|next| &next.attn_norm);
+            let next_norm = self
+                .blocks
+                .get(layer_idx + 1)
+                .map(|next| &next.attn_norm)
+                .or(self.output_norm.as_ref());
             let mut batched_cache = match &batch_cache[layer_idx] {
                 Some(cache) => super::clone_decode_layer_cache(cache)?,
                 None => super::pack_decode_layer_cache(caches, layer_idx)?,
@@ -1886,12 +2293,12 @@ impl ModelArchitecture for Gemma4Stage {
             next_batch_cache.push(batched_cache);
         }
 
-        let normed = self.output_norm.as_ref().unwrap().forward(&hidden_states)?;
-        let mut logits = lm_head_forward(self.lm_head.as_ref().unwrap(), &normed.squeeze(1)?)?;
-        if self.final_logit_softcapping > 0.0 {
-            logits = (logits * (1.0 / self.final_logit_softcapping))?.tanh()?;
-            logits = (logits * self.final_logit_softcapping)?;
-        }
+        let normed = match normed {
+            Some(normed) => normed,
+            None => self.output_norm.as_ref().unwrap().forward(&hidden_states)?,
+        };
+        let logits = lm_head_forward(self.lm_head.as_ref().unwrap(), &normed.squeeze(1)?)?;
+        let logits = apply_logit_softcap(logits, self.final_logit_softcapping)?;
         let outputs = (0..batch)
             .map(|lane| logits.narrow(0, lane, 1)?.squeeze(0).map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
@@ -2041,19 +2448,37 @@ fn build_block(
                 .dequantize(device)?,
             eps: md.rms_norm_eps,
         },
-        ffn: Mlp {
-            gate_proj: GemmaQMatMul::from_qtensor(
-                take_block_tensor(tensors, prefix, "ffn_gate.weight")?,
-                device,
-            )?,
-            up_proj: GemmaQMatMul::from_qtensor(
-                take_block_tensor(tensors, prefix, "ffn_up.weight")?,
-                device,
-            )?,
-            down_proj: GemmaQMatMul::from_qtensor(
+        ffn: {
+            let gate_qt = take_block_tensor(tensors, prefix, "ffn_gate.weight")?;
+            let up_qt = take_block_tensor(tensors, prefix, "ffn_up.weight")?;
+            let down_proj = GemmaQMatMul::from_qtensor(
                 take_block_tensor(tensors, prefix, "ffn_down.weight")?,
                 device,
-            )?,
+            )?;
+            #[cfg(target_os = "macos")]
+            let grouped = if gate_qt.dtype() == candle_core::quantized::GgmlDType::Q4K
+                && up_qt.dtype() == candle_core::quantized::GgmlDType::Q4K
+            {
+                GemmaQMatMul::try_grouped(&[Arc::clone(&gate_qt), Arc::clone(&up_qt)], device)?
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let grouped: Option<GemmaQMatMul> = None;
+            let input_projections = match grouped {
+                #[cfg(target_os = "macos")]
+                Some(projection) => MlpInputProjections::Grouped { projection },
+                #[cfg(not(target_os = "macos"))]
+                Some(_) => unreachable!(),
+                None => MlpInputProjections::Separate {
+                    gate_proj: GemmaQMatMul::from_qtensor(gate_qt, device)?,
+                    up_proj: GemmaQMatMul::from_qtensor(up_qt, device)?,
+                },
+            };
+            Mlp {
+                input_projections,
+                down_proj,
+            }
         },
         moe,
         ffn_post_norm: RmsNorm {
@@ -2185,6 +2610,30 @@ fn apply_rotary_emb(x: &Tensor, rope_dim: usize, cos: &Tensor, sin: &Tensor) -> 
     let x_pass = x.narrow(3, rope_dim, head_dim - rope_dim)?;
     let x_rope = candle_nn::rotary_emb::rope(&x_rope.contiguous()?, cos, sin)?;
     Tensor::cat(&[&x_rope, &x_pass.contiguous()?], 3).map_err(Into::into)
+}
+
+fn rope_cos_sin_positions(
+    rope_dim: usize,
+    theta: f64,
+    positions: &[usize],
+    device: &Device,
+    freq_factors: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
+    let half_dim = rope_dim / 2;
+    let inv_freq: Vec<f32> = (0..half_dim)
+        .map(|i| 1.0 / (theta as f32).powf(2.0 * i as f32 / rope_dim as f32))
+        .collect();
+    let inv_freq = Tensor::new(inv_freq.as_slice(), device)?;
+    let pos_f32: Vec<f32> = positions.iter().map(|&p| p as f32).collect();
+    let pos_tensor = Tensor::from_vec(pos_f32, (positions.len(), 1), device)?;
+    let mut angles = pos_tensor.matmul(&inv_freq.reshape((1, half_dim))?)?;
+    if let Some(freq_factors) = freq_factors {
+        let freq_factors = freq_factors
+            .narrow(0, 0, half_dim)?
+            .reshape((1, half_dim))?;
+        angles = angles.broadcast_div(&freq_factors)?;
+    }
+    Ok((angles.cos()?, angles.sin()?))
 }
 
 fn rope_cos_sin(
@@ -2370,8 +2819,10 @@ mod tests {
                 attn_post_norm: norm(4),
                 ffn_norm: norm(4),
                 ffn: Mlp {
-                    gate_proj: matrix(8, 4),
-                    up_proj: matrix(8, 4),
+                    input_projections: MlpInputProjections::Separate {
+                        gate_proj: matrix(8, 4),
+                        up_proj: matrix(8, 4),
+                    },
                     down_proj: matrix(4, 8),
                 },
                 moe: None,
@@ -2379,7 +2830,7 @@ mod tests {
                 layer_output_scale: None,
             }],
             output_norm: Some(norm(4)),
-            lm_head: Some(qmatrix(8, 4)),
+            lm_head: Some(matrix(8, 4)),
             is_head: true,
             is_tail: true,
             hidden_dim: 4,
@@ -2401,7 +2852,7 @@ mod tests {
             )?)
         };
         stage.embedding = Some(GemmaEmbedding::Dense(weights(8, 4)?));
-        stage.lm_head = Some(QMatMul::Tensor(weights(8, 4)?));
+        stage.lm_head = Some(GemmaQMatMul::Candle(QMatMul::Tensor(weights(8, 4)?)));
         stage.blocks[0].attn.k_proj = GemmaQMatMul::Candle(QMatMul::Tensor(weights(4, 4)?));
         stage.blocks[0].attn.v_proj = Some(GemmaQMatMul::Candle(QMatMul::Tensor(weights(4, 4)?)));
         let mut expected = vec![None];

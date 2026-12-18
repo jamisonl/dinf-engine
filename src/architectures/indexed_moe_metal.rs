@@ -1132,7 +1132,8 @@ kernel void DINF_KERNEL_NAME(
     const uint packed_row = row_start + weight_row;
 #endif
     device const DINF_BLOCK_TYPE *row_weights = (device const DINF_BLOCK_TYPE *)(
-        weights + expert * weight_expert_bytes + packed_row * weight_row_bytes);
+        weights + ulong(expert) * ulong(weight_expert_bytes)
+            + ulong(packed_row) * ulong(weight_row_bytes));
     // Activation staging: tile_routes * tile_k values, four per thread per pass.
     constexpr uint input_vectors = tile_routes * tile_k / 4;
     for (uint k_start = 0; k_start < in_dim; k_start += tile_k) {
@@ -1442,7 +1443,9 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
     const uint ltid = tid - (is_up ? half_threads : 0u);
     const uint weight_row = ltid / row_threads;
     const uint weight_part = ltid % row_threads;
-    const uint row_offset = expert * weight_expert_bytes + (row_start + weight_row) * weight_row_bytes;
+    const ulong row_offset =
+        ulong(expert) * ulong(weight_expert_bytes)
+        + ulong(row_start + weight_row) * ulong(weight_row_bytes);
     device const DINF_BLOCK_TYPE *w_row =
         (device const DINF_BLOCK_TYPE *)((is_up ? up_weights : gate_weights) + row_offset);
     threadgroup half *w_tile_data = is_up ? up_tile_data : gate_tile_data;
@@ -1501,7 +1504,9 @@ kernel void DINF_CAT(DINF_KERNEL_NAME, _gate_up)(
 #else
     const uint weight_row = tid / 2;
     const uint weight_part = tid % 2;
-    const uint row_offset = expert * weight_expert_bytes + (row_start + weight_row) * weight_row_bytes;
+    const ulong row_offset =
+        ulong(expert) * ulong(weight_expert_bytes)
+        + ulong(row_start + weight_row) * ulong(weight_row_bytes);
     device const DINF_BLOCK_TYPE *gate_row = (device const DINF_BLOCK_TYPE *)(gate_weights + row_offset);
     device const DINF_BLOCK_TYPE *up_row = (device const DINF_BLOCK_TYPE *)(up_weights + row_offset);
     for (uint k_start = 0; k_start < in_dim; k_start += tile_k) {
@@ -1703,14 +1708,14 @@ kernel void DINF_KERNEL_NAME(
 
     const uint weight_row = tid / 2;
     const short weight_half = short(tid % 2);
-    device const uchar *expert_weights = weights + expert * weight_expert_bytes;
+    device const uchar *expert_weights = weights + ulong(expert) * ulong(weight_expert_bytes);
     for (uint k_start = 0; k_start < in_dim; k_start += tile_k) {
         half4x4 values;
         if (weight_row < valid_rows) {
 #ifdef DINF_F16_WEIGHTS
             device const half *row_weights =
                 (device const half *)(
-                    expert_weights + (row_start + weight_row) * weight_row_bytes);
+                    expert_weights + ulong(row_start + weight_row) * ulong(weight_row_bytes));
             FOR_UNROLL (short index = 0; index < 16; ++index) {
                 values[index / 4][index % 4] =
                     row_weights[k_start + weight_half * 16 + index];
@@ -1718,7 +1723,7 @@ kernel void DINF_KERNEL_NAME(
 #else
             device const DINF_BLOCK_TYPE *row_weights =
                 (device const DINF_BLOCK_TYPE *)(
-                    expert_weights + (row_start + weight_row) * weight_row_bytes);
+                    expert_weights + ulong(row_start + weight_row) * ulong(weight_row_bytes));
             const uint chunk = k_start / 16 + uint(weight_half);
             DINF_DEQUANTIZE(row_weights + chunk / DINF_NL, short(chunk % DINF_NL), values);
 #endif
@@ -3253,6 +3258,10 @@ impl MetalIndexedMoeMatMul {
         )?))
     }
 
+    pub(super) fn accepts_f16_input(&self, device: &candle_core::MetalDevice) -> bool {
+        metal4_indexed_half_input(self.dtype) && metal4_indexed_q4_enabled(device, self.dtype)
+    }
+
     /// SwiGLU experts writing F16 outputs (`silu(gate) * up`) to feed directly
     /// into a Metal 4 half-input down projection (bit-identical to F32 output
     /// staged to half by down_proj, while halving intermediate bandwidth).
@@ -3969,6 +3978,14 @@ impl CustomOp3 for IndexedMoe {
                         candle_core::Error::Msg("indexed MoE threadgroup storage overflow".into())
                     })?
                     .next_multiple_of(16);
+                let max_threadgroup_bytes = objc2_metal::MTLDevice::maxThreadgroupMemoryLength(
+                    device.metal_device().as_ref(),
+                );
+                if threadgroup_bytes > max_threadgroup_bytes {
+                    candle_core::bail!(
+                        "indexed MoE compact threadgroup storage ({threadgroup_bytes} bytes) exceeds device limit ({max_threadgroup_bytes} bytes)"
+                    );
+                }
                 encoder_ref.set_threadgroup_memory_length(0, threadgroup_bytes);
                 encoder_ref.dispatch_thread_groups(
                     objc2_metal::MTLSize {

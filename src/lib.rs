@@ -169,6 +169,7 @@ pub(crate) fn decode_step_variant(variant: usize) {
     #[cfg(not(feature = "cuda"))]
     let _ = variant;
 }
+pub(crate) mod deepseek41_1214;
 pub(crate) mod deepseek4_gguf;
 mod device_stages;
 /// Native image diffusion, independent of autoregressive generation sessions.
@@ -203,6 +204,8 @@ mod turboquant_metal;
 pub mod verified_file;
 /// Vision projector loading and image embedding support.
 pub mod vision;
+/// Native Whisper speech-to-text inference on Candle.
+pub mod whisper;
 
 pub use api::{Engine, EngineBuilder, GenerationOutput};
 pub use gguf_loader::{GgufMetadata, LayerRange, StageMemoryProfile, read_gguf_metadata};
@@ -788,6 +791,7 @@ pub(crate) struct SpeculativeVerification {
     pub(crate) logits: candle_core::Tensor,
     pub(crate) draft_time: Duration,
     pub(crate) target_started: Instant,
+    pub(crate) is_ngram: bool,
     inputs: Vec<u32>,
     captures: Vec<candle_core::Tensor>,
     checkpoint: PipelineStageSessionCheckpoint,
@@ -1044,6 +1048,14 @@ impl PipelineStage {
                 device,
             )?)
         };
+        let native_disk_fingerprint = if let Some(source) = prepared {
+            Some(source.disk_fingerprint()?)
+        } else {
+            stage_tensors
+                .as_ref()
+                .and_then(|tensors| tensors.raw_source.as_ref())
+                .and_then(|source| gguf_loader::raw_source_disk_fingerprint(source))
+        };
         let position = if range.is_solo() {
             StagePosition::Solo
         } else if range.is_head() {
@@ -1133,7 +1145,8 @@ impl PipelineStage {
         let hidden_dim = arch.hidden_dim();
         let vocab_size = arch.vocab_size();
         let fixed_cache_bytes = arch.fixed_cache_bytes(0)?;
-        let disk_model_fingerprint = gguf_path.and_then(disk_kv_cache::file_fingerprint);
+        let disk_model_fingerprint =
+            native_disk_fingerprint.or_else(|| gguf_path.and_then(disk_kv_cache::file_fingerprint));
 
         Ok(Self {
             arch,
@@ -1290,6 +1303,12 @@ impl PipelineStage {
     /// Whether a speculative draft model is attached to this stage.
     pub fn speculative_decoding_enabled(&self) -> bool {
         self.speculative.is_some()
+    }
+
+    /// Whether this stage can run zero-weight prompt-lookup / n-gram
+    /// speculative decoding when no external draft model is attached.
+    pub fn ngram_speculative_available(&self) -> bool {
+        self.speculative.is_none() && self.arch.supports_ngram_speculative()
     }
 
     /// Cap the number of tokens DFlash may propose in one pass, excluding the
@@ -1458,6 +1477,71 @@ impl PipelineStage {
         let resident_attn = other_attn
             .checked_add(allocated)
             .context("draft allocation accounting overflow")?;
+        Ok(retained <= max_attn && resident_attn <= max_attn)
+    }
+
+    fn preflight_ngram_speculative_session(
+        &mut self,
+        state: &PipelineStageSessionState,
+        rows: usize,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&state.kv_token_budget, &self.kv_token_budget)
+                && state.cache.len() == self.cache.len(),
+            "ngram speculative cache belongs to another stage"
+        );
+        if state
+            .next_position
+            .checked_add(rows)
+            .is_none_or(|end| end > self.context_length)
+        {
+            return Ok(false);
+        }
+        let desired = state
+            .kv_cache_tokens
+            .checked_add(rows)
+            .context("ngram speculative KV length overflow")?;
+        if self.max_kv_tokens.is_some_and(|max| desired > max) {
+            return Ok(false);
+        }
+        let allocated = self.predicted_allocation_for_cache(
+            desired,
+            false,
+            state.kv_cache_lane_capacity_tokens,
+            state.kv_cache_allocation_tokens,
+        )?;
+        let additional_attn = allocated
+            .saturating_sub(state.kv_cache_allocation_tokens)
+            .max(rows);
+        let additional_fixed = self
+            .fixed_cache_budget_tokens()
+            .saturating_sub(state.fixed_cache_allocation_tokens);
+        self.release_prompt_cache_under_pressure_for(additional_attn, additional_fixed);
+        let other_attn = self
+            .kv_token_budget
+            .attention_allocated()
+            .checked_sub(state.kv_cache_allocation_tokens)
+            .context("ngram attention allocation accounting underflow")?;
+        let other_fixed = self
+            .kv_token_budget
+            .fixed_allocated()
+            .checked_sub(state.fixed_cache_allocation_tokens)
+            .context("ngram fixed allocation accounting underflow")?;
+        let total_fixed = other_fixed
+            .checked_add(self.fixed_cache_budget_tokens())
+            .context("ngram fixed allocation accounting overflow")?;
+        let max_attn = match self.max_attention_allocation_slots_for_fixed(total_fixed) {
+            Ok(Some(max_attn)) => max_attn,
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        let retained = self
+            .total_kv_cache_tokens()
+            .checked_add(rows)
+            .context("ngram KV length overflow")?;
+        let resident_attn = other_attn
+            .checked_add(allocated)
+            .context("ngram allocation accounting overflow")?;
         Ok(retained <= max_attn && resident_attn <= max_attn)
     }
 
@@ -2723,7 +2807,12 @@ impl PipelineStage {
             &mut self.fixed_cache_allocation_tokens,
             &mut state.fixed_cache_allocation_tokens,
         );
-        let uses_embeddings = matches!(&input, StageInput::Activations { .. });
+        // On Middle and Tail stages, `StageInput::Activations` carries normal
+        // inter-stage hidden states rather than custom/multimodal input
+        // embeddings; treating them as embedded prompts would disable split
+        // RAM and disk prompt caching on all non-Head stages.
+        let uses_embeddings = matches!(self.position, StagePosition::Solo | StagePosition::Head)
+            && matches!(&input, StageInput::Activations { .. });
         let result = self.forward_pass(input, seq_len, start_pos, pass);
         std::mem::swap(&mut self.cache, &mut state.cache);
         std::mem::swap(&mut self.next_position, &mut state.next_position);
@@ -3181,8 +3270,75 @@ impl PipelineStage {
             logits,
             draft_time,
             target_started,
+            is_ngram: false,
             inputs,
             captures,
+            checkpoint,
+        }))
+    }
+
+    /// Verify a zero-weight prompt-lookup / n-gram draft block `[anchor, proposed...]`
+    /// causally against the target model. State remains tentative until
+    /// `commit_speculative_verification` or `abort_speculative_verification`.
+    pub(crate) fn begin_ngram_speculative_verification(
+        &mut self,
+        state: &mut PipelineStageSessionState,
+        anchor: u32,
+        proposed: Vec<u32>,
+        draft_time: Duration,
+    ) -> Result<Option<SpeculativeVerification>> {
+        if proposed.is_empty() || proposed.len() > 7 {
+            return Ok(None);
+        }
+        let total_rows = proposed.len() + 1;
+        if !self.preflight_ngram_speculative_session(state, total_rows)? {
+            return Ok(None);
+        }
+        let start_pos = state.next_position;
+        let mut inputs = Vec::with_capacity(total_rows);
+        inputs.push(anchor);
+        inputs.extend_from_slice(&proposed);
+        let target_started = Instant::now();
+        let checkpoint = self.checkpoint_session_state(state)?;
+        let logits =
+            match self
+                .arch
+                .forward_speculative_verify(&inputs, &mut state.cache, start_pos)
+            {
+                Ok(logits) => logits,
+                Err(error) => {
+                    self.restore_session_checkpoint(state, checkpoint);
+                    return Err(error.context("n-gram target verification failed"));
+                }
+            };
+        if logits.dims() != [inputs.len(), self.vocab_size] {
+            self.restore_session_checkpoint(state, checkpoint);
+            anyhow::bail!("n-gram target verification logit shape changed");
+        }
+        let previous_tokens = state.kv_cache_tokens;
+        let next_tokens = previous_tokens
+            .checked_add(total_rows)
+            .context("n-gram KV token count overflow")?;
+        let (lane_capacity_tokens, allocation_tokens) =
+            architectures::kv_cache_allocation_tokens(&state.cache)?;
+        state.kv_token_budget.replace(previous_tokens, next_tokens);
+        state
+            .kv_token_budget
+            .replace_allocated(state.kv_cache_allocation_tokens, allocation_tokens);
+        state.next_position = start_pos + total_rows;
+        state.kv_cache_tokens = next_tokens;
+        state.kv_cache_lane_capacity_tokens = lane_capacity_tokens;
+        state.kv_cache_allocation_tokens = allocation_tokens;
+        state.revision = state.revision.wrapping_add(1);
+        Ok(Some(SpeculativeVerification {
+            proposed,
+            draft_distributions: None,
+            logits,
+            draft_time,
+            target_started,
+            is_ngram: true,
+            inputs,
+            captures: Vec::new(),
             checkpoint,
         }))
     }
@@ -3245,33 +3401,35 @@ impl PipelineStage {
             state.kv_cache_allocation_tokens = allocation_tokens;
             state.revision = state.revision.wrapping_add(1);
 
-            let captures = verification
-                .captures
-                .iter()
-                .map(|capture| capture.narrow(0, 0, replay_len))
-                .collect::<candle_core::Result<Vec<_>>>()?;
-            let draft = self
-                .speculative
-                .as_ref()
-                .context("no speculative draft is attached")?;
-            let cache = state
-                .speculative_cache
-                .as_mut()
-                .context("session has no DFlash cache")?;
-            let commit_positions = match state.mrope_decode_delta {
-                Some(delta) => Some(MropePositionIds::text_with_delta(
-                    start_pos, delta, replay_len,
-                )?),
-                None => None,
-            };
-            draft.inject_with_anchor_and_positions(
-                cache,
-                &captures,
-                start_pos,
-                verification.inputs.first().copied(),
-                commit_positions.as_ref(),
-            )?;
-            draft.observe_pass_timing(proposed_tokens, pass_elapsed);
+            if !verification.is_ngram {
+                let captures = verification
+                    .captures
+                    .iter()
+                    .map(|capture| capture.narrow(0, 0, replay_len))
+                    .collect::<candle_core::Result<Vec<_>>>()?;
+                let draft = self
+                    .speculative
+                    .as_ref()
+                    .context("no speculative draft is attached")?;
+                let cache = state
+                    .speculative_cache
+                    .as_mut()
+                    .context("session has no DFlash cache")?;
+                let commit_positions = match state.mrope_decode_delta {
+                    Some(delta) => Some(MropePositionIds::text_with_delta(
+                        start_pos, delta, replay_len,
+                    )?),
+                    None => None,
+                };
+                draft.inject_with_anchor_and_positions(
+                    cache,
+                    &captures,
+                    start_pos,
+                    verification.inputs.first().copied(),
+                    commit_positions.as_ref(),
+                )?;
+                draft.observe_pass_timing(proposed_tokens, pass_elapsed);
+            }
             Ok(())
         })();
 
@@ -4373,7 +4531,7 @@ impl PipelineStage {
     pub fn uncontended_prefill_chunk_tokens(&self) -> usize {
         self.arch
             .uncontended_prefill_chunk_tokens()
-            .clamp(1, DEFAULT_PREFILL_CHUNK_TOKENS)
+            .clamp(1, crate::options::MAX_PREFILL_CHUNK_TOKENS)
     }
 
     /// Accelerator scratch one prefill pass of `rows` prompt rows needs on
@@ -4631,7 +4789,38 @@ impl PipelineStage {
         skip_prefix: usize,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<Vec<u32>> {
-        self.generate_inner(tokens, None, params, stop_ids, skip_prefix, &mut on_token)
+        self.generate_inner(
+            tokens,
+            None,
+            params,
+            stop_ids,
+            skip_prefix,
+            &mut || false,
+            &mut on_token,
+        )
+    }
+
+    /// Generate tokens while checking `should_cancel` between every text prefill
+    /// chunk and decode step. Returns early with partial output (and clears any
+    /// incomplete prefill cache) when `should_cancel` becomes true.
+    pub fn generate_cancellable(
+        &mut self,
+        tokens: Vec<u32>,
+        params: &SamplingParams,
+        stop_ids: &[u32],
+        skip_prefix: usize,
+        mut should_cancel: impl FnMut() -> bool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        self.generate_inner(
+            tokens,
+            None,
+            params,
+            stop_ids,
+            skip_prefix,
+            &mut should_cancel,
+            &mut on_token,
+        )
     }
 
     /// Generate from decoder-ready prompt embeddings. `tokens` must describe
@@ -4654,6 +4843,7 @@ impl PipelineStage {
             params,
             stop_ids,
             0,
+            &mut || false,
             &mut on_token,
         )
     }
@@ -4678,6 +4868,7 @@ impl PipelineStage {
             params,
             stop_ids,
             0,
+            &mut || false,
             &mut on_token,
         )
     }
@@ -4704,6 +4895,7 @@ impl PipelineStage {
             params,
             stop_ids,
             0,
+            &mut || false,
             &mut on_token,
         )
     }
@@ -4730,10 +4922,12 @@ impl PipelineStage {
             params,
             stop_ids,
             0,
+            &mut || false,
             &mut on_token,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_inner(
         &mut self,
         tokens: Vec<u32>,
@@ -4741,6 +4935,7 @@ impl PipelineStage {
         params: &SamplingParams,
         stop_ids: &[u32],
         skip_prefix: usize,
+        should_cancel: &mut dyn FnMut() -> bool,
         on_token: &mut impl FnMut(u32) -> bool,
     ) -> Result<Vec<u32>> {
         anyhow::ensure!(
@@ -4811,35 +5006,51 @@ impl PipelineStage {
 
         let forward_start = Instant::now();
         let output = match embedded_prompt {
-            Some(prompt) => match prompt.positions {
-                Some(positions) => self.prefill(
-                    StageInput::positioned_activations_with_spans(
-                        prompt.embeddings,
-                        prompt.bidirectional_spans,
-                        positions,
-                    ),
-                    prompt_len,
-                    0,
-                )?,
-                None => self.prefill(
-                    StageInput::activations_with_spans(
-                        prompt.embeddings,
-                        prompt.bidirectional_spans,
-                    ),
-                    prompt_len,
-                    0,
-                )?,
-            },
-            None => self.prefill_text_prompt(
+            Some(prompt) => {
+                if should_cancel() {
+                    self.clear_active_cache();
+                    return Ok(generated);
+                }
+                match prompt.positions {
+                    Some(positions) => self.prefill(
+                        StageInput::positioned_activations_with_spans(
+                            prompt.embeddings,
+                            prompt.bidirectional_spans,
+                            positions,
+                        )
+                        .with_tokens(tokens.clone()),
+                        prompt_len,
+                        0,
+                    )?,
+                    None => self.prefill(
+                        StageInput::activations_with_spans(
+                            prompt.embeddings,
+                            prompt.bidirectional_spans,
+                        )
+                        .with_tokens(tokens.clone()),
+                        prompt_len,
+                        0,
+                    )?,
+                }
+            }
+            None => match self.prefill_text_prompt(
                 &tokens[effective_skip..],
                 effective_skip,
                 mrope_decode_delta,
-            )?,
+                should_cancel,
+            )? {
+                Some(output) => output,
+                None => return Ok(generated),
+            },
         };
         if sync_after_forward {
             self.device.synchronize()?;
         }
         profile.forward += forward_start.elapsed();
+        if should_cancel() {
+            self.clear_active_cache();
+            return Ok(generated);
+        }
         let logits = match output {
             StageOutput::Logits(l) => l,
             _ => anyhow::bail!("expected logits from solo stage"),
@@ -4883,12 +5094,15 @@ impl PipelineStage {
 
         // Decode: one token at a time
         for _ in 1..params.max_tokens {
+            if should_cancel() {
+                break;
+            }
             let pos = prompt_len + generated.len() - 1;
             let forward_start = Instant::now();
             let input = if let Some(delta) = mrope_decode_delta {
                 let embeddings = self.embed_tokens(&[token])?;
                 let positions = MropePositionIds::text_with_delta(pos, delta, 1)?;
-                StageInput::positioned_activations(embeddings, positions)
+                StageInput::positioned_activations(embeddings, positions).with_tokens(vec![token])
             } else {
                 StageInput::Tokens(vec![token])
             };
@@ -4951,11 +5165,11 @@ impl PipelineStage {
         tokens: &[u32],
         start_pos: usize,
         mrope_decode_delta: Option<i64>,
-    ) -> Result<StageOutput> {
-        let chunk_tokens = self
-            .options
-            .prefill_chunk_tokens
-            .unwrap_or(DEFAULT_PREFILL_CHUNK_TOKENS);
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<StageOutput>> {
+        let chunk_tokens = self.options.prefill_chunk_tokens.unwrap_or_else(|| {
+            DEFAULT_PREFILL_CHUNK_TOKENS.max(self.uncontended_prefill_chunk_tokens())
+        });
         let context = TextRequestContext::new(
             start_pos
                 .checked_add(tokens.len())
@@ -4964,6 +5178,9 @@ impl PipelineStage {
         let result = (|| {
             let mut position = start_pos;
             for chunk in tokens.chunks(chunk_tokens) {
+                if should_cancel() {
+                    return Ok(None);
+                }
                 let end = position
                     .checked_add(chunk.len())
                     .context("text prefill position overflow")?;
@@ -4971,7 +5188,8 @@ impl PipelineStage {
                     Some(delta) => StageInput::positioned_activations(
                         self.embed_tokens(chunk)?,
                         MropePositionIds::text_with_delta(position, delta, chunk.len())?,
-                    ),
+                    )
+                    .with_tokens(chunk.to_vec()),
                     None => StageInput::Tokens(chunk.to_vec()),
                 };
                 let complete = end - start_pos == tokens.len();
@@ -4983,7 +5201,7 @@ impl PipelineStage {
                 };
                 let (output, _) = self.forward_pass(input, chunk.len(), position, pass)?;
                 if complete {
-                    return Ok(output);
+                    return Ok(Some(output));
                 }
                 drop(output);
                 // Metal retains dropped buffers until a device wait. Release
@@ -4995,9 +5213,9 @@ impl PipelineStage {
             }
             anyhow::bail!("text prefill prompt must contain a token")
         })();
-        if result.is_err() {
+        if result.as_ref().is_err() || matches!(result, Ok(None)) {
             // Earlier chunks may already have advanced the cache. Never
-            // expose a partial prompt as reusable state after an error.
+            // expose a partial prompt as reusable state after an error or cancel.
             self.clear_active_cache();
         }
         result
@@ -9964,6 +10182,103 @@ mod session_state_tests {
         assert!(stage.speculative_cache.is_none());
         // Detaching again is a clean no-op.
         stage.detach_speculative_draft()?;
+        Ok(())
+    }
+
+    #[test]
+    fn generate_with_positioned_embeddings_attaches_source_tokens_to_activations() -> Result<()> {
+        struct TokenRecordingArch {
+            seen: Arc<Mutex<Vec<Option<Vec<u32>>>>>,
+        }
+
+        impl ModelArchitecture for TokenRecordingArch {
+            fn forward(
+                &self,
+                input: StageInput,
+                _cache: &mut [Option<LayerCache>],
+                seq_len: usize,
+                _start_pos: usize,
+            ) -> Result<StageOutput> {
+                match input {
+                    StageInput::Tokens(tokens) => {
+                        anyhow::ensure!(tokens.len() == seq_len);
+                        self.seen.lock().unwrap().push(Some(tokens));
+                    }
+                    StageInput::Activations { tensor, tokens, .. } => {
+                        anyhow::ensure!(tensor.dim(0)? == seq_len);
+                        self.seen.lock().unwrap().push(tokens);
+                    }
+                }
+                Ok(StageOutput::Logits(Tensor::new(
+                    &[0.0f32, 1.0],
+                    &Device::Cpu,
+                )?))
+            }
+
+            fn embed_tokens(&self, tokens: &[u32]) -> Result<Tensor> {
+                Tensor::from_vec(
+                    tokens.iter().map(|t| *t as f32).collect::<Vec<_>>(),
+                    (tokens.len(), 1),
+                    &Device::Cpu,
+                )
+                .map_err(Into::into)
+            }
+
+            fn family(&self) -> &str {
+                "token-recording-test"
+            }
+
+            fn hidden_dim(&self) -> usize {
+                1
+            }
+
+            fn layer_count(&self) -> usize {
+                0
+            }
+
+            fn vocab_size(&self) -> usize {
+                2
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut stage = test_stage();
+        stage.arch = Box::new(TokenRecordingArch {
+            seen: Arc::clone(&seen),
+        });
+        stage.cache.clear();
+        stage.vocab_size = 2;
+        let prompt = vec![0u32, 1, 0];
+        let embeddings = Tensor::ones((3, 1), DType::F32, &Device::Cpu)?;
+        let positions = MropePositionIds::new(vec![0, 1, 1], vec![0, 1, 2], vec![0, 1, 1])?;
+        let params = SamplingParams {
+            temperature: 0.0,
+            seed: Some(1),
+            max_tokens: 3,
+            ..Default::default()
+        };
+        let generated = stage.generate_with_positioned_embeddings(
+            prompt.clone(),
+            embeddings,
+            positions,
+            &params,
+            &[],
+            |_| true,
+        )?;
+        assert_eq!(generated, vec![1, 1, 1]);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0],
+            Some(prompt),
+            "prefill positioned activations must carry prompt token IDs"
+        );
+        assert_eq!(
+            recorded[1],
+            Some(vec![1]),
+            "post-image M-RoPE decode must carry sampled token ID"
+        );
+        assert_eq!(recorded[2], Some(vec![1]));
         Ok(())
     }
 }

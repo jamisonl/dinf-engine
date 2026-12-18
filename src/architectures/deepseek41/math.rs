@@ -145,6 +145,35 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, epsilon: f32) -> Result<Tensor> {
     op.apply(x, weight, x)
 }
 
+/// Paired weighted RMSNorm + BF16 rounding over `[rows, w0 + w1]` with
+/// `weight0: [w0]` and `weight1: [w1]` in one dispatch. Returns contiguous
+/// `([rows, w0], [rows, w1])` views sharing one backing buffer.
+pub(crate) fn rms_norm_pair(
+    xy: &Tensor,
+    weight0: &Tensor,
+    weight1: &Tensor,
+    epsilon: f32,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, total) = rows_width(xy)?;
+    checked(weight0)?;
+    checked(weight1)?;
+    same_device(xy, weight0)?;
+    same_device(xy, weight1)?;
+    let w0 = weight0.dims1()?;
+    let w1 = weight1.dims1()?;
+    if w0 == 0 || w1 == 0 || w0 + w1 != total {
+        candle_core::bail!("V4.1 paired RMS width mismatch");
+    }
+    validate_epsilon(epsilon)?;
+    let mut op = Op::new(Kind::RmsPair, w0, rows, Shape::from(rows * total));
+    op.args.position = w1 as u32;
+    op.args.eps = epsilon;
+    let flat = op.apply(xy, weight0, weight1)?;
+    let first = flat.narrow(0, 0, rows * w0)?.reshape((rows, w0))?;
+    let second = flat.narrow(0, rows * w0, rows * w1)?.reshape((rows, w1))?;
+    Ok((first, second))
+}
+
 fn validate_epsilon(epsilon: f32) -> Result<()> {
     if !epsilon.is_finite() || epsilon <= 0.0 {
         candle_core::bail!("V4.1 RMS epsilon must be positive and finite");
@@ -194,6 +223,10 @@ impl Rope {
             }
         });
         Ok(Self { frequencies })
+    }
+
+    pub(super) fn frequencies(&self) -> &[f32; 32] {
+        &self.frequencies
     }
 
     /// Rotate adjacent pairs in the final 64 columns of [...,128] or [...,512]
@@ -312,10 +345,16 @@ pub fn hc_split(residual: &Tensor, fc: &Tensor, scale: &Tensor, base: &Tensor) -
         same_device(residual, x)?;
     }
     let flat = residual.reshape((1, 4 * width))?;
-    let mut norm = Op::new(Kind::Rms, 4 * width, 1, flat.shape().clone());
-    norm.args.eps = RMS_EPS;
-    let normalized = norm.apply(&flat, &flat, &flat)?;
-    let mix = normalized.matmul(&fc.t()?)?.reshape(24)?;
+    let mix = if residual.device().is_metal() {
+        let mut op = Op::new(Kind::HcMixSingle, 4 * width, 1, Shape::from(vec![24]));
+        op.args.eps = RMS_EPS;
+        op.apply(&flat, fc, fc)?
+    } else {
+        let mut norm = Op::new(Kind::Rms, 4 * width, 1, flat.shape().clone());
+        norm.args.eps = RMS_EPS;
+        let normalized = norm.apply(&flat, &flat, &flat)?;
+        normalized.matmul(&fc.t()?)?.reshape(24)?
+    };
     let packed = Op::new(Kind::HcSplit, 24, 1, Shape::from(vec![24])).apply(&mix, scale, base)?;
     Ok(HcSplit {
         pre: packed.narrow(0, 0, 4)?,
@@ -323,6 +362,69 @@ pub fn hc_split(residual: &Tensor, fc: &Tensor, scale: &Tensor, base: &Tensor) -
         comb: packed.narrow(0, 8, 16)?.reshape((4, 4))?,
         packed,
     })
+}
+
+/// Fused scale + sink softmax: `scores [rows, width]` and `sinks [rows]`
+/// -> `probs [rows, width]`. Replaces `affine + cat + softmax + narrow + contiguous`.
+pub(super) fn sink_softmax(scores: &Tensor, sinks: &Tensor, scale: f32) -> Result<Tensor> {
+    let (rows, width) = scores.dims2()?;
+    checked(scores)?;
+    shape(sinks, &[rows])?;
+    same_device(scores, sinks)?;
+    if rows == 0 || width == 0 {
+        candle_core::bail!("V4.1 sink_softmax requires non-empty scores");
+    }
+    let mut op = Op::new(Kind::SinkSoftmax, width, rows, scores.shape().clone());
+    op.args.eps = scale;
+    op.apply(scores, sinks, sinks)
+}
+
+/// Fused single-row HC collapse (with BF16 boundary) + weighted BF16 RMS norm.
+/// `residual [4,width]`, `previous_pre [4]`, `weight [width]` -> `[1, width]`.
+pub(super) fn hc_collapse_rms(
+    residual: &Tensor,
+    previous_pre: &Tensor,
+    weight: &Tensor,
+    epsilon: f32,
+) -> Result<Tensor> {
+    let (streams, width) = residual.dims2()?;
+    checked(residual)?;
+    if streams != 4 {
+        candle_core::bail!("HC requires four residual streams");
+    }
+    shape(previous_pre, &[4])?;
+    shape(weight, &[width])?;
+    same_device(residual, previous_pre)?;
+    same_device(residual, weight)?;
+    validate_epsilon(epsilon)?;
+    let mut op = Op::new(Kind::CollapseRms, width, 1, Shape::from((1, width)));
+    op.args.mode = 4;
+    op.args.eps = epsilon;
+    op.apply(residual, previous_pre, weight)
+}
+
+/// Fused tile HC collapse + weighted BF16 RMS norm:
+/// `residual [T,4,width]`, `pre [T,stride]`, `weight [width]` -> `[T, width]`.
+pub(super) fn hc_collapse_rms_rows(
+    residual: &Tensor,
+    pre: &Tensor,
+    stride: usize,
+    weight: &Tensor,
+    epsilon: f32,
+) -> Result<Tensor> {
+    let (rows, streams, width) = residual.dims3()?;
+    checked(residual)?;
+    if streams != 4 || !(stride == 4 || stride == 24) || pre.elem_count() != rows * stride {
+        candle_core::bail!("HC tile collapse_rms geometry");
+    }
+    shape(weight, &[width])?;
+    same_device(residual, pre)?;
+    same_device(residual, weight)?;
+    validate_epsilon(epsilon)?;
+    let mut op = Op::new(Kind::CollapseRms, width, rows, Shape::from((rows, width)));
+    op.args.mode = stride as u32;
+    op.args.eps = epsilon;
+    op.apply(residual, pre, weight)
 }
 
 /// Collapse `[4,width]` using PREVIOUS pre `[4]`, then BF16-round to `[width]`.
@@ -384,9 +486,50 @@ pub fn engram_add(
     }
     validate_epsilon(epsilon)?;
     let weight = qnorm.mul(knorm)?;
+    engram_add_weighted(residual, projected_kv, &weight, epsilon)
+}
+
+/// Same as `engram_add` with precomputed `weight = qnorm * knorm` `[4, width]`.
+pub(super) fn engram_add_weighted(
+    residual: &Tensor,
+    projected_kv: &Tensor,
+    weight: &Tensor,
+    epsilon: f32,
+) -> Result<Tensor> {
+    let (streams, width) = residual.dims2()?;
+    checked(residual)?;
+    if streams != 4 {
+        candle_core::bail!("Engram gate requires four residual streams");
+    }
+    shape(projected_kv, &[5, width])?;
+    shape(weight, &[4, width])?;
+    same_device(residual, projected_kv)?;
+    same_device(residual, weight)?;
+    validate_epsilon(epsilon)?;
     let mut op = Op::new(Kind::Engram, width, 4, residual.shape().clone());
     op.args.eps = epsilon;
-    op.apply(residual, projected_kv, &weight)
+    op.apply(residual, projected_kv, weight)
+}
+
+/// Tile-size-invariant dense F32 matmul: `x [rows, width]` @ `weight [out_dim, width]^T`.
+pub(super) fn dense_rows(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    let (rows, width) = x.dims2()?;
+    let (out_dim, w_in) = weight.dims2()?;
+    checked(x)?;
+    checked(weight)?;
+    if rows == 0 || width == 0 || out_dim == 0 || w_in != width {
+        candle_core::bail!("V4.1 dense_rows geometry mismatch");
+    }
+    same_device(x, weight)?;
+    let kind = match rows {
+        2 => Kind::DenseBatch2,
+        3..=4 => Kind::DenseBatch4,
+        5..=8 => Kind::DenseBatch8,
+        _ => Kind::DenseRows,
+    };
+    let mut op = Op::new(kind, width, rows, Shape::from((rows, out_dim)));
+    op.args.mode = out_dim as u32;
+    op.apply(x, weight, weight)
 }
 
 /// Tile HC split: residuals `[T,4,width]` to packed splits `[T,24]` (pre,
@@ -411,15 +554,30 @@ pub fn hc_split_rows(
         same_device(residual, x)?;
     }
     let flat = residual.reshape((rows, 4 * width))?;
-    let mut norm = Op::new(Kind::Rms, 4 * width, rows, flat.shape().clone());
-    norm.args.eps = RMS_EPS;
-    let normalized = norm.apply(&flat, &flat, &flat)?;
-    let mix = Op::new(Kind::HcMix, 4 * width, rows, Shape::from((rows, 24))).apply(
-        &normalized,
-        fc,
-        fc,
-    )?;
+    let mix_kind = match rows {
+        1 => Kind::HcMixSingle,
+        2 => Kind::HcMixBatch2,
+        3..=4 => Kind::HcMixBatch4,
+        5..=8 => Kind::HcMixBatch8,
+        _ => Kind::HcMix,
+    };
+    let mut mix_op = Op::new(mix_kind, 4 * width, rows, Shape::from((rows, 24)));
+    mix_op.args.eps = RMS_EPS;
+    mix_op.args.mode = 1;
+    let mix = mix_op.apply(&flat, fc, fc)?;
     Op::new(Kind::HcSplit, 24, rows, Shape::from((rows, 24))).apply(&mix, scale, base)
+}
+
+/// Tile HC split using native Q8_0 `fc` weights `[24, 20480]`, fusing RMS +
+/// Q8_0 mix + 16-lane parallel Sinkhorn into one Metal kernel.
+#[cfg(target_os = "macos")]
+pub(super) fn hc_split_rows_q8(
+    residual: &Tensor,
+    fc_q8_bytes: &Tensor,
+    scale: &Tensor,
+    base: &Tensor,
+) -> Result<Tensor> {
+    metal::hc_split_rows_q8(residual, fc_q8_bytes, scale, base)
 }
 
 /// Tile collapse: residuals `[T,4,width]` with each row's pre gates taken
@@ -474,6 +632,20 @@ pub fn engram_add_rows(
     op.apply(residual, projected_kv, weight)
 }
 
+/// Batched two-row channelwise pooling over contiguous `[2 * pairs, width]`
+/// `kv` and `gate`, returning `[pairs, width]` with BF16 output rounding.
+pub fn pool_pairs(kv: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    let (rows, width) = kv.dims2()?;
+    checked(kv)?;
+    shape(gate, &[rows, width])?;
+    same_device(kv, gate)?;
+    if rows == 0 || !rows.is_multiple_of(2) {
+        candle_core::bail!("pool_pairs requires a positive even number of rows");
+    }
+    let pairs = rows / 2;
+    Op::new(Kind::PoolPairs, width, pairs, Shape::from((pairs, width))).apply(kv, gate, kv)
+}
+
 /// Six selected expert IDs and unbiased, normalized routing weights.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouterSelection {
@@ -518,32 +690,64 @@ pub fn router_top6(logits: &[f32], bias: Option<&[f32]>) -> Result<RouterSelecti
         probabilities[i] = p;
         scores[i] = p + b;
     }
-    let ntg = n.next_power_of_two();
-    let mut indices: [usize; 1024] = std::array::from_fn(|i| i);
-    let mut k = 2;
-    while k <= ntg {
-        let mut j = k / 2;
-        while j > 0 {
-            for col in 0..ntg {
-                let other = col ^ j;
-                if other <= col {
-                    continue;
-                }
-                let (a, b) = (indices[col], indices[other]);
-                let swap = if col & k == 0 {
-                    a >= n || (b < n && scores[a] < scores[b])
-                } else {
-                    b >= n || (a < n && scores[a] > scores[b])
-                };
-                if swap {
-                    indices.swap(col, other);
-                }
+    // Fast exact O(n) top-6 scan: when the top 6 scores are strictly greater
+    // than all remaining scores and pairwise distinct, descending order is
+    // mathematically unique and bit-identical to the bitonic network. Fall
+    // back to the full bitonic network if any tie touches the top 6.
+    let mut top_scores = [f32::NEG_INFINITY; 6];
+    let mut top_indices = [0usize; 6];
+    let mut max_outside = f32::NEG_INFINITY;
+    for (i, &s) in scores[..n].iter().enumerate() {
+        if s > top_scores[5] {
+            max_outside = max_outside.max(top_scores[5]);
+            let mut pos = 5;
+            while pos > 0 && s > top_scores[pos - 1] {
+                top_scores[pos] = top_scores[pos - 1];
+                top_indices[pos] = top_indices[pos - 1];
+                pos -= 1;
             }
-            j /= 2;
+            top_scores[pos] = s;
+            top_indices[pos] = i;
+        } else {
+            max_outside = max_outside.max(s);
         }
-        k *= 2;
     }
-    let indices = std::array::from_fn(|i| indices[i]);
+    let has_tie = max_outside >= top_scores[5]
+        || top_scores[0] == top_scores[1]
+        || top_scores[1] == top_scores[2]
+        || top_scores[2] == top_scores[3]
+        || top_scores[3] == top_scores[4]
+        || top_scores[4] == top_scores[5];
+    let indices = if !has_tie {
+        top_indices
+    } else {
+        let ntg = n.next_power_of_two();
+        let mut indices: [usize; 1024] = std::array::from_fn(|i| i);
+        let mut k = 2;
+        while k <= ntg {
+            let mut j = k / 2;
+            while j > 0 {
+                for col in 0..ntg {
+                    let other = col ^ j;
+                    if other <= col {
+                        continue;
+                    }
+                    let (a, b) = (indices[col], indices[other]);
+                    let swap = if col & k == 0 {
+                        a >= n || (b < n && scores[a] < scores[b])
+                    } else {
+                        b >= n || (a < n && scores[a] > scores[b])
+                    };
+                    if swap {
+                        indices.swap(col, other);
+                    }
+                }
+                j /= 2;
+            }
+            k *= 2;
+        }
+        std::array::from_fn(|i| indices[i])
+    };
     // SIMD tree reduction with inactive lanes zero. Keep each F32 addition.
     let mut lanes = [0.0f32; 32];
     for i in 0..6 {
@@ -628,14 +832,26 @@ fn quant_scale(amax: f32, mode: u32) -> f32 {
 #[derive(Clone, Copy)]
 enum Kind {
     HcMix,
+    HcMixSingle,
+    HcMixBatch2,
+    HcMixBatch4,
+    HcMixBatch8,
     Bf16,
     Rms,
+    RmsPair,
     Quantize,
     Rope,
     HcSplit,
     Collapse,
+    CollapseRms,
     Expand,
     Engram,
+    PoolPairs,
+    DenseRows,
+    DenseBatch2,
+    DenseBatch4,
+    DenseBatch8,
+    SinkSoftmax,
 }
 
 #[repr(C)]
@@ -735,6 +951,27 @@ impl CustomOp3 for Op {
                     }
                 }
             }
+            Kind::RmsPair => {
+                let w0 = width;
+                let w1 = self.args.position as usize;
+                let total = w0 + w1;
+                for row in 0..rows {
+                    let base = row * total;
+                    let out0 = row * w0;
+                    let s0 = rms_sum(&a[base..base + w0]);
+                    let scale0 = 1.0 / (s0 / w0 as f32 + self.args.eps).sqrt();
+                    for i in 0..w0 {
+                        y[out0 + i] = bf16_scalar((a[base + i] * scale0) * b[i]);
+                    }
+                    let base1 = base + w0;
+                    let out1 = rows * w0 + row * w1;
+                    let s1 = rms_sum(&a[base1..base1 + w1]);
+                    let scale1 = 1.0 / (s1 / w1 as f32 + self.args.eps).sqrt();
+                    for i in 0..w1 {
+                        y[out1 + i] = bf16_scalar((a[base1 + i] * scale1) * c[i]);
+                    }
+                }
+            }
             Kind::Quantize => {
                 let block = if self.args.mode == 3 { 16 } else { 32 };
                 for row in 0..rows {
@@ -794,12 +1031,23 @@ impl CustomOp3 for Op {
                     hc_split_scalar(&a[24 * row..], b, c, &mut y[24 * row..24 * row + 24]);
                 }
             }
-            Kind::HcMix => {
+            Kind::HcMix
+            | Kind::HcMixSingle
+            | Kind::HcMixBatch2
+            | Kind::HcMixBatch4
+            | Kind::HcMixBatch8 => {
+                let do_rms = matches!(self.kind, Kind::HcMixSingle) || self.args.mode != 0;
                 for row in 0..rows {
+                    let scale = if do_rms {
+                        let sum = rms_sum(&a[row * width..(row + 1) * width]);
+                        1.0 / (sum / width as f32 + self.args.eps).sqrt()
+                    } else {
+                        1.0
+                    };
                     for o in 0..24 {
                         let mut sum = 0.0f32;
                         for i in 0..width {
-                            sum = a[row * width + i].mul_add(b[o * width + i], sum);
+                            sum = (a[row * width + i] * scale).mul_add(b[o * width + i], sum);
                         }
                         y[24 * row + o] = sum;
                     }
@@ -819,6 +1067,29 @@ impl CustomOp3 for Op {
                             sum = r[stream * width + i].mul_add(b[row * stride + stream], sum);
                         }
                         y[row * width + i] = bf16_scalar(sum);
+                    }
+                }
+            }
+            Kind::CollapseRms => {
+                let stride = if self.args.mode == 0 {
+                    4
+                } else {
+                    self.args.mode as usize
+                };
+                let mut collapsed = vec![0.0f32; width];
+                for row in 0..rows {
+                    let r = &a[row * 4 * width..];
+                    for (i, dst) in collapsed.iter_mut().enumerate() {
+                        let mut sum = 0.0;
+                        for stream in 0..4 {
+                            sum = r[stream * width + i].mul_add(b[row * stride + stream], sum);
+                        }
+                        *dst = bf16_scalar(sum);
+                    }
+                    let sum2 = rms_sum(&collapsed);
+                    let scale = 1.0 / (sum2 / width as f32 + self.args.eps).sqrt();
+                    for i in 0..width {
+                        y[row * width + i] = bf16_scalar((collapsed[i] * scale) * c[i]);
                     }
                 }
             }
@@ -857,6 +1128,56 @@ impl CustomOp3 for Op {
                     for i in 0..width {
                         y[offset + i] =
                             bf16_scalar(gate.mul_add(bf16_scalar(b[4 * width + i]), a[offset + i]));
+                    }
+                }
+            }
+            Kind::PoolPairs => {
+                for pair in 0..rows {
+                    let o0 = 2 * pair * width;
+                    let o1 = o0 + width;
+                    let oy = pair * width;
+                    for col in 0..width {
+                        let sa = b[o0 + col];
+                        let sb = b[o1 + col];
+                        let peak = sa.max(sb);
+                        let ea = (sa - peak).exp();
+                        let eb = (sb - peak).exp();
+                        y[oy + col] =
+                            bf16_scalar((a[o0 + col] * ea + a[o1 + col] * eb) / (ea + eb));
+                    }
+                }
+            }
+            Kind::DenseRows | Kind::DenseBatch2 | Kind::DenseBatch4 | Kind::DenseBatch8 => {
+                let out_dim = self.args.mode as usize;
+                for row in 0..rows {
+                    let a_row = &a[row * width..(row + 1) * width];
+                    for o in 0..out_dim {
+                        let b_row = &b[o * width..(o + 1) * width];
+                        let mut sum = 0.0f32;
+                        for i in 0..width {
+                            sum = a_row[i].mul_add(b_row[i], sum);
+                        }
+                        y[row * out_dim + o] = sum;
+                    }
+                }
+            }
+            Kind::SinkSoftmax => {
+                let scale = self.args.eps;
+                for (row, &sink) in b.iter().enumerate().take(rows) {
+                    let off = row * width;
+                    let mut m = sink;
+                    for i in 0..width {
+                        m = m.max(a[off + i] * scale);
+                    }
+                    let mut sum = (sink - m).exp();
+                    for i in 0..width {
+                        let e = (a[off + i] * scale - m).exp();
+                        y[off + i] = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    for i in 0..width {
+                        y[off + i] *= inv;
                     }
                 }
             }
@@ -938,9 +1259,7 @@ mod metal {
     use candle_core::backend::BackendStorage;
     use candle_core::{DType, Layout, MetalStorage, Result, Shape};
     use candle_metal_kernels::metal::{ComputePipeline, Library};
-    use objc2_metal::{
-        MTLCompileOptions, MTLComputePipelineState, MTLLanguageVersion, MTLMathMode, MTLSize,
-    };
+    use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLMathMode, MTLSize};
 
     use super::{Kind, Op};
 
@@ -963,7 +1282,6 @@ mod metal {
         }
         if entry.library.is_none() {
             let options = MTLCompileOptions::new();
-            options.setLanguageVersion(MTLLanguageVersion::Version4_0);
             // Explicit FMA sites in math.metal, not compiler reassociation.
             options.setMathMode(MTLMathMode::Safe);
             entry.library = Some(
@@ -994,8 +1312,19 @@ mod metal {
         let device = inputs[0].0.device();
         let elements = op.output.elem_count();
         // Candidate owners cannot accept arbitrarily oversized pool loans.
-        // Select the sole bounded carrier before encoding, never a repair copy.
-        let output = if super::super::super::deepseek4_qmatmul::bounded_prefill_output(device) {
+        // Prefer scoped private scratch when active (capped to power-of-two
+        // under bounded_prefill_output), then exact private output, else pool.
+        let output = if let Some(buf) =
+            crate::architectures::deepseek4_qmatmul::prefill_mm::try_alloc_prefill_scratch(
+                device,
+                elements,
+                DType::F32,
+                "dinf-v41-math",
+            )
+            .map_err(candle_core::Error::wrap)?
+        {
+            buf
+        } else if super::super::super::deepseek4_qmatmul::bounded_prefill_output(device) {
             device.new_private_buffer(elements, DType::F32, "dinf-v41-math")?
         } else {
             device
@@ -1007,13 +1336,31 @@ mod metal {
         let name = match op.kind {
             Kind::Bf16 => "v41_bf16",
             Kind::Rms => "v41_rms",
+            Kind::RmsPair => "v41_rms_pair",
             Kind::Quantize => "v41_quantize",
             Kind::Rope => "v41_rope",
             Kind::HcSplit => "v41_hc_split",
             Kind::Collapse => "v41_collapse",
-            Kind::Expand => "v41_expand",
+            Kind::CollapseRms => "v41_collapse_rms",
+            Kind::Expand => {
+                if op.args.rows >= 8 && op.args.width.is_multiple_of(4) {
+                    "v41_expand_rows"
+                } else {
+                    "v41_expand"
+                }
+            }
             Kind::Engram => "v41_engram",
             Kind::HcMix => "v41_hc_mix",
+            Kind::HcMixSingle => "v41_hc_mix_single",
+            Kind::HcMixBatch2 => "v41_hc_mix_batch2",
+            Kind::HcMixBatch4 => "v41_hc_mix_batch4",
+            Kind::HcMixBatch8 => "v41_hc_mix_batch8",
+            Kind::PoolPairs => "v41_pool_pairs",
+            Kind::DenseRows => "v41_dense_rows",
+            Kind::DenseBatch2 => "v41_dense_batch2",
+            Kind::DenseBatch4 => "v41_dense_batch4",
+            Kind::DenseBatch8 => "v41_dense_batch8",
+            Kind::SinkSoftmax => "v41_sink_softmax",
         };
         let pipeline = pipeline(device, name)?;
         if pipeline.as_ref().threadExecutionWidth() != 32
@@ -1051,14 +1398,40 @@ mod metal {
         let width = op.args.width as usize;
         let rows = op.args.rows as usize;
         let groups = match op.kind {
-            Kind::Rms | Kind::Rope | Kind::Engram | Kind::HcSplit | Kind::HcMix => rows,
+            Kind::Rms
+            | Kind::CollapseRms
+            | Kind::Rope
+            | Kind::Engram
+            | Kind::HcSplit
+            | Kind::SinkSoftmax => rows,
+            Kind::RmsPair => rows * 2,
+            Kind::HcMix => rows.div_ceil(16),
+            Kind::HcMixSingle | Kind::HcMixBatch2 | Kind::HcMixBatch4 | Kind::HcMixBatch8 => 24,
+            Kind::DenseRows => rows.div_ceil(32) * (op.args.mode as usize).div_ceil(16),
+            Kind::DenseBatch2 | Kind::DenseBatch4 | Kind::DenseBatch8 => {
+                (op.args.mode as usize).div_ceil(4)
+            }
             Kind::Quantize => rows * width.div_ceil(if op.args.mode == 3 { 16 } else { 32 }),
-            Kind::Expand => (rows * width).div_ceil(32),
+            Kind::Expand => {
+                if rows >= 8 && width.is_multiple_of(4) {
+                    (rows * (width / 4)).div_ceil(128)
+                } else {
+                    (rows * width).div_ceil(32)
+                }
+            }
             _ => elements.div_ceil(32),
         };
         let threads = match op.kind {
-            Kind::Rms => super::rms_threads(width),
-            Kind::HcMix => 256,
+            Kind::Rms | Kind::CollapseRms => super::rms_threads(width),
+            Kind::RmsPair | Kind::Engram => 256,
+            Kind::HcMix
+            | Kind::HcMixSingle
+            | Kind::HcMixBatch2
+            | Kind::HcMixBatch4
+            | Kind::HcMixBatch8
+            | Kind::DenseRows => 256,
+            Kind::DenseBatch2 | Kind::DenseBatch4 | Kind::DenseBatch8 => 128,
+            Kind::Expand if rows >= 8 && width.is_multiple_of(4) => 128,
             _ => 32,
         };
         if threads > pipeline.max_total_threads_per_threadgroup() {
@@ -1081,6 +1454,938 @@ mod metal {
             op.output.clone(),
         ))
     }
+
+    /// Single-token F32 router matvec `x [1, width] @ w [out_dim, width]^T`
+    /// written directly into a `StorageModeShared` Metal staging buffer inside
+    /// the current compute encoder (zero temp tensor, zero blit encoder).
+    pub(super) fn router_f32_mv_to_shared(
+        x: &candle_core::Tensor,
+        w: &candle_core::Tensor,
+        staging: &std::sync::Arc<candle_metal_kernels::metal::Buffer>,
+    ) -> Result<bool> {
+        if x.dtype() != DType::F32
+            || w.dtype() != DType::F32
+            || !x.is_contiguous()
+            || !w.is_contiguous()
+            || x.rank() != 2
+            || w.rank() != 2
+        {
+            return Ok(false);
+        }
+        let (rows, width) = x.dims2()?;
+        let (out_dim, w_in) = w.dims2()?;
+        if rows != 1 || width != w_in || !width.is_multiple_of(4) || out_dim == 0 {
+            return Ok(false);
+        }
+        let byte_len = out_dim * std::mem::size_of::<f32>();
+        if !staging.is_shared() || staging.length() < byte_len || staging.contents().is_null() {
+            return Ok(false);
+        }
+        let (xs, xl) = x.storage_and_layout();
+        let (ws, wl) = w.storage_and_layout();
+        let (candle_core::Storage::Metal(xm), candle_core::Storage::Metal(wm)) = (&*xs, &*ws)
+        else {
+            return Ok(false);
+        };
+        let device = xm.device();
+        if wm.device().id() != device.id() {
+            return Ok(false);
+        }
+        let x_off = xl.start_offset() * 4;
+        let w_off = wl.start_offset() * 4;
+        if x_off + width * 4 > xm.buffer().length()
+            || w_off + out_dim * width * 4 > wm.buffer().length()
+        {
+            return Ok(false);
+        }
+        let pipe = pipeline(device, "v41_router_f32_mv")?;
+        if pipe.as_ref().threadExecutionWidth() != 32
+            || pipe.max_total_threads_per_threadgroup() < 128
+        {
+            return Ok(false);
+        }
+        let geom = [width as u32, out_dim as u32];
+        let encoder = device.command_encoder()?;
+        let encoder_ref = encoder.as_ref();
+        encoder_ref.set_compute_pipeline_state(&pipe);
+        encoder_ref.set_input_buffer(0, Some(xm.buffer()), x_off);
+        encoder_ref.set_input_buffer(1, Some(wm.buffer()), w_off);
+        encoder_ref.set_output_buffer(2, Some(staging), 0);
+        encoder_ref.set_bytes(3, &geom);
+        encoder_ref.dispatch_thread_groups(
+            MTLSize {
+                width: out_dim,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(true)
+    }
+
+    pub(super) fn hc_mix_single_f16(
+        flat: &candle_core::Tensor,
+        fc_f16: &candle_core::Tensor,
+        eps: f32,
+    ) -> Result<candle_core::Tensor> {
+        let (rows, width) = flat.dims2()?;
+        let (out_dim, fc_w) = fc_f16.dims2()?;
+        if rows != 1
+            || out_dim != 24
+            || width != fc_w
+            || !width.is_multiple_of(4)
+            || flat.dtype() != DType::F32
+            || fc_f16.dtype() != DType::F16
+            || !flat.is_contiguous()
+            || !fc_f16.is_contiguous()
+        {
+            candle_core::bail!("V4.1 hc_mix_single_f16 shape/dtype mismatch");
+        }
+        let (as_, al) = flat.storage_and_layout();
+        let (fs, fl) = fc_f16.storage_and_layout();
+        let (candle_core::Storage::Metal(am), candle_core::Storage::Metal(fm)) = (&*as_, &*fs)
+        else {
+            candle_core::bail!("V4.1 hc_mix_single_f16 requires Metal");
+        };
+        let device = am.device();
+        if fm.device().id() != device.id() {
+            candle_core::bail!("V4.1 hc_mix_single_f16 device mismatch");
+        }
+        let a_off = al.start_offset() * 4;
+        let f_off = fl.start_offset() * 2;
+        if a_off + width * 4 > am.buffer().length() || f_off + 24 * width * 2 > fm.buffer().length()
+        {
+            candle_core::bail!("V4.1 hc_mix_single_f16 buffer span overflow");
+        }
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(24, DType::F32)
+            .with_label("dinf-v41-hc-mix-f16")
+            .build()?;
+        let pipe = pipeline(device, "v41_hc_mix_single_f16")?;
+        if pipe.as_ref().threadExecutionWidth() != 32
+            || pipe.max_total_threads_per_threadgroup() < 256
+        {
+            candle_core::bail!("V4.1 hc_mix_single_f16 requires 256 threads");
+        }
+        let w_u32 = width as u32;
+        let encoder = device.command_encoder()?;
+        let encoder_ref = encoder.as_ref();
+        encoder_ref.set_compute_pipeline_state(&pipe);
+        encoder_ref.set_input_buffer(0, Some(am.buffer()), a_off);
+        encoder_ref.set_input_buffer(1, Some(fm.buffer()), f_off);
+        encoder_ref.set_output_buffer(2, Some(&output), 0);
+        encoder_ref.set_bytes(3, &w_u32);
+        encoder_ref.set_bytes(4, &eps);
+        encoder_ref.dispatch_thread_groups(
+            MTLSize {
+                width: 24,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        let storage = MetalStorage::new(output, device.clone(), 24, DType::F32);
+        Ok(candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(storage),
+            Shape::from(vec![24]),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AppendRawArgs {
+        keep_rows: u32,
+        src_start: u32,
+        position: u32,
+        _pad: u32,
+        frequencies: [f32; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DecodeHeadsDirectArgs {
+        raw_rows: u32,
+        sel_rows: u32,
+        visible: u32,
+        num_pages: u32,
+        k_splits: u32,
+        position: u32,
+        scale: f32,
+        _pad: u32,
+        frequencies: [f32; 32],
+    }
+
+    pub(super) fn hc_prep_q8(
+        residual: &candle_core::Tensor,
+        fc_q8_bytes: &candle_core::Tensor,
+        pre: &candle_core::Tensor,
+        norm_w: &candle_core::Tensor,
+        scale: &candle_core::Tensor,
+        base: &candle_core::Tensor,
+        eps: f32,
+    ) -> Result<(candle_core::Tensor, candle_core::Tensor)> {
+        if residual.dims() != [4, 5120]
+            || pre.dims() != [4]
+            || norm_w.dims() != [5120]
+            || scale.dims() != [3]
+            || base.dims() != [24]
+            || fc_q8_bytes.dtype() != DType::U8
+            || fc_q8_bytes.elem_count() != 24 * 640 * 34
+            || !fc_q8_bytes.is_contiguous()
+            || residual.dtype() != DType::F32
+            || pre.dtype() != DType::F32
+            || norm_w.dtype() != DType::F32
+            || scale.dtype() != DType::F32
+            || base.dtype() != DType::F32
+            || !residual.is_contiguous()
+            || !pre.is_contiguous()
+            || !norm_w.is_contiguous()
+            || !scale.is_contiguous()
+            || !base.is_contiguous()
+        {
+            candle_core::bail!("V4.1 hc_prep_q8 shape/dtype mismatch");
+        }
+        let (rs, rl) = residual.storage_and_layout();
+        let (fs, fl) = fc_q8_bytes.storage_and_layout();
+        let (ps, pl) = pre.storage_and_layout();
+        let (ns, nl) = norm_w.storage_and_layout();
+        let (ss, sl) = scale.storage_and_layout();
+        let (bs, bl) = base.storage_and_layout();
+        let (
+            candle_core::Storage::Metal(rm),
+            candle_core::Storage::Metal(fm),
+            candle_core::Storage::Metal(pm),
+            candle_core::Storage::Metal(nm),
+            candle_core::Storage::Metal(sm),
+            candle_core::Storage::Metal(bm),
+        ) = (&*rs, &*fs, &*ps, &*ns, &*ss, &*bs)
+        else {
+            candle_core::bail!("V4.1 hc_prep_q8 requires Metal");
+        };
+        let device = rm.device();
+        if fm.device().id() != device.id()
+            || pm.device().id() != device.id()
+            || nm.device().id() != device.id()
+            || sm.device().id() != device.id()
+            || bm.device().id() != device.id()
+        {
+            candle_core::bail!("V4.1 hc_prep_q8 device mismatch");
+        }
+        let r_off = rl.start_offset() * 4;
+        let f_off = fl.start_offset();
+        let p_off = pl.start_offset() * 4;
+        let n_off = nl.start_offset() * 4;
+        let s_off = sl.start_offset() * 4;
+        let b_off = bl.start_offset() * 4;
+        if f_off % 2 != 0
+            || r_off + 20480 * 4 > rm.buffer().length()
+            || f_off + 24 * 640 * 34 > fm.buffer().length()
+            || p_off + 4 * 4 > pm.buffer().length()
+            || n_off + 5120 * 4 > nm.buffer().length()
+            || s_off + 3 * 4 > sm.buffer().length()
+            || b_off + 24 * 4 > bm.buffer().length()
+        {
+            candle_core::bail!("V4.1 hc_prep_q8 buffer span/alignment error");
+        }
+        let pipe_mix = pipeline(device, "v41_hc_mix_q8_k5_collapse")?;
+        let pipe_split = pipeline(device, "v41_hc_split_reduce_k5")?;
+        if pipe_mix.as_ref().threadExecutionWidth() != 32
+            || pipe_mix.max_total_threads_per_threadgroup() < 256
+            || pipe_split.as_ref().threadExecutionWidth() != 32
+        {
+            candle_core::bail!("V4.1 hc_prep_q8 pipeline thread limits");
+        }
+        let partials = device
+            .new_buffer_builder()
+            .with_size_for(125, DType::F32)
+            .with_label("dinf-v41-hc-partials")
+            .build()?;
+        let x_out = device
+            .new_buffer_builder()
+            .with_size_for(5120, DType::F32)
+            .with_label("dinf-v41-hc-collapse")
+            .build()?;
+        let packed = device
+            .new_buffer_builder()
+            .with_size_for(24, DType::F32)
+            .with_label("dinf-v41-hc-split")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        let enc = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe_mix);
+        enc.set_input_buffer(0, Some(rm.buffer()), r_off);
+        enc.set_input_buffer(1, Some(fm.buffer()), f_off);
+        enc.set_input_buffer(2, Some(pm.buffer()), p_off);
+        enc.set_input_buffer(3, Some(nm.buffer()), n_off);
+        enc.set_output_buffer(4, Some(&partials), 0);
+        enc.set_output_buffer(5, Some(&x_out), 0);
+        enc.set_bytes(6, &eps);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 121,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_compute_pipeline_state(&pipe_split);
+        enc.set_input_buffer(0, Some(&partials), 0);
+        enc.set_input_buffer(1, Some(sm.buffer()), s_off);
+        enc.set_input_buffer(2, Some(bm.buffer()), b_off);
+        enc.set_output_buffer(3, Some(&packed), 0);
+        enc.set_bytes(4, &eps);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        drop(partials);
+        let packed_t = candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(packed, device.clone(), 24, DType::F32)),
+            Shape::from(vec![24]),
+            candle_core::op::BackpropOp::none(),
+            false,
+        );
+        let x_t = candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(x_out, device.clone(), 5120, DType::F32)),
+            Shape::from((1, 5120)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        );
+        Ok((packed_t, x_t))
+    }
+
+    pub(super) fn append_raw_rope_qdq(
+        prev_raw: Option<&candle_core::Tensor>,
+        kv: &candle_core::Tensor,
+        rope: &super::Rope,
+        position: u32,
+    ) -> Result<candle_core::Tensor> {
+        if kv.dims() != [1, 512]
+            || kv.dtype() != DType::F32
+            || !kv.is_contiguous()
+            || position >= 1_048_576
+        {
+            candle_core::bail!("V4.1 append_raw_rope_qdq kv shape/position mismatch");
+        }
+        let (ks, kl) = kv.storage_and_layout();
+        let candle_core::Storage::Metal(km) = &*ks else {
+            candle_core::bail!("V4.1 append_raw_rope_qdq requires Metal");
+        };
+        let device = km.device();
+        let k_off = kl.start_offset() * 4;
+        if k_off + 512 * 4 > km.buffer().length() {
+            candle_core::bail!("V4.1 append_raw_rope_qdq kv buffer span overflow");
+        }
+        let (keep_rows, src_start) = match prev_raw {
+            None => (0usize, 0usize),
+            Some(prev) => {
+                if prev.rank() != 2
+                    || prev.dim(1)? != 512
+                    || prev.dtype() != DType::F32
+                    || !prev.is_contiguous()
+                {
+                    candle_core::bail!("V4.1 append_raw_rope_qdq prev_raw mismatch");
+                }
+                let n = prev.dim(0)?;
+                let keep = n.min(127);
+                (keep, n.saturating_sub(127))
+            }
+        };
+        let out_rows = keep_rows + 1;
+        let out_elems = out_rows * 512;
+        let output = if out_rows == 128 {
+            device
+                .new_buffer_builder()
+                .with_size_for(out_elems, DType::F32)
+                .with_label("dinf-v41-raw-kv")
+                .build()?
+        } else {
+            device.new_private_buffer(out_elems, DType::F32, "dinf-v41-raw-kv")?
+        };
+        let pipe = pipeline(device, "v41_append_raw_rope_qdq")?;
+        if pipe.as_ref().threadExecutionWidth() != 32
+            || pipe.max_total_threads_per_threadgroup() < 128
+        {
+            candle_core::bail!("V4.1 append_raw_rope_qdq requires 128 threads");
+        }
+        let args = AppendRawArgs {
+            keep_rows: keep_rows as u32,
+            src_start: src_start as u32,
+            position,
+            _pad: 0,
+            frequencies: rope.frequencies,
+        };
+        let encoder = device.command_encoder()?;
+        let enc = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        if let Some(prev) = prev_raw {
+            let (ps, pl) = prev.storage_and_layout();
+            let candle_core::Storage::Metal(pm) = &*ps else {
+                candle_core::bail!("V4.1 append_raw_rope_qdq prev_raw requires Metal");
+            };
+            if pm.device().id() != device.id() {
+                candle_core::bail!("V4.1 append_raw_rope_qdq prev_raw device mismatch");
+            }
+            let p_off = pl.start_offset() * 4;
+            if p_off + prev.elem_count() * 4 > pm.buffer().length() {
+                candle_core::bail!("V4.1 append_raw_rope_qdq prev_raw span overflow");
+            }
+            enc.set_input_buffer(0, Some(pm.buffer()), p_off);
+            enc.set_input_buffer(1, Some(km.buffer()), k_off);
+            enc.set_output_buffer(2, Some(&output), 0);
+            enc.set_bytes(3, &args);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_rows,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        } else {
+            enc.set_input_buffer(0, Some(km.buffer()), k_off);
+            enc.set_input_buffer(1, Some(km.buffer()), k_off);
+            enc.set_output_buffer(2, Some(&output), 0);
+            enc.set_bytes(3, &args);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_rows,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Ok(candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(
+                output,
+                device.clone(),
+                out_elems,
+                DType::F32,
+            )),
+            Shape::from((out_rows, 512)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    pub(super) fn hc_split_rows_q8(
+        residual: &candle_core::Tensor,
+        fc_q8_bytes: &candle_core::Tensor,
+        scale: &candle_core::Tensor,
+        base: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let (rows, streams, width) = residual.dims3()?;
+        if rows == 0
+            || streams != 4
+            || width != 5120
+            || residual.dtype() != DType::F32
+            || fc_q8_bytes.dtype() != DType::U8
+            || scale.dtype() != DType::F32
+            || base.dtype() != DType::F32
+            || scale.dims() != [3]
+            || base.dims() != [24]
+            || !residual.is_contiguous()
+            || !fc_q8_bytes.is_contiguous()
+            || !scale.is_contiguous()
+            || !base.is_contiguous()
+        {
+            candle_core::bail!("V4.1 hc_split_rows_q8 geometry/dtype mismatch");
+        }
+        let (rs, rl) = residual.storage_and_layout();
+        let (fs, fl) = fc_q8_bytes.storage_and_layout();
+        let (ss, sl) = scale.storage_and_layout();
+        let (bs, bl) = base.storage_and_layout();
+        let (
+            candle_core::Storage::Metal(rm),
+            candle_core::Storage::Metal(fm),
+            candle_core::Storage::Metal(sm),
+            candle_core::Storage::Metal(bm),
+        ) = (&*rs, &*fs, &*ss, &*bs)
+        else {
+            candle_core::bail!("V4.1 hc_split_rows_q8 requires Metal");
+        };
+        let device = rm.device();
+        if fm.device().id() != device.id()
+            || sm.device().id() != device.id()
+            || bm.device().id() != device.id()
+        {
+            candle_core::bail!("V4.1 hc_split_rows_q8 device mismatch");
+        }
+        let r_off = rl.start_offset() * 4;
+        let f_off = fl.start_offset();
+        let s_off = sl.start_offset() * 4;
+        let b_off = bl.start_offset() * 4;
+        let r_bytes = rows
+            .checked_mul(20480 * 4)
+            .ok_or_else(|| candle_core::Error::Msg("V4.1 hc_split_rows_q8 overflow".into()))?;
+        if !f_off.is_multiple_of(2)
+            || r_off + r_bytes > rm.buffer().length()
+            || f_off + 24 * 640 * 34 > fm.buffer().length()
+            || s_off + 3 * 4 > sm.buffer().length()
+            || b_off + 24 * 4 > bm.buffer().length()
+        {
+            candle_core::bail!("V4.1 hc_split_rows_q8 buffer span/alignment error");
+        }
+        let pipe = pipeline(device, "v41_hc_split_q8_rows")?;
+        if pipe.as_ref().threadExecutionWidth() != 32
+            || pipe.max_total_threads_per_threadgroup() < 256
+        {
+            candle_core::bail!("V4.1 hc_split_rows_q8 pipeline thread limits");
+        }
+        let out_elems = rows * 24;
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(out_elems, DType::F32)
+            .with_label("dinf-v41-hc-split-q8-rows")
+            .build()?;
+        let args = super::Args {
+            width: 20480,
+            rows: rows as u32,
+            mode: 0,
+            position: 0,
+            inverse: 0,
+            round_all: 0,
+            eps: super::RMS_EPS,
+            frequencies: [0.0; 32],
+            rows_per_position: 0,
+            position_step: 0,
+        };
+        let encoder = device.command_encoder()?;
+        let enc = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(rm.buffer()), r_off);
+        enc.set_input_buffer(1, Some(fm.buffer()), f_off);
+        enc.set_input_buffer(2, Some(sm.buffer()), s_off);
+        enc.set_input_buffer(3, Some(bm.buffer()), b_off);
+        enc.set_output_buffer(4, Some(&output), 0);
+        enc.set_bytes(5, &args);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: rows.div_ceil(8),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(
+                output,
+                device.clone(),
+                out_elems,
+                DType::F32,
+            )),
+            Shape::from((rows, 24)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_heads_direct_rope_bf16(
+        q: &candle_core::Tensor,
+        raw: &candle_core::Tensor,
+        ids: Option<&candle_core::Tensor>,
+        pages: &[candle_core::Tensor],
+        visible: usize,
+        sinks: &candle_core::Tensor,
+        rope: &super::Rope,
+        position: u32,
+    ) -> Result<candle_core::Tensor> {
+        let (heads, d_q) = q.dims2()?;
+        let (raw_rows, d_r) = raw.dims2()?;
+        if heads != 64
+            || d_q != 512
+            || d_r != 512
+            || raw_rows == 0
+            || pages.len() > 24
+            || position >= 1_048_576
+            || q.dtype() != DType::F32
+            || raw.dtype() != DType::F32
+            || sinks.dtype() != DType::F32
+            || sinks.dims() != [64]
+            || !q.is_contiguous()
+            || !raw.is_contiguous()
+            || !sinks.is_contiguous()
+        {
+            candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 shape/dtype mismatch");
+        }
+        let sel_rows = match ids {
+            Some(ids_t) => {
+                if ids_t.dtype() != DType::F32 || !ids_t.is_contiguous() || pages.is_empty() {
+                    candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 invalid ids/pages");
+                }
+                ids_t.elem_count()
+            }
+            None => 0,
+        };
+        let (qs, ql) = q.storage_and_layout();
+        let (rs, rl) = raw.storage_and_layout();
+        let (ss, sl) = sinks.storage_and_layout();
+        let (
+            candle_core::Storage::Metal(qm),
+            candle_core::Storage::Metal(rm),
+            candle_core::Storage::Metal(sm),
+        ) = (&*qs, &*rs, &*ss)
+        else {
+            candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 requires Metal");
+        };
+        let device = qm.device();
+        if rm.device().id() != device.id() || sm.device().id() != device.id() {
+            candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 device mismatch");
+        }
+        let q_off = ql.start_offset() * 4;
+        let r_off = rl.start_offset() * 4;
+        let s_off = sl.start_offset() * 4;
+        if q_off + 64 * 512 * 4 > qm.buffer().length()
+            || r_off + raw_rows * 512 * 4 > rm.buffer().length()
+            || s_off + 64 * 4 > sm.buffer().length()
+        {
+            candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 buffer span overflow");
+        }
+        let total_n = raw_rows + sel_rows;
+        let k_splits: usize = if total_n >= 256 {
+            10
+        } else if total_n >= 64 {
+            8
+        } else {
+            1
+        };
+        let pipe_split = pipeline(device, "v41_decode_heads_split_direct")?;
+        let pipe_merge = pipeline(device, "v41_decode_heads_merge_rope_bf16")?;
+        if pipe_split.as_ref().threadExecutionWidth() != 32
+            || pipe_split.max_total_threads_per_threadgroup() < 256
+            || pipe_merge.max_total_threads_per_threadgroup() < 128
+        {
+            candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 pipeline limits");
+        }
+        let part_o = device
+            .new_buffer_builder()
+            .with_size_for(64 * k_splits * 512, DType::F32)
+            .with_label("dinf-v41-heads-part-o")
+            .build()?;
+        let part_ml = device
+            .new_buffer_builder()
+            .with_size_for(64 * k_splits * 2, DType::F32)
+            .with_label("dinf-v41-heads-part-ml")
+            .build()?;
+        let output = if let Some(buf) =
+            crate::architectures::deepseek4_qmatmul::prefill_mm::try_alloc_prefill_scratch(
+                device,
+                64 * 512,
+                DType::F32,
+                "dinf-v41-decode-heads",
+            )
+            .map_err(candle_core::Error::wrap)?
+        {
+            buf
+        } else if super::super::super::deepseek4_qmatmul::bounded_prefill_output(device) {
+            device.new_private_buffer(64 * 512, DType::F32, "dinf-v41-decode-heads")?
+        } else {
+            device
+                .new_buffer_builder()
+                .with_size_for(64 * 512, DType::F32)
+                .with_label("dinf-v41-decode-heads")
+                .build()?
+        };
+        let args = DecodeHeadsDirectArgs {
+            raw_rows: raw_rows as u32,
+            sel_rows: sel_rows as u32,
+            visible: visible as u32,
+            num_pages: pages.len() as u32,
+            k_splits: k_splits as u32,
+            position,
+            scale: ((1.0 / 512.0f64.sqrt()) * std::f64::consts::LOG2_E) as f32,
+            _pad: 0,
+            frequencies: rope.frequencies,
+        };
+        let encoder = device.command_encoder()?;
+        let enc = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe_split);
+        enc.set_input_buffer(0, Some(qm.buffer()), q_off);
+        enc.set_input_buffer(1, Some(rm.buffer()), r_off);
+        let ids_guard = ids.map(|t| t.storage_and_layout());
+        if let Some((is, il)) = &ids_guard {
+            let candle_core::Storage::Metal(im) = &**is else {
+                candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 ids requires Metal");
+            };
+            let i_off = il.start_offset() * 4;
+            if im.device().id() != device.id() || i_off + sel_rows * 4 > im.buffer().length() {
+                candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 ids span/device error");
+            }
+            enc.set_input_buffer(2, Some(im.buffer()), i_off);
+        } else {
+            enc.set_input_buffer(2, Some(rm.buffer()), r_off);
+        }
+        enc.set_output_buffer(3, Some(&part_o), 0);
+        enc.set_output_buffer(4, Some(&part_ml), 0);
+        enc.set_bytes(5, &args);
+        let mut page_guards = Vec::with_capacity(pages.len());
+        for (i, page) in pages.iter().enumerate() {
+            if page.rank() != 2
+                || page.dim(1)? != 512
+                || page.dtype() != DType::F32
+                || !page.is_contiguous()
+                || (i + 1 < pages.len() && page.dim(0)? != super::super::cache::CHUNK_ROWS)
+            {
+                candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 invalid page layout");
+            }
+            page_guards.push((page.storage_and_layout(), page.elem_count()));
+        }
+        for slot in 0..24 {
+            if let Some(((ps, pl), elem_count)) = page_guards.get(slot) {
+                let candle_core::Storage::Metal(pm) = &**ps else {
+                    candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 page requires Metal");
+                };
+                let p_off = pl.start_offset() * 4;
+                if pm.device().id() != device.id() || p_off + elem_count * 4 > pm.buffer().length()
+                {
+                    candle_core::bail!("V4.1 decode_heads_direct_rope_bf16 page span/device error");
+                }
+                enc.set_input_buffer(6 + slot, Some(pm.buffer()), p_off);
+            } else {
+                enc.set_input_buffer(6 + slot, Some(rm.buffer()), r_off);
+            }
+        }
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 8,
+                height: k_splits,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        drop(page_guards);
+        drop(ids_guard);
+
+        enc.set_compute_pipeline_state(&pipe_merge);
+        enc.set_input_buffer(0, Some(&part_o), 0);
+        enc.set_input_buffer(1, Some(&part_ml), 0);
+        enc.set_input_buffer(2, Some(sm.buffer()), s_off);
+        enc.set_output_buffer(3, Some(&output), 0);
+        enc.set_bytes(4, &args);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        drop(part_o);
+        drop(part_ml);
+        Ok(candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(
+                output,
+                device.clone(),
+                64 * 512,
+                DType::F32,
+            )),
+            Shape::from((64, 512)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    pub(super) fn rope_qdq_index_q(
+        q: &candle_core::Tensor,
+        rope: &super::Rope,
+        position: u32,
+    ) -> Result<candle_core::Tensor> {
+        let (rows, width) = q.dims2()?;
+        if rows == 0
+            || width != 128
+            || position >= 1_048_576
+            || q.dtype() != DType::F32
+            || !q.is_contiguous()
+        {
+            candle_core::bail!("V4.1 rope_qdq_index_q shape/position mismatch");
+        }
+        let (qs, ql) = q.storage_and_layout();
+        let candle_core::Storage::Metal(qm) = &*qs else {
+            candle_core::bail!("V4.1 rope_qdq_index_q requires Metal");
+        };
+        let device = qm.device();
+        let q_off = ql.start_offset() * 4;
+        let elems = rows * 128;
+        if q_off + elems * 4 > qm.buffer().length() {
+            candle_core::bail!("V4.1 rope_qdq_index_q buffer span overflow");
+        }
+        let pipe = pipeline(device, "v41_rope_qdq_index_q")?;
+        if pipe.as_ref().threadExecutionWidth() != 32
+            || pipe.max_total_threads_per_threadgroup() < 128
+        {
+            candle_core::bail!("V4.1 rope_qdq_index_q requires 128 threads");
+        }
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(elems, DType::F32)
+            .with_label("dinf-v41-rope-qdq-idx")
+            .build()?;
+        let args = AppendRawArgs {
+            keep_rows: 0,
+            src_start: 0,
+            position,
+            _pad: 0,
+            frequencies: rope.frequencies,
+        };
+        let encoder = device.command_encoder()?;
+        let enc = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(qm.buffer()), q_off);
+        enc.set_output_buffer(1, Some(&output), 0);
+        enc.set_bytes(2, &args);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(candle_core::Tensor::from_storage(
+            candle_core::Storage::Metal(MetalStorage::new(
+                output,
+                device.clone(),
+                elems,
+                DType::F32,
+            )),
+            Shape::from((rows, 128)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn hc_prep_q8(
+    residual: &Tensor,
+    fc_q8_bytes: &Tensor,
+    pre: &Tensor,
+    norm_w: &Tensor,
+    scale: &Tensor,
+    base: &Tensor,
+    eps: f32,
+) -> Result<(HcSplit, Tensor)> {
+    let (packed, x) = metal::hc_prep_q8(residual, fc_q8_bytes, pre, norm_w, scale, base, eps)?;
+    let split = HcSplit {
+        pre: packed.narrow(0, 0, 4)?,
+        post: packed.narrow(0, 4, 4)?,
+        comb: packed.narrow(0, 8, 16)?.reshape((4, 4))?,
+        packed,
+    };
+    Ok((split, x))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn append_raw_rope_qdq(
+    prev_raw: Option<&Tensor>,
+    kv: &Tensor,
+    rope: &Rope,
+    position: u32,
+) -> Result<Tensor> {
+    metal::append_raw_rope_qdq(prev_raw, kv, rope, position)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_heads_direct_rope_bf16(
+    q: &Tensor,
+    raw: &Tensor,
+    ids: Option<&Tensor>,
+    pages: &[Tensor],
+    visible: usize,
+    sinks: &Tensor,
+    rope: &Rope,
+    position: u32,
+) -> Result<Tensor> {
+    metal::decode_heads_direct_rope_bf16(q, raw, ids, pages, visible, sinks, rope, position)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn rope_qdq_index_q(q: &Tensor, rope: &Rope, position: u32) -> Result<Tensor> {
+    metal::rope_qdq_index_q(q, rope, position)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn router_f32_mv_to_shared(
+    x: &Tensor,
+    w: &Tensor,
+    staging: &std::sync::Arc<candle_metal_kernels::metal::Buffer>,
+) -> Result<bool> {
+    metal::router_f32_mv_to_shared(x, w, staging)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn hc_split_f16(
+    residual: &Tensor,
+    fc_f16: &Tensor,
+    scale: &Tensor,
+    base: &Tensor,
+) -> Result<HcSplit> {
+    let (streams, width) = residual.dims2()?;
+    checked(residual)?;
+    if streams != 4 {
+        candle_core::bail!("HC requires four residual streams");
+    }
+    shape(scale, &[3])?;
+    shape(base, &[24])?;
+    let flat = residual.reshape((1, 4 * width))?;
+    let mix = metal::hc_mix_single_f16(&flat, fc_f16, RMS_EPS)?;
+    let packed = Op::new(Kind::HcSplit, 24, 1, Shape::from(vec![24])).apply(&mix, scale, base)?;
+    Ok(HcSplit {
+        pre: packed.narrow(0, 0, 4)?,
+        post: packed.narrow(0, 4, 4)?,
+        comb: packed.narrow(0, 8, 16)?.reshape((4, 4))?,
+        packed,
+    })
 }
 
 #[cfg(test)]

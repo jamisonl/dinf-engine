@@ -9,6 +9,7 @@ use super::cache::{self, Compressed, DeepSeek41Cache, Prefix};
 use super::math::{self, CacheFormat, RMS_EPS, Rope};
 use super::ops;
 use super::weights::{self, Weights};
+use crate::deepseek4_gguf::DeepSeek4DType;
 
 type Linear = DeepSeek4QMatMul;
 
@@ -153,11 +154,27 @@ impl Attention {
         selection: &mut Selection,
         tiled: bool,
     ) -> Result<Tensor> {
-        let qa = math::rms_norm(&math::bf16(&self.qa.forward(x)?)?, &self.qa_norm, RMS_EPS)?;
-        let kv = math::rms_norm(&math::bf16(&self.kv.forward(x)?)?, &self.kv_norm, RMS_EPS)?;
-        let q = math::bf16(&self.qb.forward(&qa)?)?.reshape((64, 512))?;
+        let (qa, kv) = if let Some(qakv) =
+            DeepSeek4QMatMul::forward_v41_q8_pair_bf16(&self.qa, &self.kv, x)?
+        {
+            math::rms_norm_pair(&qakv, &self.qa_norm, &self.kv_norm, RMS_EPS)?
+        } else {
+            let qa = math::rms_norm(&math::bf16(&self.qa.forward(x)?)?, &self.qa_norm, RMS_EPS)?;
+            let kv = math::rms_norm(&math::bf16(&self.kv.forward(x)?)?, &self.kv_norm, RMS_EPS)?;
+            (qa, kv)
+        };
+        super::super::profiling::mark_region(x.device(), "attn_qa_kv");
+        let q = self.qb.forward_v41_decode(&qa, true)?.reshape((64, 512))?;
+        super::super::profiling::mark_region(x.device(), "attn_qb");
+        super::flush_gpu_pipeline(x.device());
         let low = self.attend_prepared(x, &qa, &kv, &q, layer, pos, cache, selection, tiled)?;
-        Ok(math::bf16(&self.output_b.forward(&low)?)?.reshape(5120)?)
+        let out = self
+            .output_b
+            .forward_v41_decode(&low, true)?
+            .reshape(5120)?;
+        super::super::profiling::mark_region(x.device(), "attn_out_b");
+        super::flush_gpu_pipeline(x.device());
+        Ok(out)
     }
 
     /// Independent projections only. The caller pins every returned carrier
@@ -184,6 +201,107 @@ impl Attention {
 
     pub(super) fn project_output(&self, low: &Tensor) -> Result<Tensor> {
         Ok(math::bf16(&self.output_b.forward_attention_prefill(low)?)?)
+    }
+
+    pub(super) fn prepare_qa_tile(&self, x: &Tensor) -> Result<Tensor> {
+        let qa = match self.qa.forward_prefill_rows_bf16(x)? {
+            Some(qa) => qa,
+            None => math::bf16(&self.qa.forward_prefill_rows(x)?)?,
+        };
+        Ok(math::rms_norm(&qa, &self.qa_norm, RMS_EPS)?)
+    }
+
+    pub(super) fn prepare_kv_tile(&self, x: &Tensor) -> Result<Tensor> {
+        let kv = match self.kv.forward_prefill_rows_bf16(x)? {
+            Some(kv) => kv,
+            None => math::bf16(&self.kv.forward_prefill_rows(x)?)?,
+        };
+        Ok(math::rms_norm(&kv, &self.kv_norm, RMS_EPS)?)
+    }
+
+    /// Cast `x` to F16 once and project both `qa` and `kv` over the shared F16 buffer.
+    pub(super) fn prepare_qa_kv_tile(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        #[cfg(target_os = "macos")]
+        if self.qa.dtype() == DeepSeek4DType::Q8_0
+            && self.kv.dtype() == DeepSeek4DType::Q8_0
+            && self.qa.in_dim().is_multiple_of(64)
+            && self.kv.in_dim().is_multiple_of(64)
+            && let Some(x_f16) = super::super::deepseek4_qmatmul::prefill_mm::cast_f32_to_f16(x)?
+            && let (Some(qa), Some(kv)) = (
+                self.qa.forward_prefill_rows_bf16(&x_f16)?,
+                self.kv.forward_prefill_rows_bf16(&x_f16)?,
+            )
+        {
+            return Ok((
+                math::rms_norm(&qa, &self.qa_norm, RMS_EPS)?,
+                math::rms_norm(&kv, &self.kv_norm, RMS_EPS)?,
+            ));
+        }
+        let qa = self.prepare_qa_tile(x)?;
+        let kv = self.prepare_kv_tile(x)?;
+        Ok((qa, kv))
+    }
+
+    pub(super) fn prepare_q_tile(&self, qa: &Tensor) -> Result<Tensor> {
+        if let Some(q) = self.qb.forward_prefill_rows_bf16(qa)? {
+            return Ok(q);
+        }
+        Ok(math::bf16(&self.qb.forward_prefill_rows(qa)?)?)
+    }
+
+    pub(super) fn project_output_tile(&self, low: &Tensor) -> Result<Tensor> {
+        if let Some(out) = self.output_b.forward_prefill_rows_bf16(low)? {
+            return Ok(out);
+        }
+        Ok(math::bf16(&self.output_b.forward_prefill_rows(low)?)?)
+    }
+
+    /// Few-token (`2..=8`) weight-reusing decode batch projections.
+    pub(super) fn prepare_qa_kv_decode_batch(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        if let Some(qakv) = DeepSeek4QMatMul::forward_v41_q8_pair_bf16(&self.qa, &self.kv, x)? {
+            return Ok(math::rms_norm_pair(
+                &qakv,
+                &self.qa_norm,
+                &self.kv_norm,
+                RMS_EPS,
+            )?);
+        }
+        Ok((self.prepare_qa(x)?, self.prepare_kv(x)?))
+    }
+
+    pub(super) fn prepare_q_decode_batch(&self, qa: &Tensor) -> Result<Tensor> {
+        if qa.dim(0)? >= 5 && self.qb.dtype() != DeepSeek4DType::Q8_0 {
+            return self.prepare_q_tile(qa);
+        }
+        self.qb.forward_v41_decode(qa, true)
+    }
+
+    pub(super) fn project_heads_decode_batch(
+        &self,
+        heads: &Tensor,
+        tokens: usize,
+    ) -> Result<Tensor> {
+        if (tokens <= 4 || self.output_a.dtype() == DeepSeek4DType::Q8_0)
+            && let Some(low) = self
+                .output_a
+                .forward_v41_grouped_decode_batch_bf16(heads, 8, tokens)?
+        {
+            return Ok(low);
+        }
+        if let Some(low) = self.project_heads(heads, tokens)? {
+            return Ok(low);
+        }
+        let lows = (0..tokens)
+            .map(|t| self.project_heads_row(&heads.narrow(0, t * 8, 8)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(&lows, 0)?)
+    }
+
+    pub(super) fn project_output_decode_batch(&self, low: &Tensor) -> Result<Tensor> {
+        if low.dim(0)? >= 5 && self.output_b.dtype() != DeepSeek4DType::Q8_0 {
+            return self.project_output_tile(low);
+        }
+        self.output_b.forward_v41_decode(low, true)
     }
 
     /// Candidate tile preparation publishes ONLY compressed state, once. Raw
@@ -355,15 +473,29 @@ impl Attention {
         scores: Option<&Tensor>,
         project: bool,
     ) -> Result<Tensor> {
-        let q = self
-            .rope
-            .apply(&q.reshape((64, 512))?, pos as u32, false, false)?;
-        let raw = math::quantize_dequantize(
-            &self.rope.apply(kv, pos as u32, false, false)?,
-            CacheFormat::RawKvFp8E8M0,
-        )?;
-        cache.append_raw(layer, raw)?;
+        let q = if q.device().is_metal() {
+            q.reshape((64, 512))?
+        } else {
+            self.rope
+                .apply(&q.reshape((64, 512))?, pos as u32, false, false)?
+        };
+        #[cfg(target_os = "macos")]
+        let fused_raw = kv.device().is_metal();
+        #[cfg(not(target_os = "macos"))]
+        let fused_raw = false;
+        if fused_raw {
+            #[cfg(target_os = "macos")]
+            cache.append_raw_rope_qdq(layer, kv, &self.rope, pos as u32)?;
+        } else {
+            let raw = math::quantize_dequantize(
+                &self.rope.apply(kv, pos as u32, false, false)?,
+                CacheFormat::RawKvFp8E8M0,
+            )?;
+            cache.append_raw(layer, raw)?;
+        }
         let mut values = cache.raw[layer].as_ref().unwrap().clone();
+        #[cfg(target_os = "macos")]
+        let mut direct_compressed: Option<(Tensor, Vec<Tensor>, usize)> = None;
         if let Some(owner) = cache::owner(layer) {
             let compressed = &mut cache.compressed[owner];
             if !published && let Some(compressor) = &self.compressor {
@@ -393,20 +525,76 @@ impl Attention {
                 let ids = selection.selected[owner]
                     .as_ref()
                     .context("Maya owner selection missing")?;
-                let gathered = kv_prefix.gather(ids, 512)?;
-                values = Tensor::cat(&[&values, &gathered], 0)?;
+                #[cfg(target_os = "macos")]
+                let used_direct = if q.device().is_metal() {
+                    let chunks = kv_prefix
+                        .chunks()
+                        .collect::<candle_core::Result<Vec<_>>>()?;
+                    if chunks.len() <= 24
+                        && chunks[..chunks.len().saturating_sub(1)]
+                            .iter()
+                            .all(|c| c.dims()[0] == cache::CHUNK_ROWS)
+                    {
+                        direct_compressed = Some((ids.clone(), chunks, visible));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "macos"))]
+                let used_direct = false;
+                if !used_direct {
+                    values = kv_prefix.gather_with_raw(&values, ids, 512)?;
+                }
             }
         }
-        let heads = heads(&q, &values, &self.sinks)?;
-        let heads = self.rope.apply(&heads, pos as u32, true, true)?;
+        let heads = if q.device().is_metal() {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some((ids, pages, visible)) = direct_compressed {
+                    math::decode_heads_direct_rope_bf16(
+                        &q,
+                        &values,
+                        Some(&ids),
+                        &pages,
+                        visible,
+                        &self.sinks,
+                        &self.rope,
+                        pos as u32,
+                    )?
+                } else {
+                    math::decode_heads_direct_rope_bf16(
+                        &q,
+                        &values,
+                        None,
+                        &[],
+                        0,
+                        &self.sinks,
+                        &self.rope,
+                        pos as u32,
+                    )?
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let heads = heads(&q, &values, &self.sinks)?;
+                self.rope.apply(&heads, pos as u32, true, true)?
+            }
+        } else {
+            let heads = heads(&q, &values, &self.sinks)?;
+            self.rope.apply(&heads, pos as u32, true, true)?
+        };
+        super::super::profiling::mark_region(x.device(), "attn_core");
         if !project {
             return Ok(heads.reshape((8, 4096))?);
         }
-        Ok(math::bf16(
-            &self
-                .output_a
-                .forward_grouped_packed(&heads.reshape((8, 4096))?, 8)?,
-        )?)
+        let low = self
+            .output_a
+            .forward_grouped_packed_bf16(&heads.reshape((8, 4096))?, 8)?;
+        super::super::profiling::mark_region(x.device(), "attn_out_a");
+        Ok(low)
     }
 
     /// Unprojected `[8, 4096]` heads of one tile row, for `project_heads`.
@@ -473,9 +661,7 @@ impl Attention {
             "Maya tile attention shape"
         );
         let first = u32::try_from(base).context("Maya tile position")?;
-        let q = self
-            .rope
-            .apply_rows(&q.reshape((t * 64, 512))?, first, 64, 1, false, false)?;
+        let q = q.reshape((t * 64, 512))?;
         let raw_new = math::quantize_dequantize(
             &self.rope.apply_rows(kv, first, 1, 1, false, false)?,
             CacheFormat::RawKvFp8E8M0,
@@ -533,44 +719,64 @@ impl Attention {
                         .prefix(last)?
                         .chunks()
                         .collect::<candle_core::Result<Vec<_>>>()?;
-                    let mut ids = Vec::with_capacity(t);
-                    let mut rows = Vec::with_capacity(2 * t);
-                    let mut offset = 0u32;
-                    let step = super::profile::ATTENTION_V2_MAX_ROWS;
-                    for start in (0..t).step_by(step) {
-                        let n = step.min(t - start);
-                        let scores = ops::index_scores_many(
-                            &iq.narrow(0, start, n)?,
-                            &weights.narrow(0, start, n)?,
-                            &pages,
-                            &visible[start..start + n],
-                            pins,
-                        )?;
-                        for r in 0..n {
-                            let v = visible[start + r];
-                            if v == 0 {
-                                rows.extend([offset, 0]);
-                                continue;
-                            }
-                            let row = scores.narrow(0, r, 1)?.narrow(1, 0, v)?.contiguous()?;
-                            let id =
-                                select_scores(&row.flatten_all()?, layer, selections[start + r])?;
-                            let count = v.min(MAX_SELECTED) as u32;
-                            anyhow::ensure!(
-                                id.elem_count() == count as usize,
-                                "Maya tile topk count"
-                            );
-                            rows.extend([offset, count]);
-                            offset += count;
-                            ids.push(id);
-                        }
-                    }
-                    let ids = if ids.is_empty() {
-                        None
+                    #[cfg(target_os = "macos")]
+                    let batched = if last <= 16384
+                        && let Some(scores) =
+                            ops::index_scores_tile(&iq, &weights, &pages, &visible, pins)?
+                    {
+                        let (ids, rows) = ops::topk_rows(&scores, &visible, MAX_SELECTED)?;
+                        let ids = ids.map(|t| keep(pins, t)).transpose()?;
+                        Some(TileSelection { ids, rows })
                     } else {
-                        Some(keep(pins, Tensor::cat(&ids, 0)?)?)
+                        None
                     };
-                    tile_selection[owner] = Some(TileSelection { ids, rows });
+                    #[cfg(not(target_os = "macos"))]
+                    let batched: Option<TileSelection> = None;
+                    if let Some(sel) = batched {
+                        tile_selection[owner] = Some(sel);
+                    } else {
+                        let mut ids = Vec::with_capacity(t);
+                        let mut rows = Vec::with_capacity(2 * t);
+                        let mut offset = 0u32;
+                        let step = super::profile::ATTENTION_V2_MAX_ROWS;
+                        for start in (0..t).step_by(step) {
+                            let n = step.min(t - start);
+                            let scores = ops::index_scores_many(
+                                &iq.narrow(0, start, n)?,
+                                &weights.narrow(0, start, n)?,
+                                &pages,
+                                &visible[start..start + n],
+                                pins,
+                            )?;
+                            for r in 0..n {
+                                let v = visible[start + r];
+                                if v == 0 {
+                                    rows.extend([offset, 0]);
+                                    continue;
+                                }
+                                let row = scores.narrow(0, r, 1)?.narrow(1, 0, v)?.contiguous()?;
+                                let id = select_scores(
+                                    &row.flatten_all()?,
+                                    layer,
+                                    selections[start + r],
+                                )?;
+                                let count = v.min(MAX_SELECTED) as u32;
+                                anyhow::ensure!(
+                                    id.elem_count() == count as usize,
+                                    "Maya tile topk count"
+                                );
+                                rows.extend([offset, count]);
+                                offset += count;
+                                ids.push(id);
+                            }
+                        }
+                        let ids = if ids.is_empty() {
+                            None
+                        } else {
+                            Some(keep(pins, Tensor::cat(&ids, 0)?)?)
+                        };
+                        tile_selection[owner] = Some(TileSelection { ids, rows });
+                    }
                 }
                 selection = Some(
                     tile_selection[owner]
@@ -586,31 +792,61 @@ impl Attention {
             }
         }
         let window = keep(pins, window.contiguous()?)?;
-        let heads = tile_attention::forward(
+        super::super::profiling::mark_region(x.device(), "tile_attend_prep");
+        let heads = tile_attention::forward_with_rope(
             &q,
             &window,
             raw_prev,
             compressed_rows.as_ref(),
             selection.as_ref(),
             &self.sinks,
+            &self.rope,
+            first,
         )?;
-        let heads = self.rope.apply_rows(&heads, first, 64, 1, true, true)?;
+        super::super::profiling::mark_region(x.device(), "tile_attend_kern");
         Ok(heads.reshape((t * 8, 4096))?)
     }
 
     /// Row-path output-A projection of one row's `[8, 4096]` heads, `[1, 8192]`.
     pub(super) fn project_heads_row(&self, heads: &Tensor) -> Result<Tensor> {
-        Ok(math::bf16(&self.output_a.forward_grouped_packed(heads, 8)?)?.reshape((1, 8192))?)
+        Ok(self
+            .output_a
+            .forward_grouped_packed_bf16(heads, 8)?
+            .reshape((1, 8192))?)
     }
 
     /// Output-A projection of a tile's stacked heads `[T * 8, 4096]` (row
     /// `t * 8 + g` is group `g` of row `t`), as `[T, 8192]` with the same BF16
     /// rounding as the row path. `None` when the tiled kernel is unavailable.
     pub(super) fn project_heads(&self, heads: &Tensor, tokens: usize) -> Result<Option<Tensor>> {
+        if let Some(low) = self
+            .output_a
+            .forward_grouped_prefill_bf16(heads, 8, tokens)?
+        {
+            return Ok(Some(low));
+        }
         let Some(low) = self.output_a.forward_grouped_prefill(heads, 8, tokens)? else {
             return Ok(None);
         };
         Ok(Some(math::bf16(&low)?))
+    }
+
+    /// Output-A projection returning BF16-rounded `DType::F16` `[T, 8192]` directly
+    /// for `project_output_tile` (halves bandwidth and skips F32->F16 cast).
+    pub(super) fn project_heads_f16(
+        &self,
+        heads: &Tensor,
+        tokens: usize,
+    ) -> Result<Option<Tensor>> {
+        if self.output_b.dtype() == DeepSeek4DType::Q8_0
+            && self.output_b.in_dim().is_multiple_of(64)
+            && let Some(low) = self
+                .output_a
+                .forward_grouped_prefill_bf16_f16out(heads, 8, tokens)?
+        {
+            return Ok(Some(low));
+        }
+        self.project_heads(heads, tokens)
     }
 }
 
@@ -667,6 +903,7 @@ fn pin(pins: &mut Vec<Tensor>, tensor: Tensor) -> Result<Tensor> {
 
 /// Ordered pooling transition shared by candidate publication and small fixtures.
 /// Missing carry/shape errors cannot consume the incoming pending pair.
+#[cfg(test)]
 pub(crate) fn pool_projected_tile(
     cache: &mut Compressed,
     kv: &Tensor,
@@ -737,35 +974,74 @@ impl Compressor {
             .as_ref()
             .map(|g| -> Result<Tensor> { pin(pins, g.forward_prefill_matrix(x)?) })
             .transpose()?;
-        let (latents, positions) = pool_projected_tile(&mut next, &kv, gate.as_ref(), base, pins)?;
-        if !latents.is_empty() {
-            let latent = cache::cat_rows(&latents, pins)?;
+        let count = kv.dim(0)?;
+        let (latent, first_pos, step) = if let Some(gate) = &gate {
+            anyhow::ensure!(
+                next.pending.is_some() == (base % 2 == 1),
+                "Maya pooling incoming carry mismatch"
+            );
+            let mut parts: Vec<Tensor> = Vec::with_capacity(2);
+            let mut start = 0usize;
+            let mut first = base;
+            if let Some((prev_kv, prev_gate)) = next.pending.take() {
+                pins.push(prev_kv.clone());
+                pins.push(prev_gate.clone());
+                let first_pair = pool_pair(
+                    &prev_kv,
+                    &prev_gate,
+                    &kv.narrow(0, 0, 1)?,
+                    &gate.narrow(0, 0, 1)?,
+                )?;
+                parts.push(pin(pins, first_pair)?);
+                start = 1;
+                first = base - 1;
+            }
+            let rem = count - start;
+            let even = (rem / 2) * 2;
+            if even > 0 {
+                let kv_even = kv.narrow(0, start, even)?;
+                let gate_even = gate.narrow(0, start, even)?;
+                parts.push(pin(pins, math::pool_pairs(&kv_even, &gate_even)?)?);
+            }
+            if rem % 2 == 1 {
+                let last_kv = cache::retain_cached(kv.narrow(0, count - 1, 1)?.contiguous()?)?;
+                let last_gate = cache::retain_cached(gate.narrow(0, count - 1, 1)?.contiguous()?)?;
+                pins.push(last_kv.clone());
+                pins.push(last_gate.clone());
+                next.pending = Some((last_kv, last_gate));
+            }
+            let latent = match parts.len() {
+                0 => None,
+                1 => Some(parts.pop().unwrap()),
+                _ => Some(cache::cat_rows(&parts, pins)?),
+            };
+            (latent, first, 2u32)
+        } else {
+            anyhow::ensure!(
+                next.pending.is_none(),
+                "Maya pooling incoming carry mismatch"
+            );
+            (Some(pin(pins, math::bf16(&kv)?)?), base, 1u32)
+        };
+        if let Some(latent) = latent {
             let latent = pin(pins, math::rms_norm(&latent, &self.norm, RMS_EPS)?)?;
             let keys = pin(pins, self.index.forward_prefill_matrix(&latent)?)?;
             let keys = pin(pins, math::bf16(&keys)?)?;
             let keys = pin(pins, math::rms_norm(&keys, &self.index_norm, RMS_EPS)?)?;
-            let mut index_rows = Vec::with_capacity(positions.len());
-            let mut kv_rows = Vec::with_capacity(positions.len());
-            for (r, position) in positions.into_iter().enumerate() {
-                let key = pin(
-                    pins,
-                    rope.apply(&keys.narrow(0, r, 1)?, position as u32, false, false)?,
-                )?;
-                index_rows.push(pin(
-                    pins,
-                    math::quantize_dequantize(&key, CacheFormat::IndexQkFp4E8M0)?,
-                )?);
-                let value = pin(
-                    pins,
-                    rope.apply(&latent.narrow(0, r, 1)?, position as u32, false, false)?,
-                )?;
-                kv_rows.push(pin(
-                    pins,
-                    math::quantize_dequantize(&value, CacheFormat::CompressedKvFp4E4M3)?,
-                )?);
-            }
-            let values = cache::cat_rows(&kv_rows, pins)?;
-            let indices = cache::cat_rows(&index_rows, pins)?;
+            let first = u32::try_from(first_pos).context("Maya publish position overflow")?;
+            let keys = pin(pins, rope.apply_rows(&keys, first, 1, step, false, false)?)?;
+            let indices = pin(
+                pins,
+                math::quantize_dequantize(&keys, CacheFormat::IndexQkFp4E8M0)?,
+            )?;
+            let values = pin(
+                pins,
+                rope.apply_rows(&latent, first, 1, step, false, false)?,
+            )?;
+            let values = pin(
+                pins,
+                math::quantize_dequantize(&values, CacheFormat::CompressedKvFp4E4M3)?,
+            )?;
             next.kv.append_many(values, pins)?;
             next.index.append_many(indices, pins)?;
         }
@@ -775,8 +1051,12 @@ impl Compressor {
     }
 
     fn publish(&self, x: &Tensor, pos: usize, rope: &Rope, cache: &mut Compressed) -> Result<()> {
-        let kv = self.kv.forward(x)?;
-        let score = self.gate.as_ref().map(|gate| gate.forward(x)).transpose()?;
+        let kv = self.kv.forward_v41_decode(x, false)?;
+        let score = self
+            .gate
+            .as_ref()
+            .map(|gate| gate.forward_v41_decode(x, false))
+            .transpose()?;
         let Some((latent, position)) = pool_projected(cache, kv, score, pos)? else {
             return Ok(());
         };
@@ -812,13 +1092,37 @@ impl Indexer {
         keys: &Prefix<'_>,
         selection: &mut Selection,
     ) -> Result<Tensor> {
-        let q = math::bf16(&self.q.forward(qa)?)?.reshape((32, 128))?;
+        let q = self.q.forward_v41_decode(qa, true)?.reshape((32, 128))?;
+        #[cfg(target_os = "macos")]
+        let q = if q.device().is_metal() {
+            math::rope_qdq_index_q(&q, rope, pos as u32)?
+        } else {
+            math::quantize_dequantize(
+                &rope.apply(&q, pos as u32, false, false)?,
+                CacheFormat::IndexQkFp4E8M0,
+            )?
+        };
+        #[cfg(not(target_os = "macos"))]
         let q = math::quantize_dequantize(
             &rope.apply(&q, pos as u32, false, false)?,
             CacheFormat::IndexQkFp4E8M0,
         )?;
         let weights = math::bf16(&self.weights.forward(x)?)?.reshape((32, 1))?;
-        select_scores(&score_prefix(&q, &weights, keys)?, layer, selection)
+        let scores = if x.device().is_metal() {
+            let pages = keys.chunks().collect::<candle_core::Result<Vec<_>>>()?;
+            let mut pins = Vec::new();
+            ops::index_scores_many(
+                &q.unsqueeze(0)?,
+                &weights.reshape((1, 32))?,
+                &pages,
+                &[keys.len()],
+                &mut pins,
+            )?
+            .reshape(keys.len())?
+        } else {
+            score_prefix(&q, &weights, keys)?
+        };
+        select_scores(&scores, layer, selection)
     }
 }
 
@@ -874,9 +1178,12 @@ pub(crate) fn select_scores(
 }
 
 pub(crate) fn heads(q: &Tensor, values: &Tensor, sinks: &Tensor) -> Result<Tensor> {
-    let scores = q
-        .matmul(&values.t()?)?
-        .affine(1.0 / (512.0f64).sqrt(), 0.0)?;
+    let scores = q.matmul(&values.t()?)?;
+    if q.device().is_metal() {
+        let probs = math::sink_softmax(&scores, sinks, (1.0 / (512.0f64).sqrt()) as f32)?;
+        return Ok(math::bf16(&probs.matmul(values)?)?);
+    }
+    let scores = scores.affine(1.0 / (512.0f64).sqrt(), 0.0)?;
     let scores = Tensor::cat(&[&scores, &sinks.reshape((64, 1))?], 1)?;
     let probs = candle_nn::ops::softmax_last_dim(&scores)?;
     let probs = probs.narrow(D::Minus1, 0, values.dim(0)?)?.contiguous()?;

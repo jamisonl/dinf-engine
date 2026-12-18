@@ -183,6 +183,18 @@ impl DeepSeek4QMatMul {
         self.in_dim
     }
 
+    /// Return the resident dense F32 weight matrix `[out_dim, in_dim]`, if any.
+    pub(crate) fn dense_weights(&self) -> Option<&Tensor> {
+        self.dense_weights.as_ref()
+    }
+
+    /// Underlying packed byte tensor (used by Metal expert cache unit tests
+    /// to verify in-place `MTLBuffer` recycling).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn raw_bytes(&self) -> &Tensor {
+        self.weights.bytes()
+    }
+
     /// Multiply an f32 tensor of rank two or greater by this matrix.
     ///
     /// Returns an error for non-f32 input, rank below two, or a mismatched
@@ -210,19 +222,24 @@ impl DeepSeek4QMatMul {
             && input.dtype() == candle_core::DType::F32
             && input.is_contiguous()
             && input.dim(1)? == self.in_dim
-            && (2..=32).contains(&input.dim(0)?)
+            && (2..=8192).contains(&input.dim(0)?)
             && matches!(
                 (self.in_dim, self.out_dim),
                 (1280, 32768) | (8192, 5120) | (5120, 1280) | (5120, 512)
             )
         {
+            let kind = if input.dim(0)? <= 32 {
+                metal::KernelKind::V41Q8RowsSeq4
+            } else {
+                metal::KernelKind::V41Q8RowsSeq4Wide
+            };
             return Ok(metal::forward_with_mode(
                 self.weights.bytes(),
                 input,
                 self.dtype(),
                 self.out_dim,
                 self.in_dim,
-                metal::KernelKind::V41Q8RowsSeq4,
+                kind,
                 false,
             )?);
         }
@@ -232,6 +249,7 @@ impl DeepSeek4QMatMul {
                 | DeepSeek4DType::IQ1M
                 | DeepSeek4DType::IQ2XXS
                 | DeepSeek4DType::IQ2XS
+                | DeepSeek4DType::Q2K
         ) {
             self.forward_prefill_rows(input)
         } else {
@@ -288,6 +306,7 @@ impl DeepSeek4QMatMul {
                 | DeepSeek4DType::IQ1M
                 | DeepSeek4DType::IQ2XXS
                 | DeepSeek4DType::IQ2XS
+                | DeepSeek4DType::Q2K
         ) {
             self.forward_prefill_rows(input)
         } else {
@@ -326,6 +345,263 @@ impl DeepSeek4QMatMul {
             return Ok(output);
         }
         self.forward_decode_rows(input)
+    }
+
+    /// Unrounded K=64 `Q8_0` prompt projection (e.g. Engram KV `[25600, 6144]`).
+    /// Falls back to [`forward_prefill_rows`] when unsupported.
+    pub(crate) fn forward_prefill_rows_q8_k64(&self, input: &Tensor) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if self.dtype() == DeepSeek4DType::Q8_0
+            && let Some(out) =
+                prefill_mm::dense_q8_k64(self.weights.bytes(), input, self.in_dim, self.out_dim)?
+        {
+            return Ok(out);
+        }
+        self.forward_prefill_rows(input)
+    }
+
+    /// Project prompt rows of a packed `Q8_0` matrix with BF16 rounding fused
+    /// into the tile store epilogue. Returns `None` when unsupported.
+    pub(crate) fn forward_prefill_rows_bf16(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        if self.dtype() != DeepSeek4DType::Q8_0 {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            prefill_mm::dense_q8_bf16(self.weights.bytes(), input, self.in_dim, self.out_dim)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Ok(None)
+        }
+    }
+
+    /// Fused `Q8_0` `gate` + `up` + BF16 clamped SwiGLU tiled prompt projection.
+    pub(crate) fn forward_prefill_pair_swiglu_bf16(
+        gate: &Self,
+        up: &Self,
+        input: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        if gate.dtype() != DeepSeek4DType::Q8_0
+            || up.dtype() != DeepSeek4DType::Q8_0
+            || gate.in_dim != up.in_dim
+            || gate.out_dim != up.out_dim
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            prefill_mm::dense_q8_pair_swiglu_bf16(
+                gate.weights.bytes(),
+                up.weights.bytes(),
+                input,
+                gate.in_dim,
+                gate.out_dim,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Ok(None)
+        }
+    }
+
+    /// Fused `Q8_0` `gate` + `up` + BF16 clamped SwiGLU returning `DType::F16`
+    /// directly for downstream K=64 `shared_down`.
+    pub(crate) fn forward_prefill_pair_swiglu_bf16_f16out(
+        gate: &Self,
+        up: &Self,
+        input: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        if gate.dtype() != DeepSeek4DType::Q8_0
+            || up.dtype() != DeepSeek4DType::Q8_0
+            || gate.in_dim != up.in_dim
+            || gate.out_dim != up.out_dim
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            prefill_mm::dense_q8_pair_swiglu_bf16_f16out(
+                gate.weights.bytes(),
+                up.weights.bytes(),
+                input,
+                gate.in_dim,
+                gate.out_dim,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Ok(None)
+        }
+    }
+
+    /// Fused end-to-end `Q2_K` routed-expert MLP (`gate+up+SwiGLU -> F16 mid -> down -> BF16/F32`).
+    pub(crate) fn forward_experts_prefill_q2k_mlp(
+        gates: &[&Self],
+        ups: &[&Self],
+        downs: &[&Self],
+        rows: &[Vec<u32>],
+        input: &Tensor,
+        bf16_out: bool,
+    ) -> Result<Option<Tensor>> {
+        let Some(first_g) = gates.first() else {
+            return Ok(None);
+        };
+        let Some(first_d) = downs.first() else {
+            return Ok(None);
+        };
+        if first_g.dtype() != DeepSeek4DType::Q2K
+            || first_d.dtype() != DeepSeek4DType::Q2K
+            || gates.len() != ups.len()
+            || gates.len() != downs.len()
+            || first_d.in_dim != first_g.out_dim
+            || first_d.out_dim != first_g.in_dim
+            || gates.iter().chain(ups.iter()).any(|m| {
+                m.dtype() != DeepSeek4DType::Q2K
+                    || m.in_dim != first_g.in_dim
+                    || m.out_dim != first_g.out_dim
+            })
+            || downs.iter().any(|m| {
+                m.dtype() != DeepSeek4DType::Q2K
+                    || m.in_dim != first_d.in_dim
+                    || m.out_dim != first_d.out_dim
+            })
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let g_weights = gates.iter().map(|m| m.weights.bytes()).collect::<Vec<_>>();
+            let u_weights = ups.iter().map(|m| m.weights.bytes()).collect::<Vec<_>>();
+            let d_weights = downs.iter().map(|m| m.weights.bytes()).collect::<Vec<_>>();
+            prefill_mm::experts_packed_q2k_mlp(
+                &g_weights,
+                &u_weights,
+                &d_weights,
+                rows,
+                input,
+                first_g.in_dim,
+                first_g.out_dim,
+                bf16_out,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (rows, input, bf16_out);
+            Ok(None)
+        }
+    }
+
+    /// Fused `Q2_K` routed-expert `gate` + `up` + clamped SwiGLU tiled prompt
+    /// projection. Returns `None` when unsupported or shapes/dtypes differ.
+    pub(crate) fn forward_experts_prefill_gu_swiglu(
+        gates: &[&Self],
+        ups: &[&Self],
+        rows: &[Vec<u32>],
+        input: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        let Some(first) = gates.first() else {
+            return Ok(None);
+        };
+        if first.dtype() != DeepSeek4DType::Q2K
+            || gates.len() != ups.len()
+            || gates.iter().chain(ups.iter()).any(|m| {
+                m.dtype() != DeepSeek4DType::Q2K
+                    || m.in_dim != first.in_dim
+                    || m.out_dim != first.out_dim
+            })
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let g_weights = gates.iter().map(|m| m.weights.bytes()).collect::<Vec<_>>();
+            let u_weights = ups.iter().map(|m| m.weights.bytes()).collect::<Vec<_>>();
+            prefill_mm::experts_packed_q2k_gu_swiglu(
+                &g_weights,
+                &u_weights,
+                rows,
+                input,
+                first.in_dim,
+                first.out_dim,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (rows, input);
+            Ok(None)
+        }
+    }
+
+    /// Grouped `Q8_0` prompt projection with direct token-major BF16 output
+    /// `[tokens, out_dim]` (eliminates group-major transpose + `math::bf16`).
+    pub(crate) fn forward_grouped_prefill_bf16(
+        &self,
+        input: &Tensor,
+        groups: usize,
+        tokens: usize,
+    ) -> Result<Option<Tensor>> {
+        if self.dtype() != DeepSeek4DType::Q8_0
+            || groups == 0
+            || tokens == 0
+            || !self.out_dim.is_multiple_of(groups)
+            || input.dims() != [tokens * groups, self.in_dim]
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            prefill_mm::grouped_q8_bf16(
+                self.weights.bytes(),
+                input,
+                groups,
+                tokens,
+                self.in_dim,
+                self.out_dim,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, groups, tokens);
+            Ok(None)
+        }
+    }
+
+    /// Grouped `Q8_0` prompt projection returning BF16-rounded `DType::F16`
+    /// `[tokens, out_dim]` directly for downstream K=64 `output_b`.
+    pub(crate) fn forward_grouped_prefill_bf16_f16out(
+        &self,
+        input: &Tensor,
+        groups: usize,
+        tokens: usize,
+    ) -> Result<Option<Tensor>> {
+        if self.dtype() != DeepSeek4DType::Q8_0
+            || groups == 0
+            || tokens == 0
+            || !self.out_dim.is_multiple_of(groups)
+            || input.dims() != [tokens * groups, self.in_dim]
+        {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            prefill_mm::grouped_q8_bf16_f16out(
+                self.weights.bytes(),
+                input,
+                groups,
+                tokens,
+                self.in_dim,
+                self.out_dim,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, groups, tokens);
+            Ok(None)
+        }
     }
 
     /// Project several packed experts' prompt rows in one dispatch: matrix
@@ -379,8 +655,7 @@ impl DeepSeek4QMatMul {
         groups: usize,
         tokens: usize,
     ) -> Result<Option<Tensor>> {
-        if self.v41_q8
-            || groups == 0
+        if groups == 0
             || tokens == 0
             || !self.out_dim.is_multiple_of(groups)
             || input.dims() != [tokens * groups, self.in_dim]
@@ -422,12 +697,647 @@ impl DeepSeek4QMatMul {
         self.forward_impl(input, true)
     }
 
+    /// Fast V4.1 single- or few-row decode projection for `Q5_K` with optional
+    /// fused BF16 output rounding. Falls back to `forward` (+ `bf16`) otherwise.
+    pub(crate) fn forward_v41_decode(&self, input: &Tensor, round_bf16: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if self.dtype() == DeepSeek4DType::Q5K
+            && input.device().is_metal()
+            && input.rank() == 2
+            && input.dtype() == candle_core::DType::F32
+            && input.is_contiguous()
+            && input.dim(1)? == self.in_dim
+            && self.in_dim.is_multiple_of(256)
+            && self
+                .weights
+                .bytes()
+                .layout()
+                .start_offset()
+                .is_multiple_of(2)
+        {
+            let rows = input.dim(0)?;
+            let nb = self.in_dim / 256;
+            let kind = match (rows, round_bf16) {
+                (2, false) => metal::KernelKind::V41Q5kMvBatch2,
+                (2, true) => metal::KernelKind::V41Q5kMvBatch2Bf16,
+                (3..=4, false) => metal::KernelKind::V41Q5kMvBatch4,
+                (3..=4, true) => metal::KernelKind::V41Q5kMvBatch4Bf16,
+                (5..=8, false) => metal::KernelKind::V41Q5kMvBatch8,
+                (5..=8, true) => metal::KernelKind::V41Q5kMvBatch8Bf16,
+                _ => match (nb.is_multiple_of(4), round_bf16) {
+                    (true, false) => metal::KernelKind::V41Q5kMv,
+                    (true, true) => metal::KernelKind::V41Q5kMvBf16,
+                    (false, false) => metal::KernelKind::V41Q5kMvB2,
+                    (false, true) => metal::KernelKind::V41Q5kMvB2Bf16,
+                },
+            };
+            return Ok(metal::forward_with_mode(
+                self.weights.bytes(),
+                input,
+                self.dtype(),
+                self.out_dim,
+                self.in_dim,
+                kind,
+                false,
+            )?);
+        }
+        #[cfg(target_os = "macos")]
+        if self.v41_q8
+            && self.dtype() == DeepSeek4DType::Q8_0
+            && input.device().is_metal()
+            && input.rank() == 2
+            && input.dtype() == candle_core::DType::F32
+            && input.is_contiguous()
+            && input.dim(1)? == self.in_dim
+            && self.in_dim.is_multiple_of(32)
+            && self.weights.bytes().is_contiguous()
+            && self
+                .weights
+                .bytes()
+                .layout()
+                .start_offset()
+                .is_multiple_of(2)
+        {
+            let rows = input.dim(0)?;
+            let kind = match (rows, round_bf16) {
+                (2, false) => metal::KernelKind::V41Q8MvBatch2,
+                (2, true) => metal::KernelKind::V41Q8MvBatch2Bf16,
+                (3..=4, false) => metal::KernelKind::V41Q8MvBatch4,
+                (3..=4, true) => metal::KernelKind::V41Q8MvBatch4Bf16,
+                (5..=8, false) => metal::KernelKind::V41Q8MvBatch8,
+                (5..=8, true) => metal::KernelKind::V41Q8MvBatch8Bf16,
+                (_, false) => metal::KernelKind::V41Q8Mv,
+                (_, true) => metal::KernelKind::V41Q8MvBf16,
+            };
+            return Ok(metal::forward_with_mode(
+                self.weights.bytes(),
+                input,
+                self.dtype(),
+                self.out_dim,
+                self.in_dim,
+                kind,
+                false,
+            )?);
+        }
+        let y = self.forward(input)?;
+        if round_bf16 {
+            Ok(super::deepseek41::math::bf16(&y)?)
+        } else {
+            Ok(y)
+        }
+    }
+
+    /// Fused `bf16(swiglu(bf16(gate(x)), bf16(up(x))))` for paired `Q5_K` or `Q8_0`
+    /// single- or few-token (`1..=8`) decode (shared expert). Returns `None` when unsupported.
+    pub(crate) fn forward_v41_pair_swiglu_bf16(
+        gate: &Self,
+        up: &Self,
+        input: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            let dtype = gate.dtype();
+            let supported = (dtype == DeepSeek4DType::Q5K
+                && up.dtype() == DeepSeek4DType::Q5K
+                && gate.in_dim.is_multiple_of(256))
+                || (gate.v41_q8
+                    && up.v41_q8
+                    && dtype == DeepSeek4DType::Q8_0
+                    && up.dtype() == DeepSeek4DType::Q8_0
+                    && gate.in_dim.is_multiple_of(32));
+            if supported
+                && gate.in_dim == up.in_dim
+                && gate.out_dim == up.out_dim
+                && input.rank() == 2
+                && (1..=8).contains(&input.dim(0)?)
+                && input.dim(1)? == gate.in_dim
+                && input.dtype() == candle_core::DType::F32
+                && input.is_contiguous()
+                && input.device().is_metal()
+                && input.device().same_device(gate.weights.bytes().device())
+                && input.device().same_device(up.weights.bytes().device())
+                && gate.weights.bytes().is_contiguous()
+                && up.weights.bytes().is_contiguous()
+                && gate
+                    .weights
+                    .bytes()
+                    .layout()
+                    .start_offset()
+                    .is_multiple_of(2)
+                && up.weights.bytes().layout().start_offset().is_multiple_of(2)
+            {
+                return Ok(Some(metal::forward_v41_pair_swiglu_bf16(
+                    gate.weights.bytes(),
+                    up.weights.bytes(),
+                    input,
+                    dtype,
+                    gate.out_dim,
+                    gate.in_dim,
+                )?));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (gate, up, input);
+        Ok(None)
+    }
+
+    /// Weight-reusing batched grouped `Q5_K` or `Q8_0` decode (`input: [tokens * groups, in_dim]`
+    /// -> `[tokens, out_dim]` BF16) for `2 <= tokens <= 8`. Returns `None` when unsupported.
+    pub(crate) fn forward_v41_grouped_decode_batch_bf16(
+        &self,
+        input: &Tensor,
+        groups: usize,
+        tokens: usize,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            let dtype = self.dtype();
+            let supported = (dtype == DeepSeek4DType::Q5K && self.in_dim.is_multiple_of(256))
+                || (self.v41_q8
+                    && dtype == DeepSeek4DType::Q8_0
+                    && self.in_dim.is_multiple_of(32)
+                    && (tokens <= 4
+                        || (groups > 0
+                            && self.out_dim.is_multiple_of(groups)
+                            && (self.out_dim / groups).is_multiple_of(2))));
+            if supported
+                && (2..=8).contains(&tokens)
+                && groups > 0
+                && self.out_dim.is_multiple_of(groups)
+                && input.dims() == [tokens * groups, self.in_dim]
+                && input.dtype() == candle_core::DType::F32
+                && input.is_contiguous()
+                && input.device().is_metal()
+                && input.device().same_device(self.weights.bytes().device())
+                && self.weights.bytes().is_contiguous()
+                && self
+                    .weights
+                    .bytes()
+                    .layout()
+                    .start_offset()
+                    .is_multiple_of(2)
+            {
+                return Ok(Some(metal::forward_v41_grouped_batch_bf16(
+                    self.weights.bytes(),
+                    input,
+                    dtype,
+                    self.out_dim,
+                    self.in_dim,
+                    groups,
+                    tokens,
+                )?));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (input, groups, tokens);
+        Ok(None)
+    }
+
+    /// Weight-reusing batched routed-expert `gate + up + clamped SwiGLU` for ragged
+    /// decode batches (`B <= 8`, up to 48 active experts, 1..=8 tokens/expert).
+    pub(crate) fn forward_v41_batch_experts_gate_up_swiglu(
+        input: &Tensor,
+        pairs: &[(&Self, &Self)],
+        groups: &[&[u32]],
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            let num_experts = pairs.len();
+            if num_experts == 0
+                || num_experts > 48
+                || groups.len() != num_experts
+                || !input.device().is_metal()
+                || input.dtype() != candle_core::DType::F32
+                || !input.is_contiguous()
+                || input.rank() != 2
+            {
+                return Ok(None);
+            }
+            let batch_rows = input.dim(0)?;
+            let first = pairs[0].0;
+            let dtype = first.dtype();
+            if !matches!(
+                dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::IQ1S
+                    | DeepSeek4DType::Q2K
+            ) || !first.in_dim.is_multiple_of(256)
+                || input.dim(1)? != first.in_dim
+            {
+                return Ok(None);
+            }
+            let mut total_rows = 0usize;
+            for (g, &(gate, up)) in groups.iter().zip(pairs.iter()) {
+                if g.is_empty() || g.len() > 8 || g.iter().any(|&t| t as usize >= batch_rows) {
+                    return Ok(None);
+                }
+                total_rows += g.len();
+                for m in [gate, up] {
+                    if m.dtype() != dtype
+                        || m.in_dim != first.in_dim
+                        || m.out_dim != first.out_dim
+                        || !input.device().same_device(m.weights.bytes().device())
+                        || !m.weights.bytes().is_contiguous()
+                        || !m.weights.bytes().layout().start_offset().is_multiple_of(2)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            if total_rows == 0 || total_rows > 48 {
+                return Ok(None);
+            }
+            Ok(Some(metal::forward_v41_batch_experts_gate_up_swiglu(
+                input,
+                pairs,
+                groups,
+                dtype,
+                first.out_dim,
+                first.in_dim,
+                total_rows,
+            )?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, pairs, groups);
+            Ok(None)
+        }
+    }
+
+    /// Weight-reusing batched routed-expert `down` projection for ragged decode
+    /// batches (`B <= 8`, up to 48 active experts, 1..=8 tokens/expert).
+    pub(crate) fn forward_v41_batch_experts_down(
+        input: &Tensor,
+        matrices: &[&Self],
+        counts: &[u32],
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            let num_experts = matrices.len();
+            if num_experts == 0
+                || num_experts > 48
+                || counts.len() != num_experts
+                || !input.device().is_metal()
+                || input.dtype() != candle_core::DType::F32
+                || !input.is_contiguous()
+                || input.rank() != 2
+            {
+                return Ok(None);
+            }
+            let first = matrices[0];
+            let dtype = first.dtype();
+            if !matches!(
+                dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::IQ1S
+                    | DeepSeek4DType::Q2K
+            ) || !first.in_dim.is_multiple_of(256)
+            {
+                return Ok(None);
+            }
+            let mut total_rows = 0usize;
+            for (&c, &m) in counts.iter().zip(matrices.iter()) {
+                if c == 0 || c > 8 {
+                    return Ok(None);
+                }
+                total_rows += c as usize;
+                if m.dtype() != dtype
+                    || m.in_dim != first.in_dim
+                    || m.out_dim != first.out_dim
+                    || !input.device().same_device(m.weights.bytes().device())
+                    || !m.weights.bytes().is_contiguous()
+                    || !m.weights.bytes().layout().start_offset().is_multiple_of(2)
+                {
+                    return Ok(None);
+                }
+            }
+            if total_rows == 0 || total_rows > 48 || input.dims() != [total_rows, first.in_dim] {
+                return Ok(None);
+            }
+            Ok(Some(metal::forward_v41_batch_experts_down(
+                input,
+                matrices,
+                counts,
+                dtype,
+                first.out_dim,
+                first.in_dim,
+                total_rows,
+            )?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, matrices, counts);
+            Ok(None)
+        }
+    }
+
+    /// Fused paired `Q8_0` decode projection with BF16 output rounding.
+    /// Computes `[bf16(input @ first^T), bf16(input @ second^T)]` into one
+    /// contiguous `[T, first.out_dim + second.out_dim]` tensor, or `None` when
+    /// unsupported.
+    pub(crate) fn forward_v41_q8_pair_bf16(
+        first: &Self,
+        second: &Self,
+        input: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        if first.v41_q8
+            && second.v41_q8
+            && first.dtype() == DeepSeek4DType::Q8_0
+            && second.dtype() == DeepSeek4DType::Q8_0
+            && first.in_dim == second.in_dim
+            && first.in_dim.is_multiple_of(32)
+            && input.rank() == 2
+            && input.dim(0)? > 0
+            && input.dim(1)? == first.in_dim
+            && input.dtype() == candle_core::DType::F32
+            && input.is_contiguous()
+            && input.device().is_metal()
+            && input.device().same_device(first.weights.bytes().device())
+            && input.device().same_device(second.weights.bytes().device())
+            && first.weights.bytes().is_contiguous()
+            && second.weights.bytes().is_contiguous()
+            && first
+                .weights
+                .bytes()
+                .layout()
+                .start_offset()
+                .is_multiple_of(2)
+            && second
+                .weights
+                .bytes()
+                .layout()
+                .start_offset()
+                .is_multiple_of(2)
+        {
+            return Ok(Some(metal::forward_v41_q8_pair_bf16(
+                first.weights.bytes(),
+                second.weights.bytes(),
+                input,
+                first.out_dim,
+                second.out_dim,
+                first.in_dim,
+            )?));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (first, second, input);
+        Ok(None)
+    }
+
+    /// Fused grouped routed-expert `gate + up + clamped SwiGLU` for up to 6
+    /// uniform `{IQ1M, IQ2XXS, IQ2XS}` experts in one Metal dispatch.
+    /// `matrices` must hold `[gate0, up0, gate1, up1, ...]` (`2 * count` entries,
+    /// `1 <= count <= 6`) and `input` must be contiguous F32 `[1, in_dim]`.
+    /// Returns contiguous F32 `[count, out_dim]` or `None` when unsupported.
+    pub(crate) fn forward_v41_experts_gate_up_swiglu(
+        input: &Tensor,
+        matrices: &[&Self],
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            if matrices.is_empty()
+                || matrices.len() > 12
+                || !matrices.len().is_multiple_of(2)
+                || !input.device().is_metal()
+                || input.dtype() != candle_core::DType::F32
+                || !input.is_contiguous()
+            {
+                return Ok(None);
+            }
+            let first = matrices[0];
+            let dtype = first.dtype();
+            if !matches!(
+                dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::IQ1S
+                    | DeepSeek4DType::Q2K
+            ) || !first.in_dim.is_multiple_of(256)
+                || input.dims() != [1, first.in_dim]
+            {
+                return Ok(None);
+            }
+            for m in matrices {
+                if m.dtype() != dtype
+                    || m.in_dim != first.in_dim
+                    || m.out_dim != first.out_dim
+                    || !input.device().same_device(m.weights.bytes().device())
+                    || !m.weights.bytes().is_contiguous()
+                    || !m.weights.bytes().layout().start_offset().is_multiple_of(2)
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(metal::forward_v41_experts_gate_up_swiglu(
+                input,
+                matrices,
+                dtype,
+                first.out_dim,
+                first.in_dim,
+            )?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, matrices);
+            Ok(None)
+        }
+    }
+
+    /// Fused routed-expert `down` + ordered weighted accumulate across up to 6 uniform
+    /// `{IQ1M, IQ2XXS, IQ2XS, IQ1S}` experts + `shared` residual add + BF16 rounding in one
+    /// Metal dispatch. `input` is contiguous F32 `[count, in_dim]`; `shared` is contiguous F32
+    /// `[1, out_dim]` or `[out_dim]`. Returns `[out_dim]` or `None` when unsupported.
+    pub(crate) fn forward_v41_experts_down_add_bf16(
+        input: &Tensor,
+        matrices: &[&Self],
+        route_weights: &[f32],
+        shared: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            if matrices.is_empty()
+                || matrices.len() > 6
+                || route_weights.len() != matrices.len()
+                || !input.device().is_metal()
+                || input.dtype() != candle_core::DType::F32
+                || !input.is_contiguous()
+                || shared.dtype() != candle_core::DType::F32
+                || !shared.is_contiguous()
+                || !input.device().same_device(shared.device())
+            {
+                return Ok(None);
+            }
+            let first = matrices[0];
+            let dtype = first.dtype();
+            if !matches!(
+                dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::IQ1S
+                    | DeepSeek4DType::Q2K
+            ) || !first.in_dim.is_multiple_of(256)
+                || input.dims() != [matrices.len(), first.in_dim]
+                || shared.elem_count() != first.out_dim
+            {
+                return Ok(None);
+            }
+            for m in matrices {
+                if m.dtype() != dtype
+                    || m.in_dim != first.in_dim
+                    || m.out_dim != first.out_dim
+                    || !input.device().same_device(m.weights.bytes().device())
+                    || !m.weights.bytes().is_contiguous()
+                    || !m.weights.bytes().layout().start_offset().is_multiple_of(2)
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(metal::forward_v41_experts_down_add_bf16(
+                input,
+                shared,
+                matrices,
+                route_weights,
+                dtype,
+                first.out_dim,
+                first.in_dim,
+            )?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, matrices, route_weights, shared);
+            Ok(None)
+        }
+    }
+
+    /// Grouped routed-expert `down` projection for up to 6 uniform
+    /// `{IQ1M, IQ2XXS, IQ2XS}` experts in one Metal dispatch.
+    /// `input` must be contiguous F32 `[count, in_dim]`; returns `[count, out_dim]`
+    /// or `None` when unsupported.
+    pub(crate) fn forward_v41_experts_down(
+        input: &Tensor,
+        matrices: &[&Self],
+    ) -> Result<Option<Tensor>> {
+        #[cfg(target_os = "macos")]
+        {
+            if matrices.is_empty()
+                || matrices.len() > 6
+                || !input.device().is_metal()
+                || input.dtype() != candle_core::DType::F32
+                || !input.is_contiguous()
+            {
+                return Ok(None);
+            }
+            let first = matrices[0];
+            let dtype = first.dtype();
+            if !matches!(
+                dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::IQ1S
+                    | DeepSeek4DType::Q2K
+            ) || !first.in_dim.is_multiple_of(256)
+                || input.dims() != [matrices.len(), first.in_dim]
+            {
+                return Ok(None);
+            }
+            for m in matrices {
+                if m.dtype() != dtype
+                    || m.in_dim != first.in_dim
+                    || m.out_dim != first.out_dim
+                    || !input.device().same_device(m.weights.bytes().device())
+                    || !m.weights.bytes().is_contiguous()
+                    || !m.weights.bytes().layout().start_offset().is_multiple_of(2)
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(metal::forward_v41_experts_down(
+                input,
+                matrices,
+                dtype,
+                first.out_dim,
+                first.in_dim,
+            )?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, matrices);
+            Ok(None)
+        }
+    }
+
     /// Project one input row per group using that group's consecutive weight
     /// rows. V4.1 Q8_0 uses its dedicated grouped kernel; other formats use
     /// packed views.
+    #[cfg(test)]
     pub(crate) fn forward_grouped_packed(&self, input: &Tensor, groups: usize) -> Result<Tensor> {
+        self.forward_grouped_packed_inner(input, groups, false)
+    }
+
+    /// Same as `forward_grouped_packed`, with fused BF16 output rounding and
+    /// single-dispatch fast `Q5_K` grouped matvec on Metal.
+    pub(crate) fn forward_grouped_packed_bf16(
+        &self,
+        input: &Tensor,
+        groups: usize,
+    ) -> Result<Tensor> {
+        self.forward_grouped_packed_inner(input, groups, true)
+    }
+
+    fn forward_grouped_packed_inner(
+        &self,
+        input: &Tensor,
+        groups: usize,
+        round_bf16: bool,
+    ) -> Result<Tensor> {
         if self.v41_q8 {
-            return self.forward_grouped_v41(input, groups);
+            #[cfg(target_os = "macos")]
+            if round_bf16
+                && self.dtype() == DeepSeek4DType::Q8_0
+                && groups > 0
+                && groups <= 8
+                && self.out_dim.is_multiple_of(groups)
+                && (self.out_dim / groups).is_multiple_of(2)
+                && self.in_dim.is_multiple_of(32)
+                && input.dims() == [groups, self.in_dim]
+                && input.dtype() == candle_core::DType::F32
+                && input.is_contiguous()
+                && input.device().is_metal()
+                && input.device().same_device(self.weights.bytes().device())
+                && self.weights.bytes().is_contiguous()
+                && self
+                    .weights
+                    .bytes()
+                    .layout()
+                    .start_offset()
+                    .is_multiple_of(2)
+            {
+                let geometry = GroupedV41Geometry::new_with_dtype(
+                    DeepSeek4DType::Q8_0,
+                    self.out_dim,
+                    self.in_dim,
+                    input.dims(),
+                    groups,
+                )?;
+                return Ok(metal::forward_grouped_q8_bf16(
+                    self.weights.bytes(),
+                    input,
+                    geometry,
+                )?);
+            }
+            let y = self.forward_grouped_v41(input, groups)?;
+            return if round_bf16 {
+                Ok(super::deepseek41::math::bf16(&y)?)
+            } else {
+                Ok(y)
+            };
         }
         anyhow::ensure!(
             groups > 0
@@ -440,6 +1350,34 @@ impl DeepSeek4QMatMul {
             "invalid grouped packed projection"
         );
         let rows = self.out_dim / groups;
+        #[cfg(target_os = "macos")]
+        if round_bf16
+            && self.dtype() == DeepSeek4DType::Q5K
+            && input.device().is_metal()
+            && self.in_dim.is_multiple_of(256)
+            && rows.is_multiple_of(2)
+            && rows <= 65_536
+            && self
+                .weights
+                .bytes()
+                .layout()
+                .start_offset()
+                .is_multiple_of(2)
+        {
+            let geometry = GroupedV41Geometry::new_with_dtype(
+                DeepSeek4DType::Q5K,
+                self.out_dim,
+                self.in_dim,
+                input.dims(),
+                groups,
+            )?;
+            return Ok(metal::forward_grouped_q5k(
+                self.weights.bytes(),
+                input,
+                geometry,
+                true,
+            )?);
+        }
         let mut output = Vec::with_capacity(groups);
         for group in 0..groups {
             let first = group * rows;
@@ -456,7 +1394,12 @@ impl DeepSeek4QMatMul {
             };
             output.push(matrix.forward(&input.narrow(0, group, 1)?)?);
         }
-        Ok(Tensor::cat(&output, 1)?)
+        let y = Tensor::cat(&output, 1)?;
+        if round_bf16 {
+            Ok(super::deepseek41::math::bf16(&y)?)
+        } else {
+            Ok(y)
+        }
     }
 
     /// Project `[groups, in_dim]` into contiguous F32 `[1, out_dim]`.
@@ -714,6 +1657,16 @@ struct GroupedV41Geometry {
 
 impl GroupedV41Geometry {
     fn new(out_dim: usize, in_dim: usize, dims: &[usize], groups: usize) -> Result<Self> {
+        Self::new_with_dtype(DeepSeek4DType::Q8_0, out_dim, in_dim, dims, groups)
+    }
+
+    fn new_with_dtype(
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        dims: &[usize],
+        groups: usize,
+    ) -> Result<Self> {
         anyhow::ensure!(groups > 0, "V4.1 grouped matmul groups must be nonzero");
         anyhow::ensure!(
             dims == [groups, in_dim],
@@ -728,7 +1681,7 @@ impl GroupedV41Geometry {
             rows_per_group.is_multiple_of(2) && rows_per_group <= 65_536,
             "V4.1 grouped output rows per group must be even and at most 65536 (NSG4)"
         );
-        let weight_bytes = weight_byte_len(DeepSeek4DType::Q8_0, out_dim, in_dim)?;
+        let weight_bytes = weight_byte_len(dtype, out_dim, in_dim)?;
         let input_elements = groups
             .checked_mul(in_dim)
             .ok_or_else(|| anyhow::anyhow!("V4.1 grouped input element count overflow"))?;
@@ -999,11 +1952,11 @@ mod metal {
 
     use candle_core::backend::BackendStorage;
     use candle_core::{
-        CpuStorage, CustomOp1, CustomOp2, DType, Layout, MetalStorage, Result, Shape, Storage,
-        Tensor,
+        CpuStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, MetalStorage, Result, Shape,
+        Storage, Tensor,
     };
     use candle_metal_kernels::metal::{ComputePipeline, Library};
-    use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLLanguageVersion, MTLSize};
+    use objc2_metal::{MTLComputePipelineState, MTLSize};
 
     use super::DeepSeek4DType;
 
@@ -1067,6 +2020,26 @@ template<>
 struct dsv4_decode_scratch<block_q4_K> {
     typedef float4x4 type;
 };
+
+// Q2_K retains finite decoded F32 weights without a half register boundary.
+template<>
+struct dsv4_decode_scratch<block_q2_K> {
+    typedef float4x4 type;
+};
+
+// Q2_K decoder matching ggml's dequantize_row_q2_K layout without half-coef
+// underflow on subnormal scales.
+template <typename type4x4>
+void dsv4_dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg) {
+    const uint8_t sc = xb->scales[il];
+    const float dl = float(xb->d) * float(sc & 0x0Fu);
+    const float ml = float(xb->dmin) * float(sc >> 4);
+    device const uchar * q = xb->qs + 32 * (il >> 3) + 16 * (il & 1);
+    const ushort shift = ushort(2 * ((il >> 1) & 3));
+    for (int i = 0; i < 16; ++i) {
+        reg[i/4][i%4] = dl * float((q[i] >> shift) & 3u) - ml;
+    }
+}
 
 // Q4_K decoder adapted from Candle's MIT-licensed quantized.metal.
 // Preserve its layout and arithmetic, but promote before dividing the scale:
@@ -1211,6 +2184,8 @@ template [[host_name("dinf_dsv4_iq2_xxs_reuse4")]] kernel dsv4_reuse4_fn
     dinf_dsv4_reuse4<block_iq2_xxs, 16, dequantize_iq2_xxs>;
 template [[host_name("dinf_dsv4_iq2_xs_reuse4")]] kernel dsv4_reuse4_fn
     dinf_dsv4_reuse4<block_iq2_xs, 16, dequantize_iq2_xs>;
+template [[host_name("dinf_dsv4_q2k_reuse4")]] kernel dsv4_reuse4_fn
+    dinf_dsv4_reuse4<block_q2_K, 16, dsv4_dequantize_q2_K>;
 
 typedef decltype(dinf_dsv4_qmatmul<block_iq2_xs, 16, dequantize_iq2_xs>) dsv4_iq2_xs_fn;
 typedef decltype(dinf_dsv4_qmatmul<block_iq3_xxs, 16, dequantize_iq3_xxs>) dsv4_iq3_xxs_fn;
@@ -1225,6 +2200,15 @@ typedef decltype(dinf_dsv4_qmatmul<block_mxfp4, 2, dsv4_dequantize_mxfp4>) dsv4_
 typedef decltype(dinf_dsv4_qmatmul<block_iq2_xxs, 16, dequantize_iq2_xxs>) dsv4_iq2_xxs_fn;
 typedef decltype(dinf_dsv4_qmatmul<block_q5_K, 16, dequantize_q5_K>) dsv4_q5k_fn;
 typedef decltype(dinf_dsv4_qmatmul<block_q4_K, 16, dsv4_dequantize_q4_K>) dsv4_q4k_fn;
+typedef decltype(dinf_dsv4_qmatmul<block_q2_K, 16, dsv4_dequantize_q2_K>) dsv4_q2k_fn;
+template [[host_name("dinf_dsv4_q2k")]] kernel dsv4_q2k_fn
+    dinf_dsv4_qmatmul<block_q2_K, 16, dsv4_dequantize_q2_K>;
+template [[host_name("dinf_dsv4_q2k_simd")]] kernel dsv4_q2k_fn
+    dinf_dsv4_qmatmul<block_q2_K, 16, dsv4_dequantize_q2_K, true>;
+template [[host_name("dinf_dsv4_q2k_rows")]] kernel dsv4_q2k_fn
+    dinf_dsv4_qmatmul<block_q2_K, 16, dsv4_dequantize_q2_K, false, true>;
+template [[host_name("dinf_dsv4_q2k_simd_rows")]] kernel dsv4_q2k_fn
+    dinf_dsv4_qmatmul<block_q2_K, 16, dsv4_dequantize_q2_K, true, true>;
 template [[host_name("dinf_dsv4_q4k")]] kernel dsv4_q4k_fn
     dinf_dsv4_qmatmul<block_q4_K, 16, dsv4_dequantize_q4_K>;
 template [[host_name("dinf_dsv4_q4k_simd")]] kernel dsv4_q4k_fn
@@ -1494,6 +2478,52 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
         V41Q8Nsg8,
         V41Q8GroupedNsg4,
         V41Q8RowsSeq4,
+        V41Q8RowsSeq4Wide,
+        V41Q5kMv,
+        V41Q5kMvBf16,
+        V41Q5kMvB2,
+        V41Q5kMvB2Bf16,
+        V41Q5kMvBatch2,
+        V41Q5kMvBatch2Bf16,
+        V41Q5kMvBatch4,
+        V41Q5kMvBatch4Bf16,
+        V41Q5kMvBatch8,
+        V41Q5kMvBatch8Bf16,
+        V41Q5kGroupedMv,
+        V41Q5kGroupedMvBf16,
+        V41Q5kGroupedMvBatch2Bf16,
+        V41Q5kGroupedMvBatch4Bf16,
+        V41Q5kGroupedMvBatch8Bf16,
+        V41Q5kPairSwigluBf16,
+        V41Q5kPairSwigluBatch2Bf16,
+        V41Q5kPairSwigluBatch4Bf16,
+        V41Q5kPairSwigluBatch8Bf16,
+        V41Q8PairBf16,
+        V41Q8PairBatch2Bf16,
+        V41Q8PairBatch4Bf16,
+        V41Q8PairBatch8Bf16,
+        V41Q8Mv,
+        V41Q8MvBf16,
+        V41Q8MvBatch2,
+        V41Q8MvBatch2Bf16,
+        V41Q8MvBatch4,
+        V41Q8MvBatch4Bf16,
+        V41Q8MvBatch8,
+        V41Q8MvBatch8Bf16,
+        V41Q8GroupedMvBf16,
+        V41Q8GroupedMvBatch2Bf16,
+        V41Q8GroupedMvBatch4Bf16,
+        V41Q8GroupedMvBatch8Bf16,
+        V41Q8PairSwigluBf16,
+        V41Q8PairSwigluBatch2Bf16,
+        V41Q8PairSwigluBatch4Bf16,
+        V41Q8PairSwigluBatch8Bf16,
+        V41ExpertsGateUpSwiglu,
+        V41ExpertsDown,
+        V41ExpertsDownAddBf16,
+        V41ReduceDownAddBf16,
+        V41BatchExpertsGateUpSwiglu,
+        V41BatchExpertsDown,
         GroupedIq1Simd,
         #[cfg(test)]
         GroupedIq1DownSimd,
@@ -1512,6 +2542,7 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
     fn kernel_name(dtype: DeepSeek4DType) -> Result<&'static str> {
         Ok(match dtype {
             DeepSeek4DType::IQ2XXS => "dinf_dsv4_iq2_xxs",
+            DeepSeek4DType::Q2K => "dinf_dsv4_q2k",
             DeepSeek4DType::Q4K => "dinf_dsv4_q4k",
             DeepSeek4DType::Q5K => "dinf_dsv4_q5k",
             DeepSeek4DType::IQ2XS => "dinf_dsv4_iq2_xs",
@@ -1543,14 +2574,16 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
         }
         let name = kernel_name(dtype)?;
         if entry.library.is_none() {
-            let options = MTLCompileOptions::new();
-            options.setLanguageVersion(MTLLanguageVersion::Version4_0);
             let source = format!("{}\n{}", candle_metal_kernels::source::QUANTIZED, EXTRA_MSL);
-            let source = format!("{source}\n{}", include_str!("deepseek4_q8_rows_seq4.metal"));
+            let source = format!(
+                "{source}\n{}\n{}",
+                include_str!("deepseek4_q8_rows_seq4.metal"),
+                include_str!("deepseek4_v41_decode.metal")
+            );
             entry.library = Some(
                 device
                     .metal_device()
-                    .new_library_with_source(&source, Some(&options))
+                    .new_library_with_source(&source, None)
                     .map_err(candle_core::Error::wrap)?,
             );
         }
@@ -1561,7 +2594,107 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
             KernelKind::V41Q8Nsg4 => "dinf_dsv41_q8_f32_nsg4".to_owned(),
             KernelKind::V41Q8Nsg8 => "dinf_dsv41_q8_f32_nsg8".to_owned(),
             KernelKind::V41Q8GroupedNsg4 => "dinf_dsv41_q8_f32_grouped_nsg4".to_owned(),
-            KernelKind::V41Q8RowsSeq4 => "dinf_dsv41_q8_f32_rows_seq4".to_owned(),
+            KernelKind::V41Q8RowsSeq4 | KernelKind::V41Q8RowsSeq4Wide => {
+                "dinf_dsv41_q8_f32_rows_seq4".to_owned()
+            }
+            KernelKind::V41Q5kMv => "dinf_v41_q5k_mv".to_owned(),
+            KernelKind::V41Q5kMvBf16 => "dinf_v41_q5k_mv_bf16".to_owned(),
+            KernelKind::V41Q5kMvB2 => "dinf_v41_q5k_mv_b2".to_owned(),
+            KernelKind::V41Q5kMvB2Bf16 => "dinf_v41_q5k_mv_b2_bf16".to_owned(),
+            KernelKind::V41Q5kMvBatch2 => "dinf_v41_q5k_mv_batch2".to_owned(),
+            KernelKind::V41Q5kMvBatch2Bf16 => "dinf_v41_q5k_mv_batch2_bf16".to_owned(),
+            KernelKind::V41Q5kMvBatch4 => "dinf_v41_q5k_mv_batch4".to_owned(),
+            KernelKind::V41Q5kMvBatch4Bf16 => "dinf_v41_q5k_mv_batch4_bf16".to_owned(),
+            KernelKind::V41Q5kMvBatch8 => "dinf_v41_q5k_mv_batch8".to_owned(),
+            KernelKind::V41Q5kMvBatch8Bf16 => "dinf_v41_q5k_mv_batch8_bf16".to_owned(),
+            KernelKind::V41Q5kGroupedMv => "dinf_v41_q5k_grouped_mv".to_owned(),
+            KernelKind::V41Q5kGroupedMvBf16 => "dinf_v41_q5k_grouped_mv_bf16".to_owned(),
+            KernelKind::V41Q5kGroupedMvBatch2Bf16 => {
+                "dinf_v41_q5k_grouped_mv_batch2_bf16".to_owned()
+            }
+            KernelKind::V41Q5kGroupedMvBatch4Bf16 => {
+                "dinf_v41_q5k_grouped_mv_batch4_bf16".to_owned()
+            }
+            KernelKind::V41Q5kGroupedMvBatch8Bf16 => {
+                "dinf_v41_q5k_grouped_mv_batch8_bf16".to_owned()
+            }
+            KernelKind::V41Q5kPairSwigluBf16 => "dinf_v41_q5k_pair_swiglu_bf16".to_owned(),
+            KernelKind::V41Q5kPairSwigluBatch2Bf16 => {
+                "dinf_v41_q5k_pair_swiglu_batch2_bf16".to_owned()
+            }
+            KernelKind::V41Q5kPairSwigluBatch4Bf16 => {
+                "dinf_v41_q5k_pair_swiglu_batch4_bf16".to_owned()
+            }
+            KernelKind::V41Q5kPairSwigluBatch8Bf16 => {
+                "dinf_v41_q5k_pair_swiglu_batch8_bf16".to_owned()
+            }
+            KernelKind::V41Q8PairBf16 => "dinf_v41_q8_pair_bf16".to_owned(),
+            KernelKind::V41Q8PairBatch2Bf16 => "dinf_v41_q8_pair_batch2_bf16".to_owned(),
+            KernelKind::V41Q8PairBatch4Bf16 => "dinf_v41_q8_pair_batch4_bf16".to_owned(),
+            KernelKind::V41Q8PairBatch8Bf16 => "dinf_v41_q8_pair_batch8_bf16".to_owned(),
+            KernelKind::V41Q8Mv => "dinf_v41_q8_mv".to_owned(),
+            KernelKind::V41Q8MvBf16 => "dinf_v41_q8_mv_bf16".to_owned(),
+            KernelKind::V41Q8MvBatch2 => "dinf_v41_q8_mv_batch2".to_owned(),
+            KernelKind::V41Q8MvBatch2Bf16 => "dinf_v41_q8_mv_batch2_bf16".to_owned(),
+            KernelKind::V41Q8MvBatch4 => "dinf_v41_q8_mv_batch4".to_owned(),
+            KernelKind::V41Q8MvBatch4Bf16 => "dinf_v41_q8_mv_batch4_bf16".to_owned(),
+            KernelKind::V41Q8MvBatch8 => "dinf_v41_q8_mv_batch8".to_owned(),
+            KernelKind::V41Q8MvBatch8Bf16 => "dinf_v41_q8_mv_batch8_bf16".to_owned(),
+            KernelKind::V41Q8GroupedMvBf16 => "dinf_v41_q8_grouped_mv_bf16".to_owned(),
+            KernelKind::V41Q8GroupedMvBatch2Bf16 => "dinf_v41_q8_grouped_mv_batch2_bf16".to_owned(),
+            KernelKind::V41Q8GroupedMvBatch4Bf16 => "dinf_v41_q8_grouped_mv_batch4_bf16".to_owned(),
+            KernelKind::V41Q8GroupedMvBatch8Bf16 => "dinf_v41_q8_grouped_mv_batch8_bf16".to_owned(),
+            KernelKind::V41Q8PairSwigluBf16 => "dinf_v41_q8_pair_swiglu_bf16".to_owned(),
+            KernelKind::V41Q8PairSwigluBatch2Bf16 => {
+                "dinf_v41_q8_pair_swiglu_batch2_bf16".to_owned()
+            }
+            KernelKind::V41Q8PairSwigluBatch4Bf16 => {
+                "dinf_v41_q8_pair_swiglu_batch4_bf16".to_owned()
+            }
+            KernelKind::V41Q8PairSwigluBatch8Bf16 => {
+                "dinf_v41_q8_pair_swiglu_batch8_bf16".to_owned()
+            }
+            KernelKind::V41ExpertsGateUpSwiglu => match dtype {
+                DeepSeek4DType::IQ1M => "dinf_v41_experts_gu_swiglu_iq1m".to_owned(),
+                DeepSeek4DType::IQ2XXS => "dinf_v41_experts_gu_swiglu_iq2xxs".to_owned(),
+                DeepSeek4DType::IQ2XS => "dinf_v41_experts_gu_swiglu_iq2xs".to_owned(),
+                DeepSeek4DType::IQ1S => "dinf_v41_experts_gu_swiglu_iq1s".to_owned(),
+                DeepSeek4DType::Q2K => "dinf_v41_experts_gu_swiglu_q2k".to_owned(),
+                _ => candle_core::bail!("unsupported V4.1 grouped expert dtype {dtype:?}"),
+            },
+            KernelKind::V41ExpertsDown => match dtype {
+                DeepSeek4DType::IQ1M => "dinf_v41_experts_down_iq1m".to_owned(),
+                DeepSeek4DType::IQ2XXS => "dinf_v41_experts_down_iq2xxs".to_owned(),
+                DeepSeek4DType::IQ2XS => "dinf_v41_experts_down_iq2xs".to_owned(),
+                DeepSeek4DType::IQ1S => "dinf_v41_experts_down_iq1s".to_owned(),
+                DeepSeek4DType::Q2K => "dinf_v41_experts_down_q2k".to_owned(),
+                _ => candle_core::bail!("unsupported V4.1 grouped expert dtype {dtype:?}"),
+            },
+            KernelKind::V41ReduceDownAddBf16 => "dinf_v41_reduce_down_add_bf16".to_owned(),
+            KernelKind::V41ExpertsDownAddBf16 => match dtype {
+                DeepSeek4DType::IQ1M => "dinf_v41_experts_down_add_bf16_iq1m".to_owned(),
+                DeepSeek4DType::IQ2XXS => "dinf_v41_experts_down_add_bf16_iq2xxs".to_owned(),
+                DeepSeek4DType::IQ2XS => "dinf_v41_experts_down_add_bf16_iq2xs".to_owned(),
+                DeepSeek4DType::IQ1S => "dinf_v41_experts_down_add_bf16_iq1s".to_owned(),
+                DeepSeek4DType::Q2K => "dinf_v41_experts_down_add_bf16_q2k".to_owned(),
+                _ => candle_core::bail!("unsupported V4.1 grouped expert dtype {dtype:?}"),
+            },
+            KernelKind::V41BatchExpertsGateUpSwiglu => match dtype {
+                DeepSeek4DType::IQ1M => "dinf_v41_batch_experts_gu_swiglu_iq1m".to_owned(),
+                DeepSeek4DType::IQ2XXS => "dinf_v41_batch_experts_gu_swiglu_iq2xxs".to_owned(),
+                DeepSeek4DType::IQ2XS => "dinf_v41_batch_experts_gu_swiglu_iq2xs".to_owned(),
+                DeepSeek4DType::IQ1S => "dinf_v41_batch_experts_gu_swiglu_iq1s".to_owned(),
+                DeepSeek4DType::Q2K => "dinf_v41_batch_experts_gu_swiglu_q2k".to_owned(),
+                _ => candle_core::bail!("unsupported V4.1 batch expert dtype {dtype:?}"),
+            },
+            KernelKind::V41BatchExpertsDown => match dtype {
+                DeepSeek4DType::IQ1M => "dinf_v41_batch_experts_down_iq1m".to_owned(),
+                DeepSeek4DType::IQ2XXS => "dinf_v41_batch_experts_down_iq2xxs".to_owned(),
+                DeepSeek4DType::IQ2XS => "dinf_v41_batch_experts_down_iq2xs".to_owned(),
+                DeepSeek4DType::IQ1S => "dinf_v41_batch_experts_down_iq1s".to_owned(),
+                DeepSeek4DType::Q2K => "dinf_v41_batch_experts_down_q2k".to_owned(),
+                _ => candle_core::bail!("unsupported V4.1 batch expert dtype {dtype:?}"),
+            },
             KernelKind::GroupedIq1Simd => "dinf_dsv4_iq1_s_grouped_simd".to_owned(),
             #[cfg(test)]
             KernelKind::GroupedIq1DownSimd => "dinf_dsv4_iq1_s_grouped_down_simd".to_owned(),
@@ -1717,18 +2850,22 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
             } else {
                 Geometry::new(self.dtype, self.out_dim, self.in_dim, input_layout.dims())?
             };
-            if self.kind == KernelKind::V41Q8RowsSeq4
-                && (self.dtype != DeepSeek4DType::Q8_0
-                    || self.grouped.is_some()
-                    || self.decode_rows
-                    || input_layout.dims().len() != 2
-                    || !(matches!(geometry.in_dim, 2304 | 5120)
-                        || matches!(
-                            (geometry.in_dim, geometry.out_dim),
-                            (1280, 32768) | (8192, 5120)
-                        ))
-                    || !(2..=32).contains(&geometry.rows)
-                    || geometry.out_dim > 65_536)
+            if matches!(
+                self.kind,
+                KernelKind::V41Q8RowsSeq4 | KernelKind::V41Q8RowsSeq4Wide
+            ) && (self.dtype != DeepSeek4DType::Q8_0
+                || self.grouped.is_some()
+                || self.decode_rows
+                || input_layout.dims().len() != 2
+                || !(matches!(geometry.in_dim, 2304 | 5120)
+                    || matches!(
+                        (geometry.in_dim, geometry.out_dim),
+                        (1280, 32768) | (8192, 5120)
+                    ))
+                || (self.kind == KernelKind::V41Q8RowsSeq4 && !(2..=32).contains(&geometry.rows))
+                || (self.kind == KernelKind::V41Q8RowsSeq4Wide
+                    && !(2..=8192).contains(&geometry.rows))
+                || geometry.out_dim > 65_536)
             {
                 candle_core::bail!("unsupported V4.1 exact rows_seq4 geometry");
             }
@@ -1739,6 +2876,7 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                         | DeepSeek4DType::IQ1M
                         | DeepSeek4DType::IQ2XXS
                         | DeepSeek4DType::IQ2XS
+                        | DeepSeek4DType::Q2K
                 ) || self.grouped.is_some()
                     || input_layout.dims().len() != 2
                     || geometry.in_dim < 1024
@@ -1748,8 +2886,34 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
             }
             let weights_offset = buffer_offset(weights, weights_layout, geometry.weight_bytes)?;
             let input_offset = buffer_offset(input, input_layout, geometry.input_elements)?;
-            if self.kind == KernelKind::V41Q8RowsSeq4 && weights_offset % 2 != 0 {
-                candle_core::bail!("V4.1 rows_seq4 requires aligned Q8 blocks");
+            if matches!(
+                self.kind,
+                KernelKind::V41Q8RowsSeq4
+                    | KernelKind::V41Q8RowsSeq4Wide
+                    | KernelKind::V41Q5kMv
+                    | KernelKind::V41Q5kMvBf16
+                    | KernelKind::V41Q5kMvB2
+                    | KernelKind::V41Q5kMvB2Bf16
+                    | KernelKind::V41Q5kMvBatch2
+                    | KernelKind::V41Q5kMvBatch2Bf16
+                    | KernelKind::V41Q5kMvBatch4
+                    | KernelKind::V41Q5kMvBatch4Bf16
+                    | KernelKind::V41Q5kMvBatch8
+                    | KernelKind::V41Q5kMvBatch8Bf16
+                    | KernelKind::V41Q5kGroupedMv
+                    | KernelKind::V41Q5kGroupedMvBf16
+                    | KernelKind::V41Q8Mv
+                    | KernelKind::V41Q8MvBf16
+                    | KernelKind::V41Q8MvBatch2
+                    | KernelKind::V41Q8MvBatch2Bf16
+                    | KernelKind::V41Q8MvBatch4
+                    | KernelKind::V41Q8MvBatch4Bf16
+                    | KernelKind::V41Q8MvBatch8
+                    | KernelKind::V41Q8MvBatch8Bf16
+                    | KernelKind::V41Q8GroupedMvBf16
+            ) && weights_offset % 2 != 0
+            {
+                candle_core::bail!("V4.1 matmul requires 2-byte aligned packed blocks");
             }
 
             let output_shape = if self.grouped.is_some() {
@@ -1777,10 +2941,10 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                     .build()?
             };
             let pipeline = pipeline(device, self.dtype, self.kind, self.decode_rows)?;
-            let (threads, groups) = match self.kind {
+            let (threads, groups_x, groups_y) = match self.kind {
                 KernelKind::Serial => {
                     let threads = 256usize.min(pipeline.max_total_threads_per_threadgroup());
-                    (threads, output_elements.div_ceil(threads))
+                    (threads, output_elements.div_ceil(threads), 1)
                 }
                 KernelKind::Simd | KernelKind::GroupedIq1Simd => {
                     if pipeline.as_ref().threadExecutionWidth() != 32
@@ -1790,11 +2954,37 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                             "V4 SIMD matmul requires 32-lane SIMD groups and 128-thread groups"
                         );
                     }
-                    (128, output_elements.div_ceil(4))
+                    (128, output_elements.div_ceil(4), 1)
                 }
                 #[cfg(test)]
                 KernelKind::GroupedIq1DownSimd => {
                     candle_core::bail!("grouped IQ1 down requires the checked grouped custom op");
+                }
+                KernelKind::V41Q5kPairSwigluBf16
+                | KernelKind::V41Q5kPairSwigluBatch2Bf16
+                | KernelKind::V41Q5kPairSwigluBatch4Bf16
+                | KernelKind::V41Q5kPairSwigluBatch8Bf16
+                | KernelKind::V41Q5kGroupedMvBatch2Bf16
+                | KernelKind::V41Q5kGroupedMvBatch4Bf16
+                | KernelKind::V41Q5kGroupedMvBatch8Bf16
+                | KernelKind::V41Q8PairBf16
+                | KernelKind::V41Q8PairBatch2Bf16
+                | KernelKind::V41Q8PairBatch4Bf16
+                | KernelKind::V41Q8PairBatch8Bf16
+                | KernelKind::V41Q8GroupedMvBatch2Bf16
+                | KernelKind::V41Q8GroupedMvBatch4Bf16
+                | KernelKind::V41Q8GroupedMvBatch8Bf16
+                | KernelKind::V41Q8PairSwigluBf16
+                | KernelKind::V41Q8PairSwigluBatch2Bf16
+                | KernelKind::V41Q8PairSwigluBatch4Bf16
+                | KernelKind::V41Q8PairSwigluBatch8Bf16
+                | KernelKind::V41ExpertsGateUpSwiglu
+                | KernelKind::V41ExpertsDown
+                | KernelKind::V41ExpertsDownAddBf16
+                | KernelKind::V41ReduceDownAddBf16
+                | KernelKind::V41BatchExpertsGateUpSwiglu
+                | KernelKind::V41BatchExpertsDown => {
+                    candle_core::bail!("grouped V4.1 expert kernel requires its dedicated op");
                 }
                 KernelKind::Reuse4 => {
                     if pipeline.as_ref().threadExecutionWidth() != 32
@@ -1807,9 +2997,10 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                     (
                         128,
                         self.out_dim.div_ceil(4) * (geometry.rows as usize).div_ceil(4),
+                        1,
                     )
                 }
-                KernelKind::V41Q8RowsSeq4 => {
+                KernelKind::V41Q8RowsSeq4 | KernelKind::V41Q8RowsSeq4Wide => {
                     if pipeline.as_ref().threadExecutionWidth() != 32
                         || pipeline.max_total_threads_per_threadgroup() < 128
                     {
@@ -1818,7 +3009,73 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                     (
                         128,
                         self.out_dim.div_ceil(4) * (geometry.rows as usize).div_ceil(8),
+                        1,
                     )
+                }
+                KernelKind::V41Q5kMv
+                | KernelKind::V41Q5kMvBf16
+                | KernelKind::V41Q5kMvB2
+                | KernelKind::V41Q5kMvB2Bf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 Q5_K matvec requires 32-lane SIMD groups");
+                    }
+                    (64, self.out_dim.div_ceil(4), geometry.rows as usize)
+                }
+                KernelKind::V41Q5kMvBatch2
+                | KernelKind::V41Q5kMvBatch2Bf16
+                | KernelKind::V41Q5kMvBatch4
+                | KernelKind::V41Q5kMvBatch4Bf16
+                | KernelKind::V41Q5kMvBatch8
+                | KernelKind::V41Q5kMvBatch8Bf16
+                | KernelKind::V41Q8MvBatch2
+                | KernelKind::V41Q8MvBatch2Bf16
+                | KernelKind::V41Q8MvBatch4
+                | KernelKind::V41Q8MvBatch4Bf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 batch matvec requires 32-lane SIMD groups");
+                    }
+                    (64, self.out_dim.div_ceil(2), 1)
+                }
+                KernelKind::V41Q8MvBatch8 | KernelKind::V41Q8MvBatch8Bf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 Q8_0 batch8 matvec requires 32-lane SIMD groups");
+                    }
+                    (64, self.out_dim.div_ceil(4), 1)
+                }
+                KernelKind::V41Q8Mv | KernelKind::V41Q8MvBf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 Q8_0 matvec requires 32-lane SIMD groups");
+                    }
+                    let rows_per_tg = if self.out_dim <= 8192 { 4 } else { 8 };
+                    (
+                        64,
+                        self.out_dim.div_ceil(rows_per_tg),
+                        geometry.rows as usize,
+                    )
+                }
+                KernelKind::V41Q8GroupedMvBf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 Q8_0 grouped matvec requires 32-lane SIMD groups");
+                    }
+                    (64, self.out_dim.div_ceil(4), 1)
+                }
+                KernelKind::V41Q5kGroupedMv | KernelKind::V41Q5kGroupedMvBf16 => {
+                    if pipeline.as_ref().threadExecutionWidth() != 32
+                        || pipeline.max_total_threads_per_threadgroup() < 64
+                    {
+                        candle_core::bail!("V4.1 Q5_K grouped matvec requires 32-lane SIMD groups");
+                    }
+                    (64, self.out_dim.div_ceil(4), 1)
                 }
                 KernelKind::V41Q8Nsg4 | KernelKind::V41Q8Nsg8 | KernelKind::V41Q8GroupedNsg4 => {
                     let nsg = if self.kind == KernelKind::V41Q8Nsg8 {
@@ -1837,7 +3094,7 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                     } else {
                         self.out_dim.div_ceil(2) * geometry.rows as usize
                     };
-                    (threads, groups)
+                    (threads, groups, 1)
                 }
             };
             let encoder = device.command_encoder()?;
@@ -1852,8 +3109,8 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
             encoder_ref.set_bytes(6, &geometry.row_bytes);
             encoder_ref.dispatch_thread_groups(
                 MTLSize {
-                    width: groups,
-                    height: 1,
+                    width: groups_x,
+                    height: groups_y,
                     depth: 1,
                 },
                 MTLSize {
@@ -1897,6 +3154,7 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
                     | DeepSeek4DType::IQ1M
                     | DeepSeek4DType::IQ2XXS
                     | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::Q2K
             );
         let kind = if reuse4 {
             KernelKind::Reuse4
@@ -1937,7 +3195,11 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
         kind: KernelKind,
         decode_rows: bool,
     ) -> Result<Tensor> {
-        if kind == KernelKind::V41Q8RowsSeq4 && !input.is_contiguous() {
+        if matches!(
+            kind,
+            KernelKind::V41Q8RowsSeq4 | KernelKind::V41Q8RowsSeq4Wide
+        ) && !input.is_contiguous()
+        {
             candle_core::bail!("V4.1 rows_seq4 requires contiguous row-major input");
         }
         weights.apply_op2_no_bwd(
@@ -2136,6 +3398,1130 @@ template [[host_name("dinf_dsv4_iq1_s_grouped_down_simd")]] kernel dsv4_iq1_down
         )
     }
 
+    pub(super) fn forward_grouped_q8_bf16(
+        weights: &Tensor,
+        input: &Tensor,
+        geometry: super::GroupedV41Geometry,
+    ) -> Result<Tensor> {
+        weights.apply_op2_no_bwd(
+            input,
+            &Dsv4QMatMul {
+                dtype: DeepSeek4DType::Q8_0,
+                out_dim: geometry.out_dim as usize,
+                in_dim: geometry.in_dim as usize,
+                kind: KernelKind::V41Q8GroupedMvBf16,
+                decode_rows: false,
+                grouped: Some(geometry),
+            },
+        )
+    }
+
+    pub(super) fn forward_grouped_q5k(
+        weights: &Tensor,
+        input: &Tensor,
+        geometry: super::GroupedV41Geometry,
+        round_bf16: bool,
+    ) -> Result<Tensor> {
+        weights.apply_op2_no_bwd(
+            input,
+            &Dsv4QMatMul {
+                dtype: DeepSeek4DType::Q5K,
+                out_dim: geometry.out_dim as usize,
+                in_dim: geometry.in_dim as usize,
+                kind: if round_bf16 {
+                    KernelKind::V41Q5kGroupedMvBf16
+                } else {
+                    KernelKind::V41Q5kGroupedMv
+                },
+                decode_rows: false,
+                grouped: Some(geometry),
+            },
+        )
+    }
+
+    struct V41PairSwiglu {
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+    }
+
+    impl CustomOp3 for V41PairSwiglu {
+        fn name(&self) -> &'static str {
+            "dinf-v41-pair-swiglu-bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 paired SwiGLU requires Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            input: &MetalStorage,
+            input_layout: &Layout,
+            w_gate: &MetalStorage,
+            gate_layout: &Layout,
+            w_up: &MetalStorage,
+            up_layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            if input.dtype() != DType::F32
+                || w_gate.dtype() != DType::U8
+                || w_up.dtype() != DType::U8
+            {
+                candle_core::bail!("V4.1 paired SwiGLU dtype mismatch");
+            }
+            let device = input.device();
+            if w_gate.device().id() != device.id() || w_up.device().id() != device.id() {
+                candle_core::bail!("V4.1 paired SwiGLU device mismatch");
+            }
+            let geometry =
+                Geometry::new(self.dtype, self.out_dim, self.in_dim, input_layout.dims())?;
+            let rows = geometry.rows as usize;
+            if !(1..=8).contains(&rows) {
+                candle_core::bail!("V4.1 paired SwiGLU expects 1..=8 input rows");
+            }
+            let input_offset = buffer_offset(input, input_layout, geometry.input_elements)?;
+            let gate_offset = buffer_offset(w_gate, gate_layout, geometry.weight_bytes)?;
+            let up_offset = buffer_offset(w_up, up_layout, geometry.weight_bytes)?;
+            if gate_offset % 2 != 0 || up_offset % 2 != 0 {
+                candle_core::bail!("V4.1 paired SwiGLU requires 2-byte aligned weights");
+            }
+            let (kind, grid_x) = match (self.dtype, rows) {
+                (DeepSeek4DType::Q5K, 1) => {
+                    (KernelKind::V41Q5kPairSwigluBf16, self.out_dim.div_ceil(2))
+                }
+                (DeepSeek4DType::Q5K, 2) => (
+                    KernelKind::V41Q5kPairSwigluBatch2Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                (DeepSeek4DType::Q5K, 3..=4) => (
+                    KernelKind::V41Q5kPairSwigluBatch4Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                (DeepSeek4DType::Q5K, _) => (
+                    KernelKind::V41Q5kPairSwigluBatch8Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                (DeepSeek4DType::Q8_0, 1) => {
+                    (KernelKind::V41Q8PairSwigluBf16, self.out_dim.div_ceil(4))
+                }
+                (DeepSeek4DType::Q8_0, 2) => (
+                    KernelKind::V41Q8PairSwigluBatch2Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                (DeepSeek4DType::Q8_0, 3..=4) => (
+                    KernelKind::V41Q8PairSwigluBatch4Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                (DeepSeek4DType::Q8_0, _) => (
+                    KernelKind::V41Q8PairSwigluBatch8Bf16,
+                    self.out_dim.div_ceil(2),
+                ),
+                _ => candle_core::bail!("unsupported V4.1 paired SwiGLU dtype {:?}", self.dtype),
+            };
+            let pipeline = pipeline(device, self.dtype, kind, false)?;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 64
+            {
+                candle_core::bail!("V4.1 paired SwiGLU requires 32-lane SIMD groups");
+            }
+            let output_elements = geometry.output_elements;
+            let output = device
+                .new_buffer_builder()
+                .with_size_for(output_elements, DType::F32)
+                .with_label("dinf-v41-pair-swiglu")
+                .build()?;
+            let geom = [
+                geometry.in_dim,
+                geometry.out_dim,
+                geometry.row_bytes,
+                geometry.rows,
+            ];
+            let bounds = [f32::NEG_INFINITY, 10.0f32, -10.0f32, 10.0f32];
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            encoder_ref.set_input_buffer(0, Some(w_gate.buffer()), gate_offset);
+            encoder_ref.set_input_buffer(1, Some(w_up.buffer()), up_offset);
+            encoder_ref.set_input_buffer(2, Some(input.buffer()), input_offset);
+            encoder_ref.set_output_buffer(3, Some(&output), 0);
+            encoder_ref.set_bytes(4, &geom);
+            encoder_ref.set_bytes(5, &bounds);
+            encoder_ref.dispatch_thread_groups(
+                MTLSize {
+                    width: grid_x,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            Ok((
+                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+                Shape::from((rows, self.out_dim)),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_pair_swiglu_bf16(
+        w_gate: &Tensor,
+        w_up: &Tensor,
+        input: &Tensor,
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Tensor> {
+        input.apply_op3_no_bwd(
+            w_gate,
+            w_up,
+            &V41PairSwiglu {
+                dtype,
+                out_dim,
+                in_dim,
+            },
+        )
+    }
+
+    struct V41Q8PairBf16 {
+        out0: usize,
+        out1: usize,
+        in_dim: usize,
+    }
+
+    impl CustomOp3 for V41Q8PairBf16 {
+        fn name(&self) -> &'static str {
+            "dinf-v41-q8-pair-bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 Q8_0 paired matvec requires Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            input: &MetalStorage,
+            input_layout: &Layout,
+            w0: &MetalStorage,
+            w0_layout: &Layout,
+            w1: &MetalStorage,
+            w1_layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            if input.dtype() != DType::F32 || w0.dtype() != DType::U8 || w1.dtype() != DType::U8 {
+                candle_core::bail!("V4.1 Q8_0 paired matvec dtype mismatch");
+            }
+            let device = input.device();
+            if w0.device().id() != device.id() || w1.device().id() != device.id() {
+                candle_core::bail!("V4.1 Q8_0 paired matvec device mismatch");
+            }
+            let g0 = Geometry::new(
+                DeepSeek4DType::Q8_0,
+                self.out0,
+                self.in_dim,
+                input_layout.dims(),
+            )?;
+            let g1 = Geometry::new(
+                DeepSeek4DType::Q8_0,
+                self.out1,
+                self.in_dim,
+                input_layout.dims(),
+            )?;
+            let out_total = self
+                .out0
+                .checked_add(self.out1)
+                .ok_or_else(|| candle_core::Error::Msg("V4.1 Q8_0 pair output overflow".into()))?;
+            let rows = g0.rows as usize;
+            let output_elements = rows.checked_mul(out_total).ok_or_else(|| {
+                candle_core::Error::Msg("V4.1 Q8_0 pair elements overflow".into())
+            })?;
+            u32::try_from(output_elements).map_err(|_| {
+                candle_core::Error::Msg("V4.1 Q8_0 pair exceeds Metal uint indexing".into())
+            })?;
+            let input_offset = buffer_offset(input, input_layout, g0.input_elements)?;
+            let w0_offset = buffer_offset(w0, w0_layout, g0.weight_bytes)?;
+            let w1_offset = buffer_offset(w1, w1_layout, g1.weight_bytes)?;
+            if w0_offset % 2 != 0 || w1_offset % 2 != 0 {
+                candle_core::bail!("V4.1 Q8_0 paired matvec requires 2-byte aligned weights");
+            }
+            let use_batch = (2..=8).contains(&rows);
+            let kind = match rows {
+                2 => KernelKind::V41Q8PairBatch2Bf16,
+                3..=4 => KernelKind::V41Q8PairBatch4Bf16,
+                5..=8 => KernelKind::V41Q8PairBatch8Bf16,
+                _ => KernelKind::V41Q8PairBf16,
+            };
+            let pipeline = pipeline(device, DeepSeek4DType::Q8_0, kind, false)?;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 64
+            {
+                candle_core::bail!("V4.1 Q8_0 paired matvec requires 32-lane SIMD groups");
+            }
+            let output = if super::bounded_prefill_output(device) {
+                device.new_private_buffer(output_elements, DType::F32, "dinf-v41-q8-pair-bf16")?
+            } else {
+                device
+                    .new_buffer_builder()
+                    .with_size_for(output_elements, DType::F32)
+                    .with_label("dinf-v41-q8-pair-bf16")
+                    .build()?
+            };
+            let (groups0, groups1, grid_y) = if use_batch {
+                (self.out0.div_ceil(2), self.out1.div_ceil(2), 1)
+            } else {
+                (self.out0.div_ceil(4), self.out1.div_ceil(4), rows)
+            };
+            let meta = [
+                g0.in_dim,
+                g0.out_dim,
+                g1.out_dim,
+                g0.row_bytes,
+                u32::try_from(groups0).map_err(candle_core::Error::wrap)?,
+                g0.rows,
+            ];
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            encoder_ref.set_input_buffer(0, Some(w0.buffer()), w0_offset);
+            encoder_ref.set_input_buffer(1, Some(w1.buffer()), w1_offset);
+            encoder_ref.set_input_buffer(2, Some(input.buffer()), input_offset);
+            encoder_ref.set_output_buffer(3, Some(&output), 0);
+            encoder_ref.set_bytes(4, &meta);
+            encoder_ref.dispatch_thread_groups(
+                MTLSize {
+                    width: groups0 + groups1,
+                    height: grid_y,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            Ok((
+                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+                Shape::from((rows, out_total)),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_q8_pair_bf16(
+        w0: &Tensor,
+        w1: &Tensor,
+        input: &Tensor,
+        out0: usize,
+        out1: usize,
+        in_dim: usize,
+    ) -> Result<Tensor> {
+        input.apply_op3_no_bwd(w0, w1, &V41Q8PairBf16 { out0, out1, in_dim })
+    }
+
+    struct V41GroupedBatchBf16 {
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        groups: usize,
+        tokens: usize,
+    }
+
+    impl CustomOp2 for V41GroupedBatchBf16 {
+        fn name(&self) -> &'static str {
+            "dinf-v41-grouped-batch-bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 grouped batch matvec requires Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            weights: &MetalStorage,
+            weights_layout: &Layout,
+            input: &MetalStorage,
+            input_layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            if weights.dtype() != DType::U8 || input.dtype() != DType::F32 {
+                candle_core::bail!("V4.1 grouped batch dtype mismatch");
+            }
+            let device = input.device();
+            if weights.device().id() != device.id() {
+                candle_core::bail!("V4.1 grouped batch device mismatch");
+            }
+            let weight_bytes = super::weight_byte_len(self.dtype, self.out_dim, self.in_dim)
+                .map_err(candle_core::Error::wrap)?;
+            let input_elements = self.tokens * self.groups * self.in_dim;
+            let output_elements = self.tokens * self.out_dim;
+            let weights_offset = buffer_offset(weights, weights_layout, weight_bytes)?;
+            let input_offset = buffer_offset(input, input_layout, input_elements)?;
+            if weights_offset % 2 != 0 {
+                candle_core::bail!("V4.1 grouped batch requires 2-byte aligned weights");
+            }
+            let kind = match (self.dtype, self.tokens) {
+                (DeepSeek4DType::Q5K, 2) => KernelKind::V41Q5kGroupedMvBatch2Bf16,
+                (DeepSeek4DType::Q5K, 3..=4) => KernelKind::V41Q5kGroupedMvBatch4Bf16,
+                (DeepSeek4DType::Q5K, _) => KernelKind::V41Q5kGroupedMvBatch8Bf16,
+                (DeepSeek4DType::Q8_0, 2) => KernelKind::V41Q8GroupedMvBatch2Bf16,
+                (DeepSeek4DType::Q8_0, 3..=4) => KernelKind::V41Q8GroupedMvBatch4Bf16,
+                (DeepSeek4DType::Q8_0, _) => KernelKind::V41Q8GroupedMvBatch8Bf16,
+                _ => candle_core::bail!("unsupported V4.1 grouped batch dtype {:?}", self.dtype),
+            };
+            let pipeline = pipeline(device, self.dtype, kind, false)?;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 64
+            {
+                candle_core::bail!("V4.1 grouped batch requires 32-lane SIMD groups");
+            }
+            let output = device
+                .new_buffer_builder()
+                .with_size_for(output_elements, DType::F32)
+                .with_label("dinf-v41-grouped-batch")
+                .build()?;
+            let meta = [
+                u32::try_from(self.in_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.out_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.out_dim / self.groups).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.groups).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.tokens).map_err(candle_core::Error::wrap)?,
+                u32::try_from(weight_bytes / self.out_dim).map_err(candle_core::Error::wrap)?,
+            ];
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            encoder_ref.set_input_buffer(0, Some(weights.buffer()), weights_offset);
+            encoder_ref.set_input_buffer(1, Some(input.buffer()), input_offset);
+            encoder_ref.set_output_buffer(2, Some(&output), 0);
+            encoder_ref.set_bytes(3, &meta);
+            let width = if matches!(kind, KernelKind::V41Q8GroupedMvBatch8Bf16) {
+                self.out_dim.div_ceil(4)
+            } else {
+                self.out_dim.div_ceil(2)
+            };
+            encoder_ref.dispatch_thread_groups(
+                MTLSize {
+                    width,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            Ok((
+                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+                Shape::from((self.tokens, self.out_dim)),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_grouped_batch_bf16(
+        weights: &Tensor,
+        input: &Tensor,
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        groups: usize,
+        tokens: usize,
+    ) -> Result<Tensor> {
+        weights.apply_op2_no_bwd(
+            input,
+            &V41GroupedBatchBf16 {
+                dtype,
+                out_dim,
+                in_dim,
+                groups,
+                tokens,
+            },
+        )
+    }
+
+    struct V41BatchExperts {
+        weights: Vec<std::sync::Arc<crate::deepseek4_gguf::RawTensor>>,
+        group_meta: Vec<[u32; 2]>,
+        token_ids: Vec<u32>,
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        weight_bytes: usize,
+        total_rows: usize,
+        is_down: bool,
+    }
+
+    impl CustomOp1 for V41BatchExperts {
+        fn name(&self) -> &'static str {
+            if self.is_down {
+                "dinf-v41-batch-experts-down"
+            } else {
+                "dinf-v41-batch-experts-gu-swiglu"
+            }
+        }
+
+        fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 batch experts require Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            input: &MetalStorage,
+            layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            use objc2_metal::MTLBuffer as _;
+            let device = input.device();
+            if input.dtype() != DType::F32
+                || layout.dims().len() != 2
+                || layout.dims()[1] != self.in_dim
+            {
+                candle_core::bail!("V4.1 batch experts input mismatch");
+            }
+            let input_rows = layout.dims()[0];
+            if self.is_down && input_rows != self.total_rows {
+                candle_core::bail!("V4.1 batch experts down row mismatch");
+            }
+            let input_offset = super::grouped_iq1_span(
+                layout,
+                DType::F32,
+                input_rows * self.in_dim,
+                input.buffer().length(),
+            )
+            .map_err(candle_core::Error::wrap)?;
+
+            let guards = self
+                .weights
+                .iter()
+                .map(|w| w.bytes().storage_and_layout())
+                .collect::<Vec<_>>();
+            let mut addrs = Vec::with_capacity(self.weights.len());
+            for (storage, wlayout) in &guards {
+                let Storage::Metal(storage) = &**storage else {
+                    candle_core::bail!("V4.1 batch experts require Metal weight storage");
+                };
+                if storage.dtype() != DType::U8 || storage.device().id() != device.id() {
+                    candle_core::bail!("V4.1 batch experts weight dtype/device mismatch");
+                }
+                let offset = super::grouped_iq1_span(
+                    wlayout,
+                    DType::U8,
+                    self.weight_bytes,
+                    storage.buffer().length(),
+                )
+                .map_err(candle_core::Error::wrap)?;
+                addrs.push(storage.buffer().as_ref().gpuAddress() + offset as u64);
+            }
+
+            let kind = if self.is_down {
+                KernelKind::V41BatchExpertsDown
+            } else {
+                KernelKind::V41BatchExpertsGateUpSwiglu
+            };
+            let pipeline = pipeline(device, self.dtype, kind, false)?;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 128
+            {
+                candle_core::bail!("V4.1 batch experts require 32-lane SIMD and 128-thread groups");
+            }
+            let output_elements = self.total_rows * self.out_dim;
+            let output = device
+                .new_buffer_builder()
+                .with_size_for(output_elements, DType::F32)
+                .with_label(self.name())
+                .build()?;
+            let num_experts = self.group_meta.len();
+            let geom = [
+                u32::try_from(self.in_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.out_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.weight_bytes / self.out_dim)
+                    .map_err(candle_core::Error::wrap)?,
+                u32::try_from(num_experts).map_err(candle_core::Error::wrap)?,
+            ];
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            encoder_ref.set_bytes_directly(
+                0,
+                std::mem::size_of_val(addrs.as_slice()),
+                addrs.as_ptr() as *const std::ffi::c_void,
+            );
+            encoder_ref.set_input_buffer(1, Some(input.buffer()), input_offset);
+            encoder_ref.set_output_buffer(2, Some(&output), 0);
+            encoder_ref.set_bytes_directly(
+                3,
+                std::mem::size_of_val(self.group_meta.as_slice()),
+                self.group_meta.as_ptr() as *const std::ffi::c_void,
+            );
+            if self.is_down {
+                encoder_ref.set_bytes(4, &geom);
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: self.out_dim.div_ceil(16),
+                        height: num_experts,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                let bounds = [f32::NEG_INFINITY, 10.0f32, -10.0f32, 10.0f32];
+                encoder_ref.set_bytes_directly(
+                    4,
+                    std::mem::size_of_val(self.token_ids.as_slice()),
+                    self.token_ids.as_ptr() as *const std::ffi::c_void,
+                );
+                encoder_ref.set_bytes(5, &geom);
+                encoder_ref.set_bytes(6, &bounds);
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: self.out_dim.div_ceil(8),
+                        height: num_experts,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            drop(guards);
+            Ok((
+                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+                Shape::from((self.total_rows, self.out_dim)),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_batch_experts_gate_up_swiglu(
+        input: &Tensor,
+        pairs: &[(&super::DeepSeek4QMatMul, &super::DeepSeek4QMatMul)],
+        groups: &[&[u32]],
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        total_rows: usize,
+    ) -> Result<Tensor> {
+        let weight_bytes =
+            super::weight_byte_len(dtype, out_dim, in_dim).map_err(candle_core::Error::wrap)?;
+        let mut weights = Vec::with_capacity(pairs.len() * 2);
+        let mut group_meta = Vec::with_capacity(groups.len());
+        let mut token_ids = Vec::with_capacity(total_rows);
+        for (&(gate, up), &group) in pairs.iter().zip(groups.iter()) {
+            weights.push(gate.weights.clone());
+            weights.push(up.weights.clone());
+            group_meta.push([token_ids.len() as u32, group.len() as u32]);
+            token_ids.extend_from_slice(group);
+        }
+        input.apply_op1_no_bwd(&V41BatchExperts {
+            weights,
+            group_meta,
+            token_ids,
+            dtype,
+            out_dim,
+            in_dim,
+            weight_bytes,
+            total_rows,
+            is_down: false,
+        })
+    }
+
+    pub(super) fn forward_v41_batch_experts_down(
+        input: &Tensor,
+        matrices: &[&super::DeepSeek4QMatMul],
+        counts: &[u32],
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+        total_rows: usize,
+    ) -> Result<Tensor> {
+        let weight_bytes =
+            super::weight_byte_len(dtype, out_dim, in_dim).map_err(candle_core::Error::wrap)?;
+        let weights = matrices.iter().map(|m| m.weights.clone()).collect();
+        let mut group_meta = Vec::with_capacity(counts.len());
+        let mut offset = 0u32;
+        for &c in counts {
+            group_meta.push([offset, c]);
+            offset += c;
+        }
+        input.apply_op1_no_bwd(&V41BatchExperts {
+            weights,
+            group_meta,
+            token_ids: Vec::new(),
+            dtype,
+            out_dim,
+            in_dim,
+            weight_bytes,
+            total_rows,
+            is_down: true,
+        })
+    }
+
+    struct V41GroupedExperts {
+        weights: [Option<std::sync::Arc<crate::deepseek4_gguf::RawTensor>>; 12],
+        dtype: DeepSeek4DType,
+        count: usize,
+        out_dim: usize,
+        in_dim: usize,
+        weight_bytes: usize,
+        is_down: bool,
+    }
+
+    impl CustomOp1 for V41GroupedExperts {
+        fn name(&self) -> &'static str {
+            if self.is_down {
+                "dinf-v41-experts-down"
+            } else {
+                "dinf-v41-experts-gate-up-swiglu"
+            }
+        }
+
+        fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 grouped experts require Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            input: &MetalStorage,
+            layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            let device = input.device();
+            let input_rows = if self.is_down { self.count } else { 1 };
+            let n_weights = if self.is_down {
+                self.count
+            } else {
+                2 * self.count
+            };
+            let max_slots = if self.is_down { 6 } else { 12 };
+            if input.dtype() != DType::F32 || layout.dims() != [input_rows, self.in_dim] {
+                candle_core::bail!("V4.1 grouped experts input mismatch");
+            }
+            let input_offset = super::grouped_iq1_span(
+                layout,
+                DType::F32,
+                input_rows * self.in_dim,
+                input.buffer().length(),
+            )
+            .map_err(candle_core::Error::wrap)?;
+            let guards: [_; 12] = std::array::from_fn(|i| {
+                self.weights[i]
+                    .as_ref()
+                    .map(|w| w.bytes().storage_and_layout())
+            });
+            let mut buffers = [input.buffer(); 12];
+            let mut offsets = [0usize; 12];
+            for i in 0..n_weights {
+                let (storage, wlayout) = guards[i].as_ref().unwrap();
+                let Storage::Metal(storage) = &**storage else {
+                    candle_core::bail!("V4.1 grouped experts require Metal weight storage");
+                };
+                if storage.dtype() != DType::U8 || storage.device().id() != device.id() {
+                    candle_core::bail!("V4.1 grouped experts weight dtype/device mismatch");
+                }
+                offsets[i] = super::grouped_iq1_span(
+                    wlayout,
+                    DType::U8,
+                    self.weight_bytes,
+                    storage.buffer().length(),
+                )
+                .map_err(candle_core::Error::wrap)?;
+                buffers[i] = storage.buffer();
+            }
+            for i in n_weights..max_slots {
+                buffers[i] = buffers[0];
+                offsets[i] = offsets[0];
+            }
+            let kind = if self.is_down {
+                KernelKind::V41ExpertsDown
+            } else {
+                KernelKind::V41ExpertsGateUpSwiglu
+            };
+            let pipeline = pipeline(device, self.dtype, kind, false)?;
+            let threads = 128;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < threads
+            {
+                candle_core::bail!(
+                    "V4.1 grouped experts require 32-lane SIMD and {threads}-thread groups"
+                );
+            }
+            let output_elements = self.count * self.out_dim;
+            let output = device
+                .new_buffer_builder()
+                .with_size_for(output_elements, DType::F32)
+                .with_label(self.name())
+                .build()?;
+            let geom = [
+                u32::try_from(self.in_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.out_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.weight_bytes / self.out_dim)
+                    .map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.count).map_err(candle_core::Error::wrap)?,
+            ];
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            for i in 0..max_slots {
+                encoder_ref.set_input_buffer(i, Some(buffers[i]), offsets[i]);
+            }
+            if self.is_down {
+                encoder_ref.set_input_buffer(6, Some(input.buffer()), input_offset);
+                encoder_ref.set_output_buffer(7, Some(&output), 0);
+                encoder_ref.set_bytes(8, &geom);
+                let rows_per_tg = 16;
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: self.out_dim.div_ceil(rows_per_tg),
+                        height: self.count,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                let bounds = [f32::NEG_INFINITY, 10.0f32, -10.0f32, 10.0f32];
+                encoder_ref.set_input_buffer(12, Some(input.buffer()), input_offset);
+                encoder_ref.set_output_buffer(13, Some(&output), 0);
+                encoder_ref.set_bytes(14, &geom);
+                encoder_ref.set_bytes(15, &bounds);
+                let rows_per_tg = if self.dtype == DeepSeek4DType::Q2K {
+                    4
+                } else {
+                    8
+                };
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: self.out_dim.div_ceil(rows_per_tg),
+                        height: self.count,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            Ok((
+                MetalStorage::new(output, device.clone(), output_elements, DType::F32),
+                Shape::from((self.count, self.out_dim)),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_experts_gate_up_swiglu(
+        input: &Tensor,
+        matrices: &[&super::DeepSeek4QMatMul],
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Tensor> {
+        let weight_bytes =
+            super::weight_byte_len(dtype, out_dim, in_dim).map_err(candle_core::Error::wrap)?;
+        input.apply_op1_no_bwd(&V41GroupedExperts {
+            weights: std::array::from_fn(|i| matrices.get(i).map(|m| m.weights.clone())),
+            dtype,
+            count: matrices.len() / 2,
+            out_dim,
+            in_dim,
+            weight_bytes,
+            is_down: false,
+        })
+    }
+
+    pub(super) fn forward_v41_experts_down(
+        input: &Tensor,
+        matrices: &[&super::DeepSeek4QMatMul],
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Tensor> {
+        let weight_bytes =
+            super::weight_byte_len(dtype, out_dim, in_dim).map_err(candle_core::Error::wrap)?;
+        input.apply_op1_no_bwd(&V41GroupedExperts {
+            weights: std::array::from_fn(|i| matrices.get(i).map(|m| m.weights.clone())),
+            dtype,
+            count: matrices.len(),
+            out_dim,
+            in_dim,
+            weight_bytes,
+            is_down: true,
+        })
+    }
+
+    struct V41GroupedExpertsDownAddBf16 {
+        weights: [Option<std::sync::Arc<crate::deepseek4_gguf::RawTensor>>; 6],
+        route_weights: [f32; 8],
+        dtype: DeepSeek4DType,
+        count: usize,
+        out_dim: usize,
+        in_dim: usize,
+        weight_bytes: usize,
+    }
+
+    impl CustomOp2 for V41GroupedExpertsDownAddBf16 {
+        fn name(&self) -> &'static str {
+            "dinf-v41-experts-down-add-bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("V4.1 grouped experts down+add requires Metal")
+        }
+
+        fn metal_fwd(
+            &self,
+            input: &MetalStorage,
+            input_layout: &Layout,
+            shared: &MetalStorage,
+            shared_layout: &Layout,
+        ) -> Result<(MetalStorage, Shape)> {
+            let device = input.device();
+            if input.dtype() != DType::F32
+                || shared.dtype() != DType::F32
+                || shared.device().id() != device.id()
+                || input_layout.dims() != [self.count, self.in_dim]
+                || shared_layout.shape().elem_count() != self.out_dim
+            {
+                candle_core::bail!("V4.1 grouped experts down+add input mismatch");
+            }
+            let input_offset = super::grouped_iq1_span(
+                input_layout,
+                DType::F32,
+                self.count * self.in_dim,
+                input.buffer().length(),
+            )
+            .map_err(candle_core::Error::wrap)?;
+            let shared_offset = super::grouped_iq1_span(
+                shared_layout,
+                DType::F32,
+                self.out_dim,
+                shared.buffer().length(),
+            )
+            .map_err(candle_core::Error::wrap)?;
+            let guards: [_; 6] = std::array::from_fn(|i| {
+                self.weights[i]
+                    .as_ref()
+                    .map(|w| w.bytes().storage_and_layout())
+            });
+            let mut buffers = [input.buffer(); 6];
+            let mut offsets = [0usize; 6];
+            for i in 0..self.count {
+                let (storage, wlayout) = guards[i].as_ref().unwrap();
+                let Storage::Metal(storage) = &**storage else {
+                    candle_core::bail!("V4.1 grouped experts require Metal weight storage");
+                };
+                if storage.dtype() != DType::U8 || storage.device().id() != device.id() {
+                    candle_core::bail!("V4.1 grouped experts weight dtype/device mismatch");
+                }
+                offsets[i] = super::grouped_iq1_span(
+                    wlayout,
+                    DType::U8,
+                    self.weight_bytes,
+                    storage.buffer().length(),
+                )
+                .map_err(candle_core::Error::wrap)?;
+                buffers[i] = storage.buffer();
+            }
+            for i in self.count..6 {
+                buffers[i] = buffers[0];
+                offsets[i] = offsets[0];
+            }
+            let output = device
+                .new_buffer_builder()
+                .with_size_for(self.out_dim, DType::F32)
+                .with_label(self.name())
+                .build()?;
+            let geom = [
+                u32::try_from(self.in_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.out_dim).map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.weight_bytes / self.out_dim)
+                    .map_err(candle_core::Error::wrap)?,
+                u32::try_from(self.count).map_err(candle_core::Error::wrap)?,
+            ];
+            let rw0 = [
+                self.route_weights[0],
+                self.route_weights[1],
+                self.route_weights[2],
+                self.route_weights[3],
+            ];
+            let rw1 = [
+                self.route_weights[4],
+                self.route_weights[5],
+                self.route_weights[6],
+                self.route_weights[7],
+            ];
+            if self.dtype == DeepSeek4DType::Q2K {
+                // 2D 8-lane Q2_K down + fast vectorized float2 reduce/add/bf16 in one encoder.
+                let pipe_down = pipeline(device, self.dtype, KernelKind::V41ExpertsDown, false)?;
+                let pipe_red =
+                    pipeline(device, self.dtype, KernelKind::V41ReduceDownAddBf16, false)?;
+                if pipe_down.as_ref().threadExecutionWidth() != 32
+                    || pipe_down.max_total_threads_per_threadgroup() < 128
+                    || pipe_red.as_ref().threadExecutionWidth() != 32
+                {
+                    candle_core::bail!(
+                        "V4.1 Q2_K 2D experts down+reduce requires 32-lane SIMD and 128-thread groups"
+                    );
+                }
+                let scratch = device
+                    .new_buffer_builder()
+                    .with_size_for(self.count * self.out_dim, DType::F32)
+                    .with_label("dinf-v41-q2k-down-scratch")
+                    .build()?;
+                let red_geom = [geom[1], geom[3]];
+                let red_elems = if self.out_dim.is_multiple_of(2) {
+                    self.out_dim / 2
+                } else {
+                    self.out_dim
+                };
+                let encoder = device.command_encoder()?;
+                let encoder_ref = encoder.as_ref();
+                encoder_ref.set_compute_pipeline_state(&pipe_down);
+                for i in 0..6 {
+                    encoder_ref.set_input_buffer(i, Some(buffers[i]), offsets[i]);
+                }
+                encoder_ref.set_input_buffer(6, Some(input.buffer()), input_offset);
+                encoder_ref.set_output_buffer(7, Some(&scratch), 0);
+                encoder_ref.set_bytes(8, &geom);
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: self.out_dim.div_ceil(16),
+                        height: self.count,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                encoder_ref.set_compute_pipeline_state(&pipe_red);
+                encoder_ref.set_input_buffer(0, Some(&scratch), 0);
+                encoder_ref.set_input_buffer(1, Some(shared.buffer()), shared_offset);
+                encoder_ref.set_output_buffer(2, Some(&output), 0);
+                encoder_ref.set_bytes(3, &red_geom);
+                encoder_ref.set_bytes(4, &rw0);
+                encoder_ref.set_bytes(5, &rw1);
+                encoder_ref.dispatch_thread_groups(
+                    MTLSize {
+                        width: red_elems.div_ceil(32),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                drop(scratch);
+                drop(guards);
+                return Ok((
+                    MetalStorage::new(output, device.clone(), self.out_dim, DType::F32),
+                    Shape::from(self.out_dim),
+                ));
+            }
+            let pipeline = pipeline(device, self.dtype, KernelKind::V41ExpertsDownAddBf16, false)?;
+            if pipeline.as_ref().threadExecutionWidth() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 128
+            {
+                candle_core::bail!(
+                    "V4.1 grouped experts down+add require 32-lane SIMD and 128-thread groups"
+                );
+            }
+            let encoder = device.command_encoder()?;
+            let encoder_ref = encoder.as_ref();
+            encoder_ref.set_compute_pipeline_state(&pipeline);
+            for i in 0..6 {
+                encoder_ref.set_input_buffer(i, Some(buffers[i]), offsets[i]);
+            }
+            encoder_ref.set_input_buffer(6, Some(input.buffer()), input_offset);
+            encoder_ref.set_input_buffer(7, Some(shared.buffer()), shared_offset);
+            encoder_ref.set_output_buffer(8, Some(&output), 0);
+            encoder_ref.set_bytes(9, &geom);
+            encoder_ref.set_bytes(10, &rw0);
+            encoder_ref.set_bytes(11, &rw1);
+            encoder_ref.dispatch_thread_groups(
+                MTLSize {
+                    width: self.out_dim.div_ceil(8),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            drop(guards);
+            Ok((
+                MetalStorage::new(output, device.clone(), self.out_dim, DType::F32),
+                Shape::from(self.out_dim),
+            ))
+        }
+    }
+
+    pub(super) fn forward_v41_experts_down_add_bf16(
+        input: &Tensor,
+        shared: &Tensor,
+        matrices: &[&super::DeepSeek4QMatMul],
+        route_weights: &[f32],
+        dtype: DeepSeek4DType,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Tensor> {
+        let weight_bytes =
+            super::weight_byte_len(dtype, out_dim, in_dim).map_err(candle_core::Error::wrap)?;
+        let mut rw = [0.0f32; 8];
+        for (i, &w) in route_weights.iter().enumerate() {
+            rw[i] = w;
+        }
+        input.apply_op2_no_bwd(
+            shared,
+            &V41GroupedExpertsDownAddBf16 {
+                weights: std::array::from_fn(|i| matrices.get(i).map(|m| m.weights.clone())),
+                route_weights: rw,
+                dtype,
+                count: matrices.len(),
+                out_dim,
+                in_dim,
+                weight_bytes,
+            },
+        )
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2284,6 +4670,756 @@ mod tests {
     }
 
     #[test]
+    fn v41_grouped_experts_match_separate_forwards() -> Result<()> {
+        use candle_core::Device;
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let make_packed = |dtype: DeepSeek4DType,
+                           out_dim: usize,
+                           in_dim: usize,
+                           seed: u64|
+         -> Result<DeepSeek4QMatMul> {
+            let row_bytes = dtype.byte_len(in_dim)?;
+            let mut bytes = vec![0u8; out_dim * row_bytes];
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+            let mut next = || -> u8 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 32) as u8
+            };
+            let bsize = dtype.byte_len(256)?;
+            for block in bytes.chunks_exact_mut(bsize) {
+                for b in block.iter_mut() {
+                    *b = next();
+                }
+                // Keep FP16 scales finite and moderate (exponent 10..15).
+                match dtype {
+                    DeepSeek4DType::IQ1M => {
+                        let d_bits = half::f16::from_f32(0.01).to_bits();
+                        for s in 0..4 {
+                            let off = 48 + 2 * s;
+                            let orig = u16::from_le_bytes([block[off], block[off + 1]]) & 0x0fff;
+                            let nibble = (d_bits >> (4 * s)) & 0x000f;
+                            let val = orig | (nibble << 12);
+                            block[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    DeepSeek4DType::IQ1S | DeepSeek4DType::IQ2XXS | DeepSeek4DType::IQ2XS => {
+                        let d_bits = half::f16::from_f32(0.01).to_bits();
+                        block[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    DeepSeek4DType::Q2K => {
+                        let d_bits = half::f16::from_f32(0.01).to_bits();
+                        let dmin_bits = half::f16::from_f32(0.005).to_bits();
+                        block[80..82].copy_from_slice(&d_bits.to_le_bytes());
+                        block[82..84].copy_from_slice(&dmin_bits.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let len = bytes.len();
+            DeepSeek4QMatMul::new(Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                dtype,
+                Tensor::from_vec(bytes, len, &device)?,
+            )?))
+        };
+        for (idx, dtype) in [
+            DeepSeek4DType::IQ1M,
+            DeepSeek4DType::IQ1S,
+            DeepSeek4DType::IQ2XXS,
+            DeepSeek4DType::IQ2XS,
+            DeepSeek4DType::Q2K,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (in_dim, mid_dim, out_dim) = (512usize, 19usize, 23usize);
+            let mut gates = Vec::new();
+            let mut ups = Vec::new();
+            let mut downs = Vec::new();
+            for s in 0..6u64 {
+                let base = (idx as u64 + 1) * 100 + s * 10;
+                gates.push(make_packed(dtype, mid_dim, in_dim, base + 1)?);
+                ups.push(make_packed(dtype, mid_dim, in_dim, base + 2)?);
+                downs.push(make_packed(dtype, out_dim, 256, base + 3)?);
+            }
+            let x = Tensor::from_vec(
+                (0..in_dim)
+                    .map(|i| (((i * 19 + idx * 7) % 61) as f32 - 30.0) / 31.0)
+                    .collect::<Vec<_>>(),
+                (1, in_dim),
+                &device,
+            )?;
+            let gu_refs: [&DeepSeek4QMatMul; 12] = std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    &gates[i / 2]
+                } else {
+                    &ups[i / 2]
+                }
+            });
+            let grouped_mid = DeepSeek4QMatMul::forward_v41_experts_gate_up_swiglu(&x, &gu_refs)?
+                .expect("grouped gate_up available")
+                .to_vec2::<f32>()?;
+            for s in 0..6 {
+                let g = gates[s].forward(&x)?.to_vec2::<f32>()?;
+                let u = ups[s].forward(&x)?.to_vec2::<f32>()?;
+                for o in 0..mid_dim {
+                    let gc = g[0][o].clamp(f32::NEG_INFINITY, 10.0);
+                    let uc = u[0][o].clamp(-10.0, 10.0);
+                    let exp = (gc / (1.0 + (-gc).exp())) * uc;
+                    let err = (grouped_mid[s][o] - exp).abs();
+                    anyhow::ensure!(
+                        err <= 2e-2 * (1.0 + exp.abs()),
+                        "{dtype:?} gate_up slot={s} o={o}: actual={} expected={exp} err={err}",
+                        grouped_mid[s][o]
+                    );
+                }
+            }
+            let down_x = Tensor::from_vec(
+                (0..6 * 256)
+                    .map(|i| (((i * 23 + idx * 11) % 73) as f32 - 36.0) / 37.0)
+                    .collect::<Vec<_>>(),
+                (6, 256),
+                &device,
+            )?;
+            let d_refs: [&DeepSeek4QMatMul; 6] = std::array::from_fn(|i| &downs[i]);
+            let grouped_down = DeepSeek4QMatMul::forward_v41_experts_down(&down_x, &d_refs)?
+                .expect("grouped down available")
+                .to_vec2::<f32>()?;
+            for s in 0..6 {
+                let exp = downs[s]
+                    .forward(&down_x.narrow(0, s, 1)?.contiguous()?)?
+                    .to_vec2::<f32>()?;
+                for o in 0..out_dim {
+                    let err = (grouped_down[s][o] - exp[0][o]).abs();
+                    anyhow::ensure!(
+                        err <= 2e-2 * (1.0 + exp[0][o].abs()),
+                        "{dtype:?} down slot={s} o={o}: actual={} expected={} err={err}",
+                        grouped_down[s][o],
+                        exp[0][o]
+                    );
+                }
+            }
+            let shared_host = (0..out_dim)
+                .map(|o| ((o as f32) * 0.13 - 1.1).sin())
+                .collect::<Vec<_>>();
+            let shared = Tensor::from_vec(shared_host.clone(), (1, out_dim), &device)?;
+            let weights = [0.28f32, 0.22, 0.17, 0.14, 0.11, 0.08];
+            let fused_out = DeepSeek4QMatMul::forward_v41_experts_down_add_bf16(
+                &down_x, &d_refs, &weights, &shared,
+            )?
+            .expect("fused down_add_bf16 available")
+            .to_vec1::<f32>()?;
+            for (o, &sh) in shared_host.iter().enumerate() {
+                let mut acc = 0.0f32;
+                for s in 0..6 {
+                    acc += grouped_down[s][o] * weights[s];
+                }
+                let exp = half::bf16::from_f32(acc + sh).to_f32();
+                let err = (fused_out[o] - exp).abs();
+                anyhow::ensure!(
+                    err <= exp.abs() * (1.0 / 64.0) + 1e-3,
+                    "{dtype:?} down_add_bf16 o={o}: actual={} expected={exp} err={err}",
+                    fused_out[o]
+                );
+            }
+            let _ = Device::Cpu;
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v41_q5k_decode_kernels_match_f32_dequant_reference() -> Result<()> {
+        use crate::architectures::deepseek41::math;
+        use candle_core::Device;
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        for (rows, out_dim, in_dim) in [(1usize, 17usize, 1280usize), (3, 19, 5120)] {
+            let source = Tensor::from_vec(
+                (0..out_dim * in_dim)
+                    .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) / 32.0)
+                    .collect::<Vec<_>>(),
+                (out_dim, in_dim),
+                &Device::Cpu,
+            )?;
+            let q = QTensor::quantize(&source, GgmlDType::Q5K)?;
+            let deq = q.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q5K,
+                Tensor::from_vec(q.data()?.to_vec(), q.data()?.len(), &device)?,
+            )?);
+            let mat = DeepSeek4QMatMul::new_v41_on_device(raw, &device)?;
+            let host_x = (0..rows * in_dim)
+                .map(|i| (((i * 13 + 3) % 71) as f32 - 35.0) / 29.0)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(host_x.clone(), (rows, in_dim), &device)?;
+            let y_f32 = mat.forward_v41_decode(&x, false)?.to_vec2::<f32>()?;
+            let y_bf16 = mat.forward_v41_decode(&x, true)?.to_vec2::<f32>()?;
+            for r in 0..rows {
+                for o in 0..out_dim {
+                    let expected: f64 = deq[o]
+                        .iter()
+                        .zip(&host_x[r * in_dim..(r + 1) * in_dim])
+                        .map(|(&w, &v)| f64::from(w) * f64::from(v))
+                        .sum();
+                    let err = (f64::from(y_f32[r][o]) - expected).abs();
+                    anyhow::ensure!(
+                        err < 1e-3,
+                        "q5k_mv rows={rows} in={in_dim} ({r},{o}): actual={} expected={expected} err={err}",
+                        y_f32[r][o]
+                    );
+                    let exp_bf16 = math::bf16_scalar(y_f32[r][o]);
+                    anyhow::ensure!(
+                        y_bf16[r][o].to_bits() == exp_bf16.to_bits(),
+                        "q5k_mv_bf16 mismatch at ({r},{o}): {} vs {exp_bf16}",
+                        y_bf16[r][o]
+                    );
+                }
+            }
+        }
+        // Grouped Q5_K (8 groups x 4 rows, in_dim = 4096)
+        {
+            let (groups, rpg, in_dim) = (8usize, 4usize, 4096usize);
+            let out_dim = groups * rpg;
+            let source = Tensor::from_vec(
+                (0..out_dim * in_dim)
+                    .map(|i| (((i * 11 + 7) % 83) as f32 - 41.0) / 31.0)
+                    .collect::<Vec<_>>(),
+                (out_dim, in_dim),
+                &Device::Cpu,
+            )?;
+            let q = QTensor::quantize(&source, GgmlDType::Q5K)?;
+            let deq = q.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q5K,
+                Tensor::from_vec(q.data()?.to_vec(), q.data()?.len(), &device)?,
+            )?);
+            let mat = DeepSeek4QMatMul::new_v41_on_device(raw, &device)?;
+            let host_x = (0..groups * in_dim)
+                .map(|i| (((i * 7 + 1) % 53) as f32 - 26.0) / 23.0)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(host_x.clone(), (groups, in_dim), &device)?;
+            let actual = mat
+                .forward_grouped_packed_bf16(&x, groups)?
+                .to_vec2::<f32>()?;
+            for g in 0..groups {
+                for r in 0..rpg {
+                    let o = g * rpg + r;
+                    let expected: f64 = deq[o]
+                        .iter()
+                        .zip(&host_x[g * in_dim..(g + 1) * in_dim])
+                        .map(|(&w, &v)| f64::from(w) * f64::from(v))
+                        .sum();
+                    let exp_bf16 = math::bf16_scalar(expected as f32);
+                    let err = (actual[0][o] - exp_bf16).abs();
+                    anyhow::ensure!(
+                        err <= exp_bf16.abs() * (1.0 / 128.0) + 1e-3,
+                        "q5k_grouped_bf16 ({g},{r}): actual={} expected={exp_bf16}",
+                        actual[0][o]
+                    );
+                }
+            }
+        }
+        // Paired gate + up + BF16 clamped SwiGLU (out_dim = 19, in_dim = 5120)
+        {
+            let (out_dim, in_dim) = (19usize, 5120usize);
+            let mk = |seed: usize| -> Result<(DeepSeek4QMatMul, Vec<Vec<f32>>)> {
+                let source = Tensor::from_vec(
+                    (0..out_dim * in_dim)
+                        .map(|i| (((i * (13 + seed * 4) + seed * 19) % 89) as f32 - 44.0) / 37.0)
+                        .collect::<Vec<_>>(),
+                    (out_dim, in_dim),
+                    &Device::Cpu,
+                )?;
+                let q = QTensor::quantize(&source, GgmlDType::Q5K)?;
+                let deq = q.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+                let raw = Arc::new(RawTensor::new(
+                    vec![out_dim, in_dim],
+                    DeepSeek4DType::Q5K,
+                    Tensor::from_vec(q.data()?.to_vec(), q.data()?.len(), &device)?,
+                )?);
+                Ok((DeepSeek4QMatMul::new_v41_on_device(raw, &device)?, deq))
+            };
+            let (gate, g_deq) = mk(1)?;
+            let (up, u_deq) = mk(2)?;
+            let host_x = (0..in_dim)
+                .map(|i| (((i * 29 + 11) % 67) as f32 - 33.0) / 27.0)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(host_x.clone(), (1, in_dim), &device)?;
+            let actual = DeepSeek4QMatMul::forward_v41_pair_swiglu_bf16(&gate, &up, &x)?
+                .expect("pair swiglu available")
+                .to_vec2::<f32>()?;
+            for o in 0..out_dim {
+                let g: f32 = g_deq[o]
+                    .iter()
+                    .zip(&host_x)
+                    .map(|(&w, &v)| f64::from(w) * f64::from(v))
+                    .sum::<f64>() as f32;
+                let u: f32 = u_deq[o]
+                    .iter()
+                    .zip(&host_x)
+                    .map(|(&w, &v)| f64::from(w) * f64::from(v))
+                    .sum::<f64>() as f32;
+                let gc = math::bf16_scalar(g).clamp(f32::NEG_INFINITY, 10.0);
+                let uc = math::bf16_scalar(u).clamp(-10.0, 10.0);
+                let expected = math::bf16_scalar((gc / (1.0 + (-gc).exp())) * uc);
+                let err = (actual[0][o] - expected).abs();
+                anyhow::ensure!(
+                    err <= expected.abs() * (1.0 / 128.0) + 1e-3,
+                    "q5k_pair_swiglu ({o}): actual={} expected={expected}",
+                    actual[0][o]
+                );
+            }
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v41_q8_pair_bf16_matches_separate_forwards() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        use super::super::deepseek41::math;
+        use candle_core::Device;
+        use candle_core::quantized::{GgmlDType, QTensor};
+
+        let in_dim = 5120usize;
+        let out0 = 1280usize;
+        let out1 = 512usize;
+        let mk = |out_dim: usize, seed: usize| -> Result<DeepSeek4QMatMul> {
+            let host = (0..out_dim * in_dim)
+                .map(|i| (((i * (13 + seed * 7) + seed * 19) % 199) as f32 - 99.0) / 89.0)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_vec(host, (out_dim, in_dim), &Device::Cpu)?;
+            let qt = QTensor::quantize(&src, GgmlDType::Q8_0)?;
+            let bytes = qt.data()?.to_vec();
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q8_0,
+                Tensor::from_vec(bytes, qt.data()?.len(), &device)?,
+            )?);
+            DeepSeek4QMatMul::new_v41_on_device(raw, &device)
+        };
+        let w0 = mk(out0, 1)?;
+        let w1 = mk(out1, 2)?;
+        for rows in [1usize, 3usize] {
+            let host_x = (0..rows * in_dim)
+                .map(|i| (((i * 29 + 11) % 71) as f32 - 35.0) / 29.0)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(host_x, (rows, in_dim), &device)?;
+            let paired_t = DeepSeek4QMatMul::forward_v41_q8_pair_bf16(&w0, &w1, &x)?
+                .expect("pair q8 available");
+            let paired = paired_t.to_vec2::<f32>()?;
+            let ref0_t = math::bf16(&w0.forward(&x)?)?;
+            let ref1_t = math::bf16(&w1.forward(&x)?)?;
+            let ref0 = ref0_t.to_vec2::<f32>()?;
+            let ref1 = ref1_t.to_vec2::<f32>()?;
+            for r in 0..rows {
+                for c in 0..out0 {
+                    let err = (paired[r][c] - ref0[r][c]).abs();
+                    anyhow::ensure!(
+                        err <= ref0[r][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "q8_pair w0 (r={r}, c={c}): actual={} ref={}",
+                        paired[r][c],
+                        ref0[r][c]
+                    );
+                }
+                for c in 0..out1 {
+                    let err = (paired[r][out0 + c] - ref1[r][c]).abs();
+                    anyhow::ensure!(
+                        err <= ref1[r][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "q8_pair w1 (r={r}, c={c}): actual={} ref={}",
+                        paired[r][out0 + c],
+                        ref1[r][c]
+                    );
+                }
+            }
+            let nw0 = Tensor::from_vec(
+                (0..out0).map(|i| 0.5 + (i % 13) as f32 * 0.1).collect(),
+                out0,
+                &device,
+            )?;
+            let nw1 = Tensor::from_vec(
+                (0..out1).map(|i| 0.7 + (i % 11) as f32 * 0.1).collect(),
+                out1,
+                &device,
+            )?;
+            let cat_ref = Tensor::cat(&[&ref0_t, &ref1_t], 1)?;
+            let (rms_p0_t, rms_p1_t) = math::rms_norm_pair(&cat_ref, &nw0, &nw1, 1e-6)?;
+            let rms_p0 = rms_p0_t.to_vec2::<f32>()?;
+            let rms_p1 = rms_p1_t.to_vec2::<f32>()?;
+            let rms0 = math::rms_norm(&ref0_t, &nw0, 1e-6)?.to_vec2::<f32>()?;
+            let rms1 = math::rms_norm(&ref1_t, &nw1, 1e-6)?.to_vec2::<f32>()?;
+            for r in 0..rows {
+                for c in 0..out0 {
+                    let err = (rms_p0[r][c] - rms0[r][c]).abs();
+                    anyhow::ensure!(
+                        err <= rms0[r][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "rms_pair w0 (r={r}, c={c}): actual={} ref={}",
+                        rms_p0[r][c],
+                        rms0[r][c]
+                    );
+                }
+                for c in 0..out1 {
+                    let err = (rms_p1[r][c] - rms1[r][c]).abs();
+                    anyhow::ensure!(
+                        err <= rms1[r][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "rms_pair w1 (r={r}, c={c}): actual={} ref={}",
+                        rms_p1[r][c],
+                        rms1[r][c]
+                    );
+                }
+            }
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v41_batch_decode_kernels_match_single_token() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        use candle_core::Device;
+        use candle_core::quantized::{GgmlDType, QTensor};
+
+        let mk_q5 = |out_dim: usize, in_dim: usize, seed: usize| -> Result<DeepSeek4QMatMul> {
+            let host = (0..out_dim * in_dim)
+                .map(|i| (((i * (17 + seed * 5) + seed * 13) % 199) as f32 - 99.0) / 97.0)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_vec(host, (out_dim, in_dim), &Device::Cpu)?;
+            let qt = QTensor::quantize(&src, GgmlDType::Q5K)?;
+            let bytes = qt.data()?.to_vec();
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q5K,
+                Tensor::from_vec(bytes, qt.data()?.len(), &device)?,
+            )?);
+            DeepSeek4QMatMul::new_on_device(raw, &device)
+        };
+
+        // 1. Q5_K batch mv & pair SwiGLU batch (N_TOK = 2, 4, 8)
+        for batch in [2usize, 4, 8] {
+            for (out_dim, in_dim) in [(32usize, 1280usize), (32usize, 2048usize)] {
+                let gate = mk_q5(out_dim, in_dim, 1)?;
+                let up = mk_q5(out_dim, in_dim, 2)?;
+                let host_x = (0..batch * in_dim)
+                    .map(|i| (((i * 31 + 7) % 73) as f32 - 36.0) / 29.0)
+                    .collect::<Vec<_>>();
+                let x = Tensor::from_vec(host_x, (batch, in_dim), &device)?;
+                let got_f32 = gate.forward_v41_decode(&x, false)?.to_vec2::<f32>()?;
+                let got_bf16 = gate.forward_v41_decode(&x, true)?.to_vec2::<f32>()?;
+                let got_sw = DeepSeek4QMatMul::forward_v41_pair_swiglu_bf16(&gate, &up, &x)?
+                    .expect("pair swiglu batch")
+                    .to_vec2::<f32>()?;
+                for r in 0..batch {
+                    let xr = x.narrow(0, r, 1)?;
+                    let ref_f32 = gate.forward_v41_decode(&xr, false)?.to_vec2::<f32>()?;
+                    let ref_bf16 = gate.forward_v41_decode(&xr, true)?.to_vec2::<f32>()?;
+                    let ref_sw = DeepSeek4QMatMul::forward_v41_pair_swiglu_bf16(&gate, &up, &xr)?
+                        .expect("pair swiglu single")
+                        .to_vec2::<f32>()?;
+                    for c in 0..out_dim {
+                        anyhow::ensure!(
+                            (got_f32[r][c] - ref_f32[0][c]).abs()
+                                <= ref_f32[0][c].abs() * 1e-4 + 1e-4,
+                            "q5k batch{batch} f32 ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {}",
+                            got_f32[r][c],
+                            ref_f32[0][c]
+                        );
+                        anyhow::ensure!(
+                            (got_bf16[r][c] - ref_bf16[0][c]).abs()
+                                <= ref_bf16[0][c].abs() * (1.0 / 128.0) + 1e-4,
+                            "q5k batch{batch} bf16 ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {}",
+                            got_bf16[r][c],
+                            ref_bf16[0][c]
+                        );
+                        anyhow::ensure!(
+                            (got_sw[r][c] - ref_sw[0][c]).abs()
+                                <= ref_sw[0][c].abs() * (1.0 / 128.0) + 1e-3,
+                            "q5k pair swiglu batch{batch} ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {}",
+                            got_sw[r][c],
+                            ref_sw[0][c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Q5_K grouped batch mv (8 groups, N_TOK = 2, 4, 8)
+        let grp_w = mk_q5(64, 512, 3)?;
+        for batch in [2usize, 4, 8] {
+            let grp_x_host = (0..batch * 8 * 512)
+                .map(|i| (((i * 23 + 3) % 67) as f32 - 33.0) / 31.0)
+                .collect::<Vec<_>>();
+            let grp_x = Tensor::from_vec(grp_x_host, (batch * 8, 512), &device)?;
+            let grp_got = grp_w
+                .forward_v41_grouped_decode_batch_bf16(&grp_x, 8, batch)?
+                .expect("grouped q5k batch")
+                .to_vec2::<f32>()?;
+            for (r, got_row) in grp_got.iter().enumerate().take(batch) {
+                let xr = grp_x.narrow(0, r * 8, 8)?;
+                let grp_ref = grp_w
+                    .forward_grouped_packed_bf16(&xr, 8)?
+                    .to_vec2::<f32>()?;
+                for c in 0..64 {
+                    anyhow::ensure!(
+                        (got_row[c] - grp_ref[0][c]).abs()
+                            <= grp_ref[0][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "q5k grouped batch{batch} (r={r}, c={c}): {} vs {}",
+                        got_row[c],
+                        grp_ref[0][c]
+                    );
+                }
+            }
+        }
+        let batch = 6usize;
+
+        // 3. Batch routed experts (IQ1_M, IQ1_S, IQ2_XXS, IQ2_XS, Q2_K) with count=1, 2, 3, and 6
+        for dtype in [
+            DeepSeek4DType::IQ1M,
+            DeepSeek4DType::IQ1S,
+            DeepSeek4DType::IQ2XXS,
+            DeepSeek4DType::IQ2XS,
+            DeepSeek4DType::Q2K,
+        ] {
+            let k_gu = 512usize;
+            let n_gu = 32usize;
+            let n_dn = 64usize;
+            let mk_iq = |out_d: usize, in_d: usize, seed: usize| -> Result<DeepSeek4QMatMul> {
+                let row_b = dtype.byte_len(in_d)?;
+                let mut bytes = vec![0u8; out_d * row_b];
+                for r in 0..out_d {
+                    for b in 0..in_d / 256 {
+                        let off = r * row_b + b * (row_b / (in_d / 256));
+                        let blk = &mut bytes[off..off + row_b / (in_d / 256)];
+                        for (i, slot) in blk.iter_mut().enumerate() {
+                            *slot = ((r * 37 + b * 19 + seed * 53 + i * 11) % 251) as u8;
+                        }
+                        if matches!(
+                            dtype,
+                            DeepSeek4DType::IQ1S | DeepSeek4DType::IQ2XXS | DeepSeek4DType::IQ2XS
+                        ) {
+                            blk[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+                        } else if dtype == DeepSeek4DType::Q2K {
+                            blk[80..82].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+                            blk[82..84].copy_from_slice(&half::f16::from_f32(0.005).to_le_bytes());
+                        } else {
+                            // IQ1_M: keep finite small scale in upper 4 bits of sc[0..3].
+                            let sc_off = 48;
+                            let bits = half::f16::from_f32(0.01).to_bits();
+                            for k in 0..4 {
+                                let lo = u16::from_le_bytes([
+                                    blk[sc_off + 2 * k],
+                                    blk[sc_off + 2 * k + 1],
+                                ]) & 0x0fff;
+                                let hi = ((bits >> (4 * k)) & 0x0f) << 12;
+                                blk[sc_off + 2 * k..sc_off + 2 * k + 2]
+                                    .copy_from_slice(&(lo | hi).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                let raw = Arc::new(RawTensor::new(
+                    vec![out_d, in_d],
+                    dtype,
+                    Tensor::from_vec(bytes, out_d * row_b, &device)?,
+                )?);
+                DeepSeek4QMatMul::new_on_device(raw, &device)
+            };
+            let g0 = mk_iq(n_gu, k_gu, 1)?;
+            let u0 = mk_iq(n_gu, k_gu, 2)?;
+            let d0 = mk_iq(n_dn, n_gu * 8, 3)?;
+            let g1 = mk_iq(n_gu, k_gu, 4)?;
+            let u1 = mk_iq(n_gu, k_gu, 5)?;
+            let d1 = mk_iq(n_dn, n_gu * 8, 6)?;
+            let x_host = (0..batch * k_gu)
+                .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) / 23.0)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(x_host, (batch, k_gu), &device)?;
+            let groups: [&[u32]; 4] = [
+                &[2u32],
+                &[1u32, 3u32],
+                &[0u32, 1u32, 3u32],
+                &[0u32, 1u32, 2u32, 3u32, 4u32, 5u32],
+            ];
+            let got_gu = DeepSeek4QMatMul::forward_v41_batch_experts_gate_up_swiglu(
+                &x,
+                &[(&g0, &u0), (&g0, &u1), (&g1, &u1), (&g1, &u0)],
+                &groups,
+            )?
+            .expect("batch experts gu")
+            .to_vec2::<f32>()?;
+            // Compare each output row against single-token grouped kernel.
+            let check_pairs: [(&DeepSeek4QMatMul, &DeepSeek4QMatMul, usize, usize); 12] = [
+                (&g0, &u0, 2, 0),
+                (&g0, &u1, 1, 1),
+                (&g0, &u1, 3, 2),
+                (&g1, &u1, 0, 3),
+                (&g1, &u1, 1, 4),
+                (&g1, &u1, 3, 5),
+                (&g1, &u0, 0, 6),
+                (&g1, &u0, 1, 7),
+                (&g1, &u0, 2, 8),
+                (&g1, &u0, 3, 9),
+                (&g1, &u0, 4, 10),
+                (&g1, &u0, 5, 11),
+            ];
+            for (g, u, tok, out_row) in check_pairs {
+                let xr = x.narrow(0, tok, 1)?;
+                let exp = DeepSeek4QMatMul::forward_v41_experts_gate_up_swiglu(&xr, &[g, u])?
+                    .expect("single expert gu")
+                    .to_vec2::<f32>()?;
+                for c in 0..n_gu {
+                    anyhow::ensure!(
+                        (got_gu[out_row][c] - exp[0][c]).abs() <= exp[0][c].abs() * 1e-4 + 1e-4,
+                        "batch experts gu {dtype:?} row={out_row} c={c}: {} vs {}",
+                        got_gu[out_row][c],
+                        exp[0][c]
+                    );
+                }
+            }
+            // Down projection with count=1, count=2, count=3, and count=6 (k_down = 256).
+            let dn_in_host = (0..12 * 256)
+                .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) / 31.0)
+                .collect::<Vec<_>>();
+            let dn_in = Tensor::from_vec(dn_in_host, (12, 256), &device)?;
+            let got_dn = DeepSeek4QMatMul::forward_v41_batch_experts_down(
+                &dn_in,
+                &[&d0, &d0, &d1, &d0],
+                &[1u32, 2u32, 3u32, 6u32],
+            )?
+            .expect("batch experts down")
+            .to_vec2::<f32>()?;
+            for (row, mat) in [
+                (0usize, &d0),
+                (1, &d0),
+                (2, &d0),
+                (3, &d1),
+                (4, &d1),
+                (5, &d1),
+                (6, &d0),
+                (7, &d0),
+                (8, &d0),
+                (9, &d0),
+                (10, &d0),
+                (11, &d0),
+            ] {
+                let xr = dn_in.narrow(0, row, 1)?;
+                let exp = DeepSeek4QMatMul::forward_v41_experts_down(&xr, &[mat])?
+                    .expect("single expert down")
+                    .to_vec2::<f32>()?;
+                for c in 0..n_dn {
+                    anyhow::ensure!(
+                        (got_dn[row][c] - exp[0][c]).abs() <= exp[0][c].abs() * 1e-4 + 1e-4,
+                        "batch experts down {dtype:?} row={row} c={c}: {} vs {}",
+                        got_dn[row][c],
+                        exp[0][c]
+                    );
+                }
+            }
+        }
+
+        // 4. Q8_0 single-token and batched (B=1,2,4,8) mv, pair SwiGLU, and grouped mv
+        let mk_q8 = |out_dim: usize, in_dim: usize, seed: usize| -> Result<DeepSeek4QMatMul> {
+            let host = (0..out_dim * in_dim)
+                .map(|i| (((i * (19 + seed * 7) + seed * 11) % 197) as f32 - 98.0) / 97.0)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_vec(host, (out_dim, in_dim), &Device::Cpu)?;
+            let qt = QTensor::quantize(&src, GgmlDType::Q8_0)?;
+            let bytes = qt.data()?.to_vec();
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q8_0,
+                Tensor::from_vec(bytes, qt.data()?.len(), &device)?,
+            )?);
+            DeepSeek4QMatMul::new_v41_on_device(raw, &device)
+        };
+        for (out_dim, in_dim) in [(33usize, 256usize), (64usize, 512usize)] {
+            let gate = mk_q8(out_dim, in_dim, 1)?;
+            let up = mk_q8(out_dim, in_dim, 2)?;
+            for batch in [1usize, 2, 4, 5, 8] {
+                let host_x = (0..batch * in_dim)
+                    .map(|i| (((i * 29 + 5) % 71) as f32 - 35.0) / 29.0)
+                    .collect::<Vec<_>>();
+                let x = Tensor::from_vec(host_x, (batch, in_dim), &device)?;
+                let got_f32 = gate.forward_v41_decode(&x, false)?.to_vec2::<f32>()?;
+                let got_bf16 = gate.forward_v41_decode(&x, true)?.to_vec2::<f32>()?;
+                let got_sw = DeepSeek4QMatMul::forward_v41_pair_swiglu_bf16(&gate, &up, &x)?
+                    .expect("q8 pair swiglu")
+                    .to_vec2::<f32>()?;
+                for r in 0..batch {
+                    let xr = x.narrow(0, r, 1)?;
+                    let ref_g = gate.forward(&xr)?.to_vec2::<f32>()?;
+                    let ref_u = up.forward(&xr)?.to_vec2::<f32>()?;
+                    for c in 0..out_dim {
+                        let exp_f32 = ref_g[0][c];
+                        let exp_bf16 = half::bf16::from_f32(exp_f32).to_f32();
+                        let gc = exp_bf16.clamp(f32::NEG_INFINITY, 10.0);
+                        let uc = half::bf16::from_f32(ref_u[0][c])
+                            .to_f32()
+                            .clamp(-10.0, 10.0);
+                        let exp_sw = half::bf16::from_f32((gc / (1.0 + (-gc).exp())) * uc).to_f32();
+                        anyhow::ensure!(
+                            (got_f32[r][c] - exp_f32).abs() <= exp_f32.abs() * 1e-4 + 1e-4,
+                            "q8 batch{batch} f32 ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {exp_f32}",
+                            got_f32[r][c]
+                        );
+                        anyhow::ensure!(
+                            (got_bf16[r][c] - exp_bf16).abs()
+                                <= exp_bf16.abs() * (1.0 / 128.0) + 1e-4,
+                            "q8 batch{batch} bf16 ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {exp_bf16}",
+                            got_bf16[r][c]
+                        );
+                        anyhow::ensure!(
+                            (got_sw[r][c] - exp_sw).abs() <= exp_sw.abs() * (1.0 / 128.0) + 1e-3,
+                            "q8 pair swiglu batch{batch} ({out_dim}x{in_dim}, r={r}, c={c}): {} vs {exp_sw}",
+                            got_sw[r][c]
+                        );
+                    }
+                }
+            }
+        }
+        let grp_q8 = mk_q8(64, 256, 3)?;
+        for batch in [2usize, 4, 8] {
+            let grp_x_host = (0..batch * 8 * 256)
+                .map(|i| (((i * 17 + 11) % 67) as f32 - 33.0) / 31.0)
+                .collect::<Vec<_>>();
+            let grp_x = Tensor::from_vec(grp_x_host, (batch * 8, 256), &device)?;
+            let grp_got = grp_q8
+                .forward_v41_grouped_decode_batch_bf16(&grp_x, 8, batch)?
+                .expect("grouped q8 batch")
+                .to_vec2::<f32>()?;
+            for (r, got_row) in grp_got.iter().enumerate().take(batch) {
+                let xr = grp_x.narrow(0, r * 8, 8)?;
+                let grp_ref = grp_q8
+                    .forward_grouped_packed_bf16(&xr, 8)?
+                    .to_vec2::<f32>()?;
+                for c in 0..64 {
+                    anyhow::ensure!(
+                        (got_row[c] - grp_ref[0][c]).abs()
+                            <= grp_ref[0][c].abs() * (1.0 / 128.0) + 1e-4,
+                        "q8 grouped batch{batch} (r={r}, c={c}): {} vs {}",
+                        got_row[c],
+                        grp_ref[0][c]
+                    );
+                }
+            }
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
     fn fused_metal_matmul_compiles_and_runs_v4_quant_types() -> Result<()> {
         let Some(device) = crate::test_metal_device() else {
             return Ok(());
@@ -2294,6 +5430,7 @@ mod tests {
             (DeepSeek4DType::IQ3S, 256),
             (DeepSeek4DType::IQ1M, 256),
             (DeepSeek4DType::IQ1S, 256),
+            (DeepSeek4DType::Q2K, 256),
             (DeepSeek4DType::Q6K, 256),
             (DeepSeek4DType::Q8_0, 32),
             (DeepSeek4DType::MXFP4, 32),
@@ -2320,6 +5457,396 @@ mod tests {
                 assert!((values[0][0] - 32.0).abs() < 1e-3);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek4_v41_q8_decode_batch_handles_unaligned_f32_views() -> Result<()> {
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        // Exercise start_offset = 1 (4-byte aligned, NOT 16-byte aligned) across
+        // both dinf_v41_q8_mv_batch (B=2,4,8) and dinf_v41_q8_grouped_mv_batch_bf16
+        // (B=2,4,8) to verify packed_float4 loads (M12 regression).
+        let in_dim = 64usize;
+        let out_dim = 16usize;
+        let groups = 2usize;
+        let row_bytes = DeepSeek4DType::Q8_0.byte_len(in_dim)?;
+        let mut q8 = vec![0u8; out_dim * row_bytes];
+        for r in 0..out_dim {
+            for b in 0..(in_dim / 32) {
+                let off = r * row_bytes + b * 34;
+                let scale = half::f16::from_f32(((r + b + 1) as f32) / 16.0);
+                q8[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                for j in 0..32 {
+                    q8[off + 2 + j] = (((r * 7 + b * 13 + j * 3) % 11) as i8 - 5) as u8;
+                }
+            }
+        }
+        let raw = Arc::new(RawTensor::new(
+            vec![out_dim, in_dim],
+            DeepSeek4DType::Q8_0,
+            Tensor::from_vec(q8, out_dim * row_bytes, &device)?,
+        )?);
+        let mm = DeepSeek4QMatMul::new_v41_on_device(raw, &device)?;
+
+        for batch in [2usize, 4, 8] {
+            let elems = batch * in_dim;
+            let host: Vec<f32> = (0..elems)
+                .map(|i| ((i * 19 % 37) as f32 - 18.0) / 16.0)
+                .collect();
+            let aligned = Tensor::from_vec(host.clone(), (batch, in_dim), &device)?;
+            let mut padded = Vec::with_capacity(elems + 1);
+            padded.push(999.0f32);
+            padded.extend_from_slice(&host);
+            let unaligned = Tensor::from_vec(padded, elems + 1, &device)?
+                .narrow(0, 1, elems)?
+                .reshape((batch, in_dim))?;
+            assert_eq!(unaligned.storage_and_layout().1.start_offset(), 1);
+
+            let want = mm.forward_v41_decode(&aligned, true)?.to_vec2::<f32>()?;
+            let got = mm.forward_v41_decode(&unaligned, true)?.to_vec2::<f32>()?;
+            assert_eq!(got, want, "q8_mv_batch mismatch at batch={batch}");
+
+            let g_elems = batch * groups * in_dim;
+            let g_host: Vec<f32> = (0..g_elems)
+                .map(|i| ((i * 23 % 41) as f32 - 20.0) / 16.0)
+                .collect();
+            let g_aligned = Tensor::from_vec(g_host.clone(), (batch * groups, in_dim), &device)?;
+            let mut g_padded = Vec::with_capacity(g_elems + 1);
+            g_padded.push(-777.0f32);
+            g_padded.extend_from_slice(&g_host);
+            let g_unaligned = Tensor::from_vec(g_padded, g_elems + 1, &device)?
+                .narrow(0, 1, g_elems)?
+                .reshape((batch * groups, in_dim))?;
+            assert_eq!(g_unaligned.storage_and_layout().1.start_offset(), 1);
+
+            let g_want = mm
+                .forward_v41_grouped_decode_batch_bf16(&g_aligned, groups, batch)?
+                .context("grouped decode batch unavailable")?
+                .to_vec2::<f32>()?;
+            let g_got = mm
+                .forward_v41_grouped_decode_batch_bf16(&g_unaligned, groups, batch)?
+                .context("grouped decode batch unavailable for unaligned view")?
+                .to_vec2::<f32>()?;
+            assert_eq!(
+                g_got, g_want,
+                "q8_grouped_mv_batch mismatch at batch={batch}"
+            );
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v41_q2k_metal_kernels_match_ggml_cpu_reference() -> Result<()> {
+        use candle_core::Device;
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let Some(device) = crate::test_metal_device() else {
+            return Ok(());
+        };
+        let mk_q2k = |out_dim: usize,
+                      in_dim: usize,
+                      seed: usize|
+         -> Result<(DeepSeek4QMatMul, Vec<Vec<f32>>)> {
+            let host = (0..out_dim * in_dim)
+                .map(|i| (((i * (19 + seed * 7) + seed * 13) % 199) as f32 - 99.0) / 79.0)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_vec(host, (out_dim, in_dim), &Device::Cpu)?;
+            let qt = QTensor::quantize(&src, GgmlDType::Q2K)?;
+            let deq = qt.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let bytes = qt.data()?.to_vec();
+            let raw = Arc::new(RawTensor::new(
+                vec![out_dim, in_dim],
+                DeepSeek4DType::Q2K,
+                Tensor::from_vec(bytes, qt.data()?.len(), &device)?,
+            )?);
+            Ok((DeepSeek4QMatMul::new_on_device(raw, &device)?, deq))
+        };
+        let dot_ref = |deq: &[Vec<f32>], x_row: &[f32]| -> Vec<f32> {
+            deq.iter()
+                .map(|w| {
+                    w.iter()
+                        .zip(x_row)
+                        .map(|(&wv, &xv)| f64::from(wv) * f64::from(xv))
+                        .sum::<f64>() as f32
+                })
+                .collect()
+        };
+
+        // 1. Serial, SIMD, Reuse4, and tiled dense prefill_mm vs Candle BlockQ2K CPU dequantize.
+        let (out_dim, in_dim, rows) = (37usize, 1024usize, 7usize);
+        let (mat, deq) = mk_q2k(out_dim, in_dim, 1)?;
+        let x_host = (0..rows * in_dim)
+            .map(|i| (((i * 23 + 5) % 67) as f32 - 33.0) / 29.0)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_vec(x_host.clone(), (rows, in_dim), &device)?;
+        let expected: Vec<Vec<f32>> = (0..rows)
+            .map(|r| dot_ref(&deq, &x_host[r * in_dim..(r + 1) * in_dim]))
+            .collect();
+
+        let y_serial = metal::forward_with_kernel(
+            mat.raw_bytes(),
+            &x,
+            DeepSeek4DType::Q2K,
+            out_dim,
+            in_dim,
+            metal::KernelKind::Serial,
+        )?
+        .to_vec2::<f32>()?;
+        let y_simd = metal::forward_with_kernel(
+            mat.raw_bytes(),
+            &x.narrow(0, 0, 1)?,
+            DeepSeek4DType::Q2K,
+            out_dim,
+            in_dim,
+            metal::KernelKind::Simd,
+        )?
+        .to_vec2::<f32>()?;
+        let y_reuse4 =
+            with_packed_reuse4_enabled(true, || mat.forward_decode_rows(&x))?.to_vec2::<f32>()?;
+        let y_prefill = mat.forward_prefill_rows(&x)?.to_vec2::<f32>()?;
+
+        for r in 0..rows {
+            for o in 0..out_dim {
+                let exp = expected[r][o];
+                let tol = 2e-2 * (1.0 + exp.abs());
+                anyhow::ensure!(
+                    (y_serial[r][o] - exp).abs() <= 1e-3 * (1.0 + exp.abs()),
+                    "q2k serial ({r},{o}): got={} exp={exp}",
+                    y_serial[r][o]
+                );
+                anyhow::ensure!(
+                    (y_reuse4[r][o] - exp).abs() <= 1e-3 * (1.0 + exp.abs()),
+                    "q2k reuse4 ({r},{o}): got={} exp={exp}",
+                    y_reuse4[r][o]
+                );
+                anyhow::ensure!(
+                    (y_prefill[r][o] - exp).abs() <= tol,
+                    "q2k prefill_rows ({r},{o}): got={} exp={exp}",
+                    y_prefill[r][o]
+                );
+            }
+        }
+        for o in 0..out_dim {
+            let exp = expected[0][o];
+            anyhow::ensure!(
+                (y_simd[0][o] - exp).abs() <= 1e-3 * (1.0 + exp.abs()),
+                "q2k simd (0,{o}): got={} exp={exp}",
+                y_simd[0][o]
+            );
+        }
+
+        // 2. Tiled experts prefill (`dinf_prefill_q2k_experts`) vs CPU reference.
+        let (mat2, deq2) = mk_q2k(out_dim, in_dim, 2)?;
+        if let Some(exp_prefill) = DeepSeek4QMatMul::forward_experts_prefill(
+            &[&mat, &mat2],
+            &[vec![0, 3, 6], vec![1, 4]],
+            &x,
+        )? {
+            let got = exp_prefill.to_vec2::<f32>()?;
+            assert_eq!(got.len(), 5);
+            for (out_r, &(src_r, deq_ref)) in
+                [(0usize, &deq), (3, &deq), (6, &deq), (1, &deq2), (4, &deq2)]
+                    .iter()
+                    .enumerate()
+            {
+                let exp = dot_ref(deq_ref, &x_host[src_r * in_dim..(src_r + 1) * in_dim]);
+                for o in 0..out_dim {
+                    let tol = 2e-2 * (1.0 + exp[o].abs());
+                    anyhow::ensure!(
+                        (got[out_r][o] - exp[o]).abs() <= tol,
+                        "q2k experts_prefill ({out_r},{o}): got={} exp={}",
+                        got[out_r][o],
+                        exp[o]
+                    );
+                }
+            }
+        }
+
+        // 3. Fused single-token Q2_K down + route combine + shared + BF16 vs CPU reference.
+        let (d0, d0_deq) = mk_q2k(29, 256, 3)?;
+        let (d1, d1_deq) = mk_q2k(29, 256, 4)?;
+        let dx_host = (0..2 * 256)
+            .map(|i| (((i * 17 + 9) % 59) as f32 - 29.0) / 27.0)
+            .collect::<Vec<_>>();
+        let dx = Tensor::from_vec(dx_host.clone(), (2, 256), &device)?;
+        let sh_host = (0..29)
+            .map(|i| (i as f32 * 0.17 - 1.3).cos())
+            .collect::<Vec<_>>();
+        let sh = Tensor::from_vec(sh_host.clone(), (1, 29), &device)?;
+        let rw = [0.6f32, 0.4];
+        let fused =
+            DeepSeek4QMatMul::forward_v41_experts_down_add_bf16(&dx, &[&d0, &d1], &rw, &sh)?
+                .expect("q2k fused down_add_bf16 available")
+                .to_vec1::<f32>()?;
+        let ref0 = dot_ref(&d0_deq, &dx_host[..256]);
+        let ref1 = dot_ref(&d1_deq, &dx_host[256..]);
+        for o in 0..29 {
+            let exp = half::bf16::from_f32(ref0[o] * rw[0] + ref1[o] * rw[1] + sh_host[o]).to_f32();
+            anyhow::ensure!(
+                (fused[o] - exp).abs() <= exp.abs() * (1.0 / 64.0) + 1e-3,
+                "q2k fused down_add_bf16 o={o}: got={} exp={exp}",
+                fused[o]
+            );
+        }
+
+        // 4. Fused Q2_K routed-expert gate+up+SwiGLU (both <=16 half-tile & >16 full-tile).
+        let (g0, g0_deq) = mk_q2k(out_dim, in_dim, 5)?;
+        let (u0, u0_deq) = mk_q2k(out_dim, in_dim, 6)?;
+        let (g1, g1_deq) = mk_q2k(out_dim, in_dim, 7)?;
+        let (u1, u1_deq) = mk_q2k(out_dim, in_dim, 8)?;
+        let big_rows = 22usize;
+        let bx_host: Vec<f32> = (0..big_rows * in_dim)
+            .map(|i| (((i * 29 + 11) % 83) as f32 - 41.0) / 37.0)
+            .collect();
+        let bx = Tensor::from_vec(bx_host.clone(), (big_rows, in_dim), &device)?;
+        let rows0: Vec<u32> = vec![0, 5, 11]; // count=3 -> 16-row half-tile
+        let rows1: Vec<u32> = (0..19u32).collect(); // count=19 -> 32-row full-tile
+        if let (Some(mid), Some(g_sep), Some(u_sep)) = (
+            DeepSeek4QMatMul::forward_experts_prefill_gu_swiglu(
+                &[&g0, &g1],
+                &[&u0, &u1],
+                &[rows0.clone(), rows1.clone()],
+                &bx,
+            )?,
+            DeepSeek4QMatMul::forward_experts_prefill(
+                &[&g0, &g1],
+                &[rows0.clone(), rows1.clone()],
+                &bx,
+            )?,
+            DeepSeek4QMatMul::forward_experts_prefill(
+                &[&u0, &u1],
+                &[rows0.clone(), rows1.clone()],
+                &bx,
+            )?,
+        ) {
+            let got = mid.to_vec2::<f32>()?;
+            let g_sep_v = g_sep.to_vec2::<f32>()?;
+            let u_sep_v = u_sep.to_vec2::<f32>()?;
+            assert_eq!(got.len(), rows0.len() + rows1.len());
+            let mut cursor = 0usize;
+            for (rlist, gd, ud) in [(&rows0, &g0_deq, &u0_deq), (&rows1, &g1_deq, &u1_deq)] {
+                for &src_r in rlist {
+                    let xv = &bx_host[src_r as usize * in_dim..(src_r as usize + 1) * in_dim];
+                    let gv = dot_ref(gd, xv);
+                    let uv = dot_ref(ud, xv);
+                    for o in 0..out_dim {
+                        // Exact match against separate Metal `forward_experts_prefill` + SwiGLU.
+                        let gc_m = g_sep_v[cursor][o].min(10.0);
+                        let uc_m = u_sep_v[cursor][o].clamp(-10.0, 10.0);
+                        let exp_m = (gc_m / (1.0 + (-gc_m).exp())) * uc_m;
+                        anyhow::ensure!(
+                            (got[cursor][o] - exp_m).abs() <= 1e-4 * (1.0 + exp_m.abs()),
+                            "q2k experts_gu_swiglu vs unfused ({cursor},{o}): got={} unfused={exp_m}",
+                            got[cursor][o]
+                        );
+                        // Bounded match against CPU FP64 dequant reference (accounting for
+                        // FP16 matmul error amplified by |silu(g)| <= 10 and |u| <= 10).
+                        let gc = gv[o].min(10.0);
+                        let uc = uv[o].clamp(-10.0, 10.0);
+                        let exp = (gc / (1.0 + (-gc).exp())) * uc;
+                        let tol = 3e-2 * (1.0 + gc.abs() + uc.abs() + exp.abs());
+                        anyhow::ensure!(
+                            (got[cursor][o] - exp).abs() <= tol,
+                            "q2k experts_gu_swiglu vs cpu ({cursor},{o}): got={} exp={exp} (g={} u={})",
+                            got[cursor][o],
+                            gv[o],
+                            uv[o]
+                        );
+                    }
+                    cursor += 1;
+                }
+            }
+        }
+
+        // 5. Fused Q8_0 prefill kernels: `dense_bf16`, `pair_swiglu_bf16`, `grouped_bf16`.
+        let mk_q8 =
+            |m: usize, k: usize, seed: usize| -> Result<(DeepSeek4QMatMul, Vec<Vec<f32>>)> {
+                let row_bytes = DeepSeek4DType::Q8_0.byte_len(k)?;
+                let mut bytes = vec![0u8; m * row_bytes];
+                let mut deq = vec![vec![0.0f32; k]; m];
+                for (r, deq_row) in deq.iter_mut().enumerate().take(m) {
+                    for b in 0..(k / 32) {
+                        let off = r * row_bytes + b * 34;
+                        let d = half::f16::from_f32(
+                            (((r * 7 + b * 11 + seed * 3) % 13) as f32 + 1.0) / 128.0,
+                        );
+                        bytes[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                        for j in 0..32 {
+                            let q = (((r * 13 + b * 19 + j * 5 + seed * 17) % 21) as i8) - 10;
+                            bytes[off + 2 + j] = q as u8;
+                            deq_row[b * 32 + j] = d.to_f32() * q as f32;
+                        }
+                    }
+                }
+                let raw = Arc::new(RawTensor::new(
+                    vec![m, k],
+                    DeepSeek4DType::Q8_0,
+                    Tensor::from_vec(bytes, m * row_bytes, &device)?,
+                )?);
+                Ok((DeepSeek4QMatMul::new(raw)?, deq))
+            };
+        let (qg, qg_deq) = mk_q8(128, 256, 1)?;
+        let (qu, qu_deq) = mk_q8(128, 256, 2)?;
+        if let Some(qb_bf16) = qg.forward_prefill_rows_bf16(&bx)? {
+            let got = qb_bf16.to_vec2::<f32>()?;
+            for r in 0..big_rows {
+                let ref_r = dot_ref(&qg_deq, &bx_host[r * 256..(r + 1) * 256]);
+                for o in 0..128 {
+                    let exp = half::bf16::from_f32(ref_r[o]).to_f32();
+                    anyhow::ensure!(
+                        (got[r][o] - exp).abs() <= 2e-2 * (1.0 + exp.abs()),
+                        "q8 prefill_rows_bf16 ({r},{o}): got={} exp={exp}",
+                        got[r][o]
+                    );
+                }
+            }
+        }
+        if let Some(qpair) = DeepSeek4QMatMul::forward_prefill_pair_swiglu_bf16(&qg, &qu, &bx)? {
+            let got = qpair.to_vec2::<f32>()?;
+            for r in 0..big_rows {
+                let xv = &bx_host[r * 256..(r + 1) * 256];
+                let gv = dot_ref(&qg_deq, xv);
+                let uv = dot_ref(&qu_deq, xv);
+                for o in 0..128 {
+                    let gb = half::bf16::from_f32(gv[o]).to_f32().min(10.0);
+                    let ub = half::bf16::from_f32(uv[o]).to_f32().clamp(-10.0, 10.0);
+                    let exp = half::bf16::from_f32((gb / (1.0 + (-gb).exp())) * ub).to_f32();
+                    anyhow::ensure!(
+                        (got[r][o] - exp).abs() <= 3e-2 * (1.0 + exp.abs()),
+                        "q8 pair_swiglu_bf16 ({r},{o}): got={} exp={exp}",
+                        got[r][o]
+                    );
+                }
+            }
+        }
+        let (qgrp, _) = mk_q8(256, 128, 3)?;
+        let g_tokens = 19usize;
+        let g_groups = 4usize;
+        let gx_host: Vec<f32> = (0..g_tokens * g_groups * 128)
+            .map(|i| (((i * 19 + 3) % 67) as f32 - 33.0) / 31.0)
+            .collect();
+        let gx = Tensor::from_vec(gx_host, (g_tokens * g_groups, 128), &device)?;
+        if let (Some(got_g), Some(ref_g)) = (
+            qgrp.forward_grouped_prefill_bf16(&gx, g_groups, g_tokens)?,
+            qgrp.forward_grouped_prefill(&gx, g_groups, g_tokens)?,
+        ) {
+            let got = got_g.to_vec2::<f32>()?;
+            let rf = crate::architectures::deepseek41::math::bf16(&ref_g)?.to_vec2::<f32>()?;
+            for r in 0..g_tokens {
+                for o in 0..256 {
+                    anyhow::ensure!(
+                        (got[r][o] - rf[r][o]).abs() <= 1e-2 * (1.0 + rf[r][o].abs()),
+                        "q8 grouped_prefill_bf16 ({r},{o}): got={} ref={}",
+                        got[r][o],
+                        rf[r][o]
+                    );
+                }
+            }
+        }
+
+        device.synchronize()?;
         Ok(())
     }
 }

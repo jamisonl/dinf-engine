@@ -7,6 +7,68 @@ use crate::architectures::deepseek41::{
 use candle_core::{DType, Tensor};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Derive deterministic, cache-sensitive logits from `DeepSeek41Cache` state
+/// (`position`, `history`, `raw` windows, and `compressed` KV/index/pending
+/// carriers) so warm-vs-cold, fork-divergence, and disk-restore assertions
+/// detect actual cache state corruption.
+fn state_machine_logits(cache: &DeepSeek41Cache) -> Result<Tensor> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x9e3779b97f4a7c15);
+        *h ^= *h >> 30;
+        *h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        *h ^= *h >> 27;
+    };
+    mix(&mut hash, cache.position() as u64);
+    for &tok in &cache.history.compressed_tail() {
+        mix(&mut hash, tok as u32 as u64);
+    }
+    let fold_tensor = |h: &mut u64, t: &Tensor| -> Result<()> {
+        let rows = t.dim(0)?;
+        let cols = t.dim(1)?;
+        mix(h, rows as u64);
+        mix(h, cols as u64);
+        for row_idx in [0usize, rows.saturating_sub(1)] {
+            let row = t.narrow(0, row_idx, 1)?.flatten_all()?.to_vec1::<f32>()?;
+            for v in row {
+                mix(h, v.to_bits() as u64);
+            }
+        }
+        Ok(())
+    };
+    for (layer, raw) in cache.raw.iter().enumerate() {
+        if let Some(t) = raw {
+            mix(&mut hash, (layer as u64) | 0x100);
+            fold_tensor(&mut hash, t)?;
+        }
+    }
+    for (owner, comp) in cache.compressed.iter().enumerate() {
+        mix(&mut hash, (owner as u64) | 0x200);
+        mix(&mut hash, comp.kv.len() as u64);
+        mix(&mut hash, comp.index.len() as u64);
+        if let Some(last_kv) = comp.kv.chunks.last() {
+            fold_tensor(&mut hash, last_kv)?;
+        }
+        if let Some(last_idx) = comp.index.chunks.last() {
+            fold_tensor(&mut hash, last_idx)?;
+        }
+        if let Some((pk, pg)) = &comp.pending {
+            mix(&mut hash, 0x300);
+            fold_tensor(&mut hash, pk)?;
+            fold_tensor(&mut hash, pg)?;
+        }
+    }
+    let mut logits = [0f32; 8];
+    let winner = (hash % 8) as usize;
+    for (i, slot) in logits.iter_mut().enumerate() {
+        mix(&mut hash, i as u64);
+        let frac = ((hash & 0xffff) as f32) / 65536.0;
+        *slot = if i == winner { 2.0 + frac } else { frac };
+    }
+    Ok(Tensor::new(&logits, &Device::Cpu)?)
+}
+
 struct MayaStateMachine {
     fail_after_write: Arc<AtomicBool>,
     forward_calls: Arc<AtomicUsize>,
@@ -37,6 +99,7 @@ impl ModelArchitecture for MayaStateMachine {
             ])?;
         }
         cache.position += seq_len;
+        let logits = state_machine_logits(&cache)?;
         slots[0] = Some(LayerCache::DeepSeek41(Box::new(cache)));
         // Deliberately less transactional than the real graph: the outer engine
         // must still restore a checkpoint on post-write execution failure.
@@ -44,7 +107,7 @@ impl ModelArchitecture for MayaStateMachine {
             !self.fail_after_write.load(Ordering::Relaxed),
             "injected execution failure"
         );
-        Ok(StageOutput::Logits(Tensor::new(&[1f32, 0.], &Device::Cpu)?))
+        Ok(StageOutput::Logits(logits))
     }
 
     fn family(&self) -> &str {
@@ -387,12 +450,13 @@ impl ModelArchitecture for NativeMayaStateMachine {
         }
         // Match the real graph's fence before publishing persistent GPU state.
         self.device.synchronize()?;
+        let logits = state_machine_logits(&cache)?;
         slots[0] = Some(LayerCache::DeepSeek41(Box::new(cache)));
         anyhow::ensure!(
             !self.fail_after_write.load(Ordering::Relaxed),
             "injected native post-write failure",
         );
-        Ok(StageOutput::Logits(Tensor::new(&[1f32, 0.], &Device::Cpu)?))
+        Ok(StageOutput::Logits(logits))
     }
 
     fn family(&self) -> &str {
@@ -796,7 +860,11 @@ fn deepseek41_metal_cancelled_input_native_forks_match_cold_and_revoke() -> Resu
     else {
         unreachable!()
     };
-    s.prefill_with_session(&mut b, StageInput::Tokens(other[128..].to_vec()), 3, 128)?;
+    let StageOutput::Logits(diverged) =
+        s.prefill_with_session(&mut b, StageInput::Tokens(other[128..].to_vec()), 3, 128)?
+    else {
+        unreachable!()
+    };
     let mut cold = s.new_session_state();
     s.prefill_cache_only_with_session(
         &mut cold,
@@ -814,8 +882,19 @@ fn deepseek41_metal_cancelled_input_native_forks_match_cold_and_revoke() -> Resu
         unreachable!()
     };
     let warm = warm.to_vec1::<f32>()?;
+    let reference = reference.to_vec1::<f32>()?;
+    let diverged = diverged.to_vec1::<f32>()?;
     assert!(warm.iter().all(|x| x.is_finite()));
-    assert_eq!(warm, reference.to_vec1::<f32>()?);
+    assert_eq!(warm, reference);
+    assert_ne!(
+        warm, diverged,
+        "diverging fork must yield distinct cache-derived logits"
+    );
+    let max_abs_diff = warm
+        .iter()
+        .zip(&reference)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
     let cache = |state: &PipelineStageSessionState| {
         let Some(LayerCache::DeepSeek41(cache)) = &state.cache[0] else {
             panic!("missing native cache")
@@ -890,7 +969,8 @@ fn deepseek41_metal_cancelled_input_native_forks_match_cold_and_revoke() -> Resu
     assert_eq!(resumed.reused_prompt_tokens(), 128);
     assert_eq!(resumed.generated(), cold.generated());
     eprintln!(
-        "native synthetic Maya cancellation: chunk=128 cursor=128 prompt=131 finite_logits=2 max_abs_diff=0 tokens={:?} raw/page/carry=independent",
+        "native synthetic Maya cancellation: chunk=128 cursor=128 prompt=131 finite_logits={} max_abs_diff={max_abs_diff} tokens={:?} raw/page/carry=independent",
+        warm.len(),
         resumed.generated()
     );
     resumed.discard_cache(&mut s);
@@ -900,5 +980,431 @@ fn deepseek41_metal_cancelled_input_native_forks_match_cold_and_revoke() -> Resu
     device.synchronize()?;
     assert_eq!(s.total_kv_cache_tokens(), 0);
     assert_eq!(s.total_kv_cache_allocation_tokens(), 0);
+    Ok(())
+}
+
+#[test]
+fn deepseek41_ram_reuse_evicts_unpinned_snapshots_to_satisfy_half_resident_fork_gate() -> Result<()>
+{
+    use std::time::Duration;
+
+    let (mut s, _) = stage();
+    s.context_length = 4096;
+    let fixed = FIXED_CACHE_BYTES.div_ceil(DYNAMIC_BYTES_PER_TOKEN);
+    // `set_max_total_kv_tokens(14 * fixed + 4096)` sets `max_total_kv_tokens = 7 * fixed + 2048`
+    // (half-copy split), so the fork gate `max / 2` is `3.5 * fixed + 1024`:
+    //   - 3 snapshots + active capture fit comfortably under `max` (4 * fixed <= 7 * fixed)
+    //   - forking a 4th exceeds `max / 2` (4 * fixed > 3.5 * fixed + 1024)
+    //   - evicting older unpinned snapshots drops total to <= 2 * fixed + fork <= max / 2.
+    s.set_max_total_kv_tokens(14 * fixed + 4096)?;
+    s.set_prompt_cache_limits(
+        8 * (FIXED_CACHE_BYTES + 2048 * DYNAMIC_BYTES_PER_TOKEN),
+        4,
+        Duration::from_secs(3600),
+    );
+    let logits = Tensor::zeros((1, 8), DType::F32, &Device::Cpu)?;
+    let make_state = |s: &mut PipelineStage, tokens: &[u32]| -> Result<PipelineStageSessionState> {
+        let mut st = s.new_session_state();
+        s.prefill_with_session(
+            &mut st,
+            StageInput::Tokens(tokens.to_vec()),
+            tokens.len(),
+            0,
+        )?;
+        Ok(st)
+    };
+    let p_shared: Vec<u32> = (0..64).collect();
+    let p_turn: Vec<u32> = (0..96).collect();
+    let p_full: Vec<u32> = (0..128).collect();
+    let scope = "owner-fork-evict";
+    for (tokens, shared) in [(&p_shared, true), (&p_turn, false), (&p_full, false)] {
+        let st = make_state(&mut s, tokens)?;
+        let ticket = s
+            .capture_prompt(scope, tokens, false, &st, &logits, shared)?
+            .expect("snapshot must fit under max");
+        s.publish_prompt(&ticket);
+        drop(ticket);
+        drop(st);
+    }
+    assert_eq!(s.prompt_cache.entries.len(), 3);
+    // Turn 2 extends `p_full`: `reuse_prompt` must evict stale unpinned snapshots
+    // until `p_full` satisfies the `<= max / 2` fork gate, then return a RAM hit.
+    let mut next_turn = p_full.clone();
+    next_turn.extend(128..160);
+    let (forked, _, reused) = s
+        .reuse_prompt(scope, &next_turn, false)?
+        .expect("reuse_prompt must evict stale snapshots and hit RAM");
+    assert_eq!(reused, 128);
+    assert_eq!(forked.next_position, 128);
+    drop(forked);
+    s.clear_prompt_cache();
+    assert_eq!(s.total_kv_cache_tokens(), 0);
+    assert_eq!(s.total_kv_cache_allocation_tokens(), 0);
+    Ok(())
+}
+
+#[test]
+fn deepseek41_disk_kv_cache_roundtrip_even_odd_and_incremental_blocks() -> Result<()> {
+    use crate::architectures::deepseek41::engram::History;
+    use crate::disk_kv_cache::{CheckpointKind, SnapshotSource};
+    use std::time::Duration;
+
+    let mut devices = vec![Device::Cpu];
+    if let Some(metal) = crate::test_metal_device() {
+        devices.push(metal);
+    }
+
+    let assert_caches_equal = |a: &DeepSeek41Cache, b: &DeepSeek41Cache| -> Result<()> {
+        assert_eq!(a.position(), b.position());
+        assert_eq!(a.history.compressed_tail(), b.history.compressed_tail());
+        for layer in 0..40 {
+            let av = a.raw[layer]
+                .as_ref()
+                .expect("raw a")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let bv = b.raw[layer]
+                .as_ref()
+                .expect("raw b")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(av, bv, "raw window mismatch at layer {layer}");
+        }
+        for owner in 0..4 {
+            assert_eq!(a.compressed[owner].kv.len(), b.compressed[owner].kv.len());
+            assert_eq!(
+                a.compressed[owner].kv.chunks.len(),
+                b.compressed[owner].kv.chunks.len()
+            );
+            for (ci, (ac, bc)) in a.compressed[owner]
+                .kv
+                .chunks
+                .iter()
+                .zip(&b.compressed[owner].kv.chunks)
+                .enumerate()
+            {
+                assert_eq!(
+                    ac.flatten_all()?.to_vec1::<f32>()?,
+                    bc.flatten_all()?.to_vec1::<f32>()?,
+                    "compressed kv mismatch owner={owner} chunk={ci}"
+                );
+            }
+            assert_eq!(
+                a.compressed[owner].index.len(),
+                b.compressed[owner].index.len()
+            );
+            assert_eq!(
+                a.compressed[owner].index.chunks.len(),
+                b.compressed[owner].index.chunks.len()
+            );
+            for (ci, (ac, bc)) in a.compressed[owner]
+                .index
+                .chunks
+                .iter()
+                .zip(&b.compressed[owner].index.chunks)
+                .enumerate()
+            {
+                assert_eq!(
+                    ac.flatten_all()?.to_vec1::<f32>()?,
+                    bc.flatten_all()?.to_vec1::<f32>()?,
+                    "compressed index mismatch owner={owner} chunk={ci}"
+                );
+            }
+            match (&a.compressed[owner].pending, &b.compressed[owner].pending) {
+                (Some((ak, ag)), Some((bk, bg))) => {
+                    assert_eq!(
+                        ak.flatten_all()?.to_vec1::<f32>()?,
+                        bk.flatten_all()?.to_vec1::<f32>()?
+                    );
+                    assert_eq!(
+                        ag.flatten_all()?.to_vec1::<f32>()?,
+                        bg.flatten_all()?.to_vec1::<f32>()?
+                    );
+                }
+                (None, None) => {}
+                _ => panic!("pending presence mismatch at owner {owner}"),
+            }
+        }
+        Ok(())
+    };
+
+    for device in devices {
+        let dir = tempfile::tempdir()?;
+        let scope = "maya-disk-test";
+        let max_bytes = 512 * 1024 * 1024u64;
+
+        // 1. Minimum odd position (1): compressed[0..3] have 0 rows, pending is Some.
+        let mut c1 = DeepSeek41Cache::seeded_native_fixture(1, &device)?;
+        c1.history = History::from_compressed([42, -1, -1])?;
+        let t1 = vec![10u32; 1];
+        let l1 = Tensor::full(0.25f32, (1, 8), &device)?;
+        crate::disk_kv_cache::save_snapshot(
+            dir.path(),
+            max_bytes,
+            SnapshotSource {
+                scope,
+                draft: false,
+                tokens: &t1,
+                image_keys: &[],
+                mrope_positions: None,
+                mrope_decode_delta: None,
+                cache: &[Some(LayerCache::DeepSeek41(Box::new(c1.clone())))],
+                speculative: None,
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&l1),
+                has_embedded_prompt: false,
+                fixed_cache_allocation_tokens: 0,
+                kind: CheckpointKind::Turn,
+            },
+        )?;
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        let r1 =
+            crate::disk_kv_cache::load_best_snapshot(dir.path(), scope, &t1, &[], false, &device)?
+                .expect("position 1 snapshot must restore");
+        assert_eq!(r1.reused, 1);
+        let Some(LayerCache::DeepSeek41(rc1)) = &r1.cache[0] else {
+            panic!("missing DeepSeek41 cache");
+        };
+        assert_caches_equal(&c1, rc1)?;
+
+        // 2. Odd position across block boundary (1025 = 1 whole block + 1 odd tail token):
+        //    tests ratio=2 having 0 tail rows + pending=Some, ratio=1 having 1 tail row.
+        let tokens_long: Vec<u32> = (0..2200).map(|i| (i * 13 + 7) % 1000).collect();
+        let mut c1025 = DeepSeek41Cache::seeded_native_fixture(1025, &device)?;
+        c1025.history = History::from_compressed([1234, 56, -1])?;
+        let l1025 = Tensor::full(0.5f32, (1, 8), &device)?;
+        crate::disk_kv_cache::save_snapshot(
+            dir.path(),
+            max_bytes,
+            SnapshotSource {
+                scope,
+                draft: false,
+                tokens: &tokens_long[..1025],
+                image_keys: &[],
+                mrope_positions: None,
+                mrope_decode_delta: None,
+                cache: &[Some(LayerCache::DeepSeek41(Box::new(c1025.clone())))],
+                speculative: None,
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&l1025),
+                has_embedded_prompt: false,
+                fixed_cache_allocation_tokens: 0,
+                kind: CheckpointKind::Turn,
+            },
+        )?;
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        let r1025 = crate::disk_kv_cache::load_best_snapshot(
+            dir.path(),
+            scope,
+            &tokens_long[..1100],
+            &[],
+            false,
+            &device,
+        )?
+        .expect("position 1025 snapshot must restore");
+        assert_eq!(r1025.reused, 1025);
+        let Some(LayerCache::DeepSeek41(rc1025)) = &r1025.cache[0] else {
+            panic!("missing DeepSeek41 cache");
+        };
+        assert_caches_equal(&c1025, rc1025)?;
+
+        // 3. Even position extending the same prefix (2100 = 2 whole blocks + 52 even tail tokens):
+        //    reuses blk_0 incrementally, writes blk_1 + checkpoint with pending=None.
+        let mut c2100 = DeepSeek41Cache::seeded_native_fixture(2100, &device)?;
+        c2100.history = History::from_compressed([99000, 1234, 56])?;
+        let l2100 = Tensor::full(0.75f32, (1, 8), &device)?;
+        crate::disk_kv_cache::save_snapshot(
+            dir.path(),
+            max_bytes,
+            SnapshotSource {
+                scope,
+                draft: false,
+                tokens: &tokens_long[..2100],
+                image_keys: &[],
+                mrope_positions: None,
+                mrope_decode_delta: None,
+                cache: &[Some(LayerCache::DeepSeek41(Box::new(c2100.clone())))],
+                speculative: None,
+                sliding_layers: &[],
+                sliding_draft_layers: &[],
+                prefix_tags: &[],
+                logits: Some(&l2100),
+                has_embedded_prompt: false,
+                fixed_cache_allocation_tokens: 0,
+                kind: CheckpointKind::Turn,
+            },
+        )?;
+        crate::disk_kv_cache::flush_disk_kv_cache();
+        let r2100 = crate::disk_kv_cache::load_best_snapshot(
+            dir.path(),
+            scope,
+            &tokens_long,
+            &[],
+            false,
+            &device,
+        )?
+        .expect("position 2100 snapshot must restore");
+        assert_eq!(r2100.reused, 2100);
+        let Some(LayerCache::DeepSeek41(rc2100)) = &r2100.cache[0] else {
+            panic!("missing DeepSeek41 cache");
+        };
+        assert_caches_equal(&c2100, rc2100)?;
+    }
+
+    // Verify PipelineStage reports supports_disk_kv_cache() == true for deepseek41
+    // and end-to-end capture -> RAM clear -> disk reuse works.
+    let (mut s, _) = stage();
+    assert!(
+        s.supports_disk_kv_cache(),
+        "deepseek41 stage must support disk KV cache"
+    );
+    let dir = tempfile::tempdir()?;
+    s.disk_cache_dir_override = Some(dir.path().to_path_buf());
+    s.context_length = 8192;
+    let fixed = FIXED_CACHE_BYTES.div_ceil(DYNAMIC_BYTES_PER_TOKEN);
+    s.set_max_total_kv_tokens(8 * fixed)?;
+    s.set_prompt_cache_limits(
+        4 * (FIXED_CACHE_BYTES + 8192 * DYNAMIC_BYTES_PER_TOKEN),
+        4,
+        Duration::from_secs(3600),
+    );
+    let min_toks = crate::disk_kv_cache::min_tokens();
+    let prompt: Vec<u32> = (0..min_toks + 17).map(|i| (i % 19) as u32).collect();
+    let mut st = s.new_session_state();
+    // Seed a valid DeepSeek41Cache directly at `min_toks + 17` (`NativeMayaStateMachine`
+    // is a small stub, whereas `seeded_native_fixture` builds the full 40-layer cache).
+    let seeded = DeepSeek41Cache::seeded_native_fixture(min_toks, &Device::Cpu)?;
+    let expected = seeded.clone();
+    let alloc = seeded.allocation_tokens();
+    st.cache[0] = Some(LayerCache::DeepSeek41(Box::new(seeded)));
+    st.next_position = min_toks;
+    st.kv_cache_tokens = min_toks;
+    st.kv_cache_allocation_tokens = alloc;
+    st.fixed_cache_allocation_tokens = fixed;
+    st.kv_token_budget.replace(0, min_toks);
+    st.kv_token_budget.replace_allocated(0, alloc);
+    st.kv_token_budget.replace_fixed_allocated(0, fixed);
+    let logits = Tensor::full(0.125f32, (1, 8), &Device::Cpu)?;
+    let ticket = s
+        .capture_prompt(
+            "owner-disk",
+            &prompt[..min_toks],
+            false,
+            &st,
+            &logits,
+            false,
+        )?
+        .expect("capture_prompt succeeded");
+    s.publish_prompt(&ticket);
+    drop(ticket);
+    drop(st);
+    crate::disk_kv_cache::flush_disk_kv_cache();
+    // Wipe RAM snapshots completely to simulate app/worker restart.
+    s.clear_prompt_cache();
+    assert_eq!(s.prompt_cache.entries.len(), 0);
+    let (mut restored, _, reused) = s
+        .reuse_prompt("owner-disk", &prompt, false)?
+        .expect("reuse_prompt must restore DeepSeek41 from disk after RAM clear");
+    assert_eq!(reused, min_toks);
+    assert_eq!(restored.next_position, min_toks);
+    {
+        let Some(LayerCache::DeepSeek41(restored_cache)) = &restored.cache[0] else {
+            panic!("missing restored DeepSeek41 cache");
+        };
+        assert_caches_equal(&expected, restored_cache)?;
+    }
+    // Advance both the disk-restored session and an in-memory reference session
+    // across the 17 suffix tokens and assert identical post-restore logits and caches.
+    let StageOutput::Logits(restored_logits) = s.prefill_with_session(
+        &mut restored,
+        StageInput::Tokens(prompt[min_toks..].to_vec()),
+        17,
+        min_toks,
+    )?
+    else {
+        unreachable!()
+    };
+    assert_eq!(restored.next_position, min_toks + 17);
+    let mut reference_st = s.new_session_state();
+    let ref_alloc = expected.allocation_tokens();
+    reference_st.cache[0] = Some(LayerCache::DeepSeek41(Box::new(expected)));
+    reference_st.next_position = min_toks;
+    reference_st.kv_cache_tokens = min_toks;
+    reference_st.kv_cache_allocation_tokens = ref_alloc;
+    reference_st.fixed_cache_allocation_tokens = fixed;
+    reference_st.kv_token_budget.replace(0, min_toks);
+    reference_st.kv_token_budget.replace_allocated(0, ref_alloc);
+    reference_st
+        .kv_token_budget
+        .replace_fixed_allocated(0, fixed);
+    let StageOutput::Logits(reference_logits) = s.prefill_with_session(
+        &mut reference_st,
+        StageInput::Tokens(prompt[min_toks..].to_vec()),
+        17,
+        min_toks,
+    )?
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        restored_logits.to_vec1::<f32>()?,
+        reference_logits.to_vec1::<f32>()?
+    );
+    {
+        let Some(LayerCache::DeepSeek41(restored_after)) = &restored.cache[0] else {
+            panic!("missing post-step restored DeepSeek41 cache");
+        };
+        let Some(LayerCache::DeepSeek41(reference_after)) = &reference_st.cache[0] else {
+            panic!("missing post-step reference DeepSeek41 cache");
+        };
+        assert_caches_equal(reference_after, restored_after)?;
+    }
+    drop((restored, reference_st));
+    assert_eq!(s.total_kv_cache_tokens(), 0);
+    assert_eq!(s.total_kv_cache_allocation_tokens(), 0);
+    Ok(())
+}
+
+#[test]
+fn generate_cancellable_aborts_between_prefill_chunks_and_clears_cache() -> Result<()> {
+    let (mut s, _) = stage();
+    let opts = crate::options::EngineOptions {
+        prefill_chunk_tokens: Some(4),
+        ..Default::default()
+    };
+    s.set_options(opts)?;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cb = Arc::clone(&checks);
+    let mut token_callbacks = 0usize;
+    let params = crate::sampling::SamplingParams {
+        temperature: 0.0,
+        max_tokens: 4,
+        ..Default::default()
+    };
+    let generated = s.generate_cancellable(
+        vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+        &params,
+        &[],
+        0,
+        move || checks_cb.fetch_add(1, Ordering::Relaxed) >= 1,
+        |_| {
+            token_callbacks += 1;
+            true
+        },
+    )?;
+    assert!(generated.is_empty(), "aborted prefill must emit no tokens");
+    assert_eq!(token_callbacks, 0);
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        s.next_position(),
+        0,
+        "aborted prefill must clear partial active cache"
+    );
+    assert_eq!(s.kv_cache_tokens(), 0);
+    assert!(!s.has_cache_identity());
     Ok(())
 }

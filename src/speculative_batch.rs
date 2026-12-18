@@ -251,6 +251,7 @@ impl PipelineStage {
                         captures: output.captures,
                         draft_time,
                         target_started,
+                        is_ngram: false,
                         checkpoint,
                     }
                 },

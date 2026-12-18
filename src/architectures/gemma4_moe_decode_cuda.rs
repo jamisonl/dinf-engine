@@ -101,14 +101,29 @@ extern "C" __global__ void dinf_gemma4_moe_route(
     __shared__ float selected[32];
     __shared__ unsigned int selected_ids[32];
 
+    if (tid < top_k) {
+        selected[tid] = 0.0f;
+        selected_ids[tid] = (unsigned int) (tid < experts ? tid : 0);
+    }
+
+    // Map every float onto a finite total order so NaN/Inf logits still yield
+    // a strict permutation over [0, experts) and never leave shared slots unset.
     float logit = -3.402823466e+38f;
     int rank = 0;
     if (expert < experts) {
-        logit = logits[expert];
+        const float raw_logit = logits[expert];
+        logit = isfinite(raw_logit)
+            ? raw_logit
+            : (isnan(raw_logit) ? -3.402823466e+38f
+                : (raw_logit > 0.0f ? 3.402823466e+38f : -3.402823466e+38f));
         const int span = (experts + chunks - 1) / chunks;
         const int last = min(experts, (chunk + 1) * span);
         for (int other = chunk * span; other < last; ++other) {
-            const float other_logit = logits[other];
+            const float raw_other = logits[other];
+            const float other_logit = isfinite(raw_other)
+                ? raw_other
+                : (isnan(raw_other) ? -3.402823466e+38f
+                    : (raw_other > 0.0f ? 3.402823466e+38f : -3.402823466e+38f));
             rank += (other_logit > logit) || (other_logit == logit && other < expert);
         }
     }
@@ -118,13 +133,14 @@ extern "C" __global__ void dinf_gemma4_moe_route(
 
     const float value = owner ? expf(logit - max_logit) : 0.0f;
     const float total = dinf_block_sum(value, partials[1]);
+    const float safe_prob = (isfinite(total) && total > 0.0f) ? (value / total) : 0.0f;
 
     if (owner) {
         for (int other_chunk = 1; other_chunk < chunks; ++other_chunk) {
             rank += ahead[other_chunk * owners + expert];
         }
         if (rank < top_k) {
-            selected[rank] = value / total;
+            selected[rank] = safe_prob;
             selected_ids[rank] = (unsigned int) expert;
         }
     }
@@ -137,9 +153,10 @@ extern "C" __global__ void dinf_gemma4_moe_route(
         const float denominator = fminf(
             fmaxf(weight_sum, DINF_ROUTE_DENOMINATOR_FLOOR), 3.402823466e+38f);
         for (int slot = 0; slot < top_k; ++slot) {
-            const unsigned int expert = selected_ids[slot];
-            route_ids[slot] = expert;
-            route_weights[slot] = (selected[slot] / denominator) * expert_scale[expert];
+            const unsigned int chosen =
+                selected_ids[slot] < (unsigned int) experts ? selected_ids[slot] : 0u;
+            route_ids[slot] = chosen;
+            route_weights[slot] = (selected[slot] / denominator) * expert_scale[chosen];
         }
     }
 }
@@ -155,11 +172,23 @@ extern "C" __global__ void dinf_gemma4_top_k_f32(
     int top_k) {
     values += (long long) blockIdx.x * columns;
     ids += (long long) blockIdx.x * top_k;
+    for (int slot = threadIdx.x; slot < top_k; slot += blockDim.x) {
+        ids[slot] = (unsigned int) (slot < columns ? slot : 0);
+    }
+    __syncthreads();
     for (int column = threadIdx.x; column < columns; column += blockDim.x) {
-        const float value = values[column];
+        const float raw_value = values[column];
+        const float value = isfinite(raw_value)
+            ? raw_value
+            : (isnan(raw_value) ? -3.402823466e+38f
+                : (raw_value > 0.0f ? 3.402823466e+38f : -3.402823466e+38f));
         int rank = 0;
         for (int other = 0; other < columns; ++other) {
-            const float other_value = values[other];
+            const float raw_other = values[other];
+            const float other_value = isfinite(raw_other)
+                ? raw_other
+                : (isnan(raw_other) ? -3.402823466e+38f
+                    : (raw_other > 0.0f ? 3.402823466e+38f : -3.402823466e+38f));
             rank += (other_value > value) || (other_value == value && other < column);
         }
         if (rank < top_k) {
@@ -475,42 +504,28 @@ pub(super) fn try_route(
         return Ok(None);
     }
     let cuda = device.as_cuda_device()?;
-    // SAFETY: The kernel below writes all `top_k` IDs and weights before
-    // either tensor is returned, on the device's single stream.
-    let ids = unsafe { Tensor::empty((1, top_k), DType::U32, device)? };
-    let weights = unsafe { Tensor::empty((1, top_k), DType::F32, device)? };
+    // SAFETY: The kernel initializes and writes all `top_k` IDs and weights
+    // before either tensor is returned, on the device's single stream.
+    let mut ids_slice = unsafe { cuda.alloc::<u32>(top_k)? };
+    let mut weights_slice = unsafe { cuda.alloc::<f32>(top_k)? };
     {
         let (logits_guard, logits_layout) = logits.storage_and_layout();
         let (scale_guard, scale_layout) = expert_scale.storage_and_layout();
-        let (ids_guard, ids_layout) = ids.storage_and_layout();
-        let (weights_guard, weights_layout) = weights.storage_and_layout();
-        let (
-            Storage::Cuda(logits_storage),
-            Storage::Cuda(scale_storage),
-            Storage::Cuda(ids_storage),
-            Storage::Cuda(weights_storage),
-        ) = (&*logits_guard, &*scale_guard, &*ids_guard, &*weights_guard)
+        let (Storage::Cuda(logits_storage), Storage::Cuda(scale_storage)) =
+            (&*logits_guard, &*scale_guard)
         else {
             return Ok(None);
         };
         let logits_slice = logits_storage.as_cuda_slice::<f32>()?;
         let scale_slice = scale_storage.as_cuda_slice::<f32>()?;
-        let ids_slice = ids_storage.as_cuda_slice::<u32>()?;
-        let weights_slice = weights_storage.as_cuda_slice::<f32>()?;
         let (logits_start, scale_start) =
             (logits_layout.start_offset(), scale_layout.start_offset());
-        let (ids_start, weights_start) = (ids_layout.start_offset(), weights_layout.start_offset());
-        if logits_start + experts > logits_slice.len()
-            || scale_start + experts > scale_slice.len()
-            || ids_start + top_k > ids_slice.len()
-            || weights_start + top_k > weights_slice.len()
+        if logits_start + experts > logits_slice.len() || scale_start + experts > scale_slice.len()
         {
             return Ok(None);
         }
         let logits_view = logits_slice.slice(logits_start..logits_start + experts);
         let scale_view = scale_slice.slice(scale_start..scale_start + experts);
-        let ids_view = ids_slice.slice(ids_start..ids_start + top_k);
-        let weights_view = weights_slice.slice(weights_start..weights_start + top_k);
         let function = cuda.get_or_load_custom_func(ROUTE_KERNEL_NAME, CUDA_MODULE_NAME, ptx()?)?;
         let (experts_arg, top_k_arg) = (experts as i32, top_k as i32);
         // One owner thread per expert, in whole warps, and as many threads
@@ -522,14 +537,14 @@ pub(super) fn try_route(
         builder
             .arg(&logits_view)
             .arg(&scale_view)
-            .arg(&ids_view)
-            .arg(&weights_view)
+            .arg(&mut ids_slice)
+            .arg(&mut weights_slice)
             .arg(&experts_arg)
             .arg(&top_k_arg)
             .arg(&owners_arg);
         // SAFETY: All four views were bounds-checked; `experts` fits the
         // kernel's shared arrays and `top_k` its 32 slots. The outputs are
-        // freshly allocated and not yet shared.
+        // freshly allocated and exclusively owned via `&mut CudaSlice`.
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
@@ -539,6 +554,14 @@ pub(super) fn try_route(
         }
         .w()?;
     }
+    let ids = Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(ids_slice, cuda.clone())),
+        Shape::from((1, top_k)),
+    );
+    let weights = Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(weights_slice, cuda.clone())),
+        Shape::from((1, top_k)),
+    );
     FAST_PATH_LOGGED.get_or_init(|| {
         tracing::info!("CUDA fused Gemma 4 expert routing and GELU gate enabled");
     });

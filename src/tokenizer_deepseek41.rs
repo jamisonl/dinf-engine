@@ -1,7 +1,9 @@
-//! Text-only DeepSeek V4.1 1017 encoding and JoyAI pretokenization.
+//! Text-only DeepSeek V4.1 (1017 / 1214) encoding and JoyAI pretokenization.
 //!
 //! Ported from deepseek-ai/DeepSeek-V4.1-Flash-1017 encoding/encoding.py at
-//! 1bae0e1088993b9b82de08f59de5be5a34e42170. MIT license:
+//! 1bae0e1088993b9b82de08f59de5be5a34e42170 and updated with control-token span
+//! protection from deepseek-ai/DeepSeek-V4.1-Flash-1214 encoding/encoding.py at
+//! 1589ebaad349c28fa53ee02584ff0b48c1728522. MIT license:
 //! Copyright (c) 2023 DeepSeek
 //!
 //! Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -121,14 +123,34 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 impl Json {
+    #[cfg(test)]
     fn render(&self) -> String {
         let mut out = String::new();
         self.write(&mut out);
         out
     }
 
+    fn render_escaped(&self) -> String {
+        let mut out = String::new();
+        self.write_with_angle_escape(&mut out, true);
+        out
+    }
+
     fn write(&self, out: &mut String) {
+        self.write_with_angle_escape(out, false);
+    }
+
+    fn write_with_angle_escape(&self, out: &mut String, escape_angles: bool) {
+        let push_json_string = |out: &mut String, text: &str| {
+            let encoded = serde_json::to_string(text).unwrap();
+            if escape_angles {
+                out.push_str(&encoded.replace('<', "\\u003c").replace('>', "\\u003e"));
+            } else {
+                out.push_str(&encoded);
+            }
+        };
         match self {
+            Self::Scalar(serde_json::Value::String(text)) => push_json_string(out, text),
             Self::Scalar(value) => write!(out, "{value}").unwrap(),
             Self::Array(values) => {
                 out.push('[');
@@ -136,7 +158,7 @@ impl Json {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    value.write(out);
+                    value.write_with_angle_escape(out, escape_angles);
                 }
                 out.push(']');
             }
@@ -146,9 +168,9 @@ impl Json {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    out.push_str(&serde_json::to_string(key).unwrap());
+                    push_json_string(out, key);
                     out.push_str(": ");
-                    value.write(out);
+                    value.write_with_angle_escape(out, escape_angles);
                 }
                 out.push('}');
             }
@@ -169,54 +191,156 @@ pub(super) fn valid_name(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-const TOOLS: &str = r##"## Tools
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
 
-You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:
+/// Rendered DeepSeek V4.1 prompt paired with exact byte spans of template
+/// control tokens (and assistant grounding markers) that must keep their
+/// special token IDs during literal tokenization.
+#[derive(Debug, Default)]
+pub(super) struct PromptWithSpans {
+    pub(super) text: String,
+    pub(super) special_spans: Vec<(usize, usize)>,
+}
 
-<｜DSML｜ calls>
-<｜DSML｜ invoke name="$TOOL_NAME">
-<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>
-...
-</｜DSML｜ invoke>
-<｜DSML｜ invoke name="$TOOL_NAME2">
-...
-</｜DSML｜ invoke>
-</｜DSML｜ calls>
+impl PromptWithSpans {
+    fn push_literal(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
 
-String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
+    fn push_special(&mut self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(token);
+        self.special_spans.push((start, self.text.len()));
+    }
 
-If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.
+    fn push_literal_preserving(&mut self, text: &str, preserve: Option<&str>) {
+        let Some(marker) = preserve.filter(|marker| !marker.is_empty()) else {
+            self.push_literal(text);
+            return;
+        };
+        let mut rest = text;
+        while let Some(offset) = rest.find(marker) {
+            self.push_literal(&rest[..offset]);
+            self.push_special(marker);
+            rest = &rest[offset + marker.len()..];
+        }
+        self.push_literal(rest);
+    }
 
-Otherwise, output directly after </think> with tool calls or final response.
+    /// Append assistant content, reasoning, or tool-call arguments: only the
+    /// eight vision grounding markers (plus an explicit caller `image_marker`,
+    /// if set) retain special token IDs; all other control-token spellings
+    /// (such as `<think>` or `｜DSML｜`) tokenize as ordinary BPE text.
+    fn push_assistant_content(&mut self, text: &str, preserve: Option<&str>) {
+        let marker = preserve.filter(|m| !m.is_empty());
+        let base = self.text.len();
+        self.text.push_str(text);
+        let mut pos = 0;
+        while pos < text.len() {
+            let tail = &text[pos..];
+            if let Some(m) = marker
+                && tail.starts_with(m)
+            {
+                self.special_spans.push((base + pos, base + pos + m.len()));
+                pos += m.len();
+                continue;
+            }
+            if let Some(token) = GROUNDING_TOKENS
+                .iter()
+                .copied()
+                .find(|token| tail.starts_with(token))
+            {
+                self.special_spans
+                    .push((base + pos, base + pos + token.len()));
+                pos += token.len();
+                continue;
+            }
+            let ch = tail.chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+    }
+}
 
-### Available Tool Schemas
+fn push_tools(tools: &[ChatTemplateTool], out: &mut PromptWithSpans) -> Result<()> {
+    out.push_literal(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<",
+    );
+    out.push_special("｜DSML｜");
+    out.push_literal(" calls>\" block like the following:\n\n<");
+    out.push_special("｜DSML｜");
+    out.push_literal(" calls>\n<");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke name=\"$TOOL_NAME\">\n<");
+    out.push_special("｜DSML｜");
+    out.push_literal(
+        " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</",
+    );
+    out.push_special("｜DSML｜");
+    out.push_literal(" parameter>\n...\n</");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke>\n<");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke name=\"$TOOL_NAME2\">\n...\n</");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke>\n</");
+    out.push_special("｜DSML｜");
+    out.push_literal(
+        " calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ",
+    );
+    out.push_special("<think>");
+    out.push_literal("), you MUST output your complete reasoning inside ");
+    out.push_special("<think>");
+    out.push_literal("...");
+    out.push_special("</think>");
+    out.push_literal(
+        " BEFORE any tool calls or final response.\n\nOtherwise, output directly after ",
+    );
+    out.push_special("</think>");
+    out.push_literal(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
 
-"##;
-
-fn render_tools(tools: &[ChatTemplateTool]) -> Result<String> {
-    let mut out = TOOLS.to_owned();
+    let mut schemas = String::new();
     for (index, tool) in tools.iter().enumerate() {
         if index > 0 {
-            out.push('\n');
+            schemas.push('\n');
         }
-        out.push_str("{\"name\": ");
-        out.push_str(&serde_json::to_string(&tool.name)?);
+        schemas.push_str("{\"name\": ");
+        schemas.push_str(&serde_json::to_string(&tool.name)?);
         if let Some(description) = &tool.description {
-            out.push_str(", \"description\": ");
-            out.push_str(&serde_json::to_string(description)?);
+            schemas.push_str(", \"description\": ");
+            schemas.push_str(&serde_json::to_string(description)?);
         }
         if let Some(schema) = &tool.parameters_json {
             let schema: Json = serde_json::from_str(schema)?;
-            out.push_str(", \"parameters\": ");
-            schema.write(&mut out);
+            schemas.push_str(", \"parameters\": ");
+            schema.write(&mut schemas);
         }
-        out.push('}');
+        schemas.push('}');
     }
-    out.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
-    Ok(out)
+    schemas.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    out.push_literal(&schemas);
+    Ok(())
 }
 
+#[cfg(test)]
 fn render_call(call: &ChatTemplateToolCall) -> Result<String> {
+    let mut out = PromptWithSpans::default();
+    push_call(call, &mut out)?;
+    Ok(out.text)
+}
+
+fn push_call(call: &ChatTemplateToolCall, out: &mut PromptWithSpans) -> Result<()> {
     anyhow::ensure!(valid_name(&call.name), "invalid DSML tool name");
     let mut arguments: Json = serde_json::from_str(&call.arguments_json)
         .unwrap_or_else(|_| Json::Scalar(call.arguments_json.clone().into()));
@@ -232,7 +356,11 @@ fn render_call(call: &ChatTemplateToolCall) -> Result<String> {
             Json::Scalar(call.arguments_json.clone().into()),
         )],
     };
-    let mut out = format!("<｜DSML｜ invoke name=\"{}\">\n", call.name);
+    out.push_literal("<");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke name=\"");
+    out.push_literal(&call.name);
+    out.push_literal("\">\n");
     let mut keys = std::collections::HashSet::with_capacity(arguments.len());
     for (index, (key, value)) in arguments.iter().enumerate() {
         anyhow::ensure!(
@@ -243,29 +371,37 @@ fn render_call(call: &ChatTemplateToolCall) -> Result<String> {
             "invalid or duplicate DSML parameter name"
         );
         if index > 0 {
-            out.push('\n');
+            out.push_literal("\n");
         }
         let rendered;
         let (string, value) = match value {
             Json::Scalar(serde_json::Value::String(value)) => (true, value.as_str()),
             value => {
-                rendered = value.render();
+                rendered = value.render_escaped();
                 (false, rendered.as_str())
             }
         };
-        // Only this raw-string delimiter is reserved; HTML and other dialects are data.
+        // Reject closing DSML delimiters regardless of parameter string mode.
         anyhow::ensure!(
-            !string || !value.contains("</｜DSML｜ parameter>"),
-            "DSML string contains its closing delimiter"
+            !value.contains("</｜DSML｜ parameter>"),
+            "DSML parameter contains its closing delimiter"
         );
-        write!(
-            out,
-            "<｜DSML｜ parameter name=\"{key}\" string=\"{string}\">{value}</｜DSML｜ parameter>"
-        )
-        .unwrap();
+        out.push_literal("<");
+        out.push_special("｜DSML｜");
+        out.push_literal(" parameter name=\"");
+        out.push_assistant_content(key, None);
+        out.push_literal("\" string=\"");
+        out.push_literal(if string { "true" } else { "false" });
+        out.push_literal("\">");
+        out.push_assistant_content(value, None);
+        out.push_literal("</");
+        out.push_special("｜DSML｜");
+        out.push_literal(" parameter>");
     }
-    out.push_str("\n</｜DSML｜ invoke>");
-    Ok(out)
+    out.push_literal("\n</");
+    out.push_special("｜DSML｜");
+    out.push_literal(" invoke>");
+    Ok(())
 }
 
 struct Turn<'a> {
@@ -278,11 +414,18 @@ pub(super) fn format_chat(
     messages: &[ChatTemplateMessage],
     options: &ChatTemplateOptions,
 ) -> Result<String> {
+    Ok(format_chat_with_spans(messages, options)?.text)
+}
+
+pub(super) fn format_chat_with_spans(
+    messages: &[ChatTemplateMessage],
+    options: &ChatTemplateOptions,
+) -> Result<PromptWithSpans> {
     // Images are typed request content and rejected at native admission. Tag
     // spellings in text are ordinary data, not evidence of an image payload.
     validate_deepseek41_tool_schemas(options)?;
     let decorations = HashMap::new();
-    format_prepared(messages, options, &decorations)
+    format_prepared_with_spans(messages, options, &decorations)
 }
 
 /// The prepared renderer also permits preprocessed official image placeholders.
@@ -292,14 +435,23 @@ struct Decoration {
     task: Option<String>,
 }
 
+#[cfg(test)]
 fn format_prepared(
     messages: &[ChatTemplateMessage],
     options: &ChatTemplateOptions,
     decorations: &HashMap<usize, Decoration>,
 ) -> Result<String> {
+    Ok(format_prepared_with_spans(messages, options, decorations)?.text)
+}
+
+fn format_prepared_with_spans(
+    messages: &[ChatTemplateMessage],
+    options: &ChatTemplateOptions,
+    decorations: &HashMap<usize, Decoration>,
+) -> Result<PromptWithSpans> {
     let thinking = options.reasoning_effort.as_deref() != Some("none");
     let budget = match options.reasoning_effort.as_deref() {
-        None | Some("high") | Some("none") => 75,
+        None | Some("default") | Some("high") | Some("none") => 75,
         Some("low") => 50,
         Some("max") => 100,
         Some(effort) => anyhow::bail!("unsupported DeepSeek V4.1 effort {effort:?}"),
@@ -314,6 +466,7 @@ fn format_prepared(
             .unwrap_or_default(),
         _ => options.tools.as_slice(),
     };
+    let image_marker = options.image_marker.as_deref();
     let mut turns: Vec<Turn<'_>> = Vec::new();
     let initial_system = (!tools.is_empty()
         && !messages
@@ -356,33 +509,36 @@ fn format_prepared(
         || decorations
             .values()
             .any(|decoration| !decoration.tools.is_empty());
-    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    let mut out = PromptWithSpans::default();
+    out.push_special("<｜begin▁of▁sentence｜>");
     let mut call_order: HashMap<&str, usize> = HashMap::new();
     for (index, turn) in turns.iter().enumerate() {
         let message = turn.message;
         let system = matches!(message.role.as_str(), "system" | "developer");
         if index == 0 && (thinking || system) {
-            out.push_str("<｜System｜>");
+            out.push_special("<｜System｜>");
         }
         if index == 0 && thinking {
-            write!(out, "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n").unwrap();
+            out.push_literal(&format!(
+                "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+            ));
         }
         if system {
             if index > 0 {
-                out.push_str("<｜System｜>");
+                out.push_special("<｜System｜>");
             }
-            out.push_str(&message.content);
+            out.push_literal(&message.content);
             let tools = decorations
                 .get(&turn.source_index)
                 .map(|decoration| decoration.tools.as_slice())
                 .filter(|tools| !tools.is_empty())
                 .unwrap_or(if index == 0 { tools } else { &[] });
             if !tools.is_empty() {
-                out.push_str("\n\n");
-                out.push_str(&render_tools(tools)?);
+                out.push_literal("\n\n");
+                push_tools(tools, &mut out)?;
             }
         } else if !turn.blocks.is_empty() {
-            out.push_str("<｜User｜>");
+            out.push_special("<｜User｜>");
             let mut results = turn
                 .blocks
                 .iter()
@@ -400,15 +556,15 @@ fn format_prepared(
             let mut results = results.into_iter();
             for (block_index, block) in turn.blocks.iter().enumerate() {
                 if block_index > 0 {
-                    out.push_str("\n\n");
+                    out.push_literal("\n\n");
                 }
                 if block.role == "user" {
-                    out.push_str(&block.content);
+                    out.push_literal_preserving(&block.content, image_marker);
                 } else {
                     let result = results.next().unwrap();
-                    out.push_str("<tool_result>");
-                    out.push_str(&result.content);
-                    out.push_str("</tool_result>");
+                    out.push_literal("<tool_result>");
+                    out.push_literal_preserving(&result.content, image_marker);
+                    out.push_literal("</tool_result>");
                 }
             }
         } else if message.role == "assistant" {
@@ -420,28 +576,35 @@ fn format_prepared(
                 && !previous_task
                 && (retain || last_real_user.is_none_or(|last| index > last))
             {
-                out.push_str(message.reasoning_content.as_deref().unwrap_or_default());
-                out.push_str("</think>");
+                out.push_assistant_content(
+                    message.reasoning_content.as_deref().unwrap_or_default(),
+                    image_marker,
+                );
+                out.push_special("</think>");
             }
-            out.push_str(&message.content);
+            out.push_assistant_content(&message.content, image_marker);
             if !message.tool_calls.is_empty() {
                 call_order.clear();
-                out.push_str("\n\n<｜DSML｜ calls>\n");
+                out.push_literal("\n\n<");
+                out.push_special("｜DSML｜");
+                out.push_literal(" calls>\n");
                 for (call_index, call) in message.tool_calls.iter().enumerate() {
                     if let Some(id) = call.id.as_deref() {
                         call_order.insert(id, call_index);
                     }
                     if call_index > 0 {
-                        out.push('\n');
+                        out.push_literal("\n");
                     }
-                    out.push_str(&render_call(call)?);
+                    push_call(call, &mut out)?;
                 }
-                out.push_str("\n</｜DSML｜ calls>");
+                out.push_literal("\n</");
+                out.push_special("｜DSML｜");
+                out.push_literal(" calls>");
             }
-            out.push_str("<｜end▁of▁sentence｜>");
+            out.push_special("<｜end▁of▁sentence｜>");
         } else if message.role == "latest_reminder" {
-            out.push_str("<｜latest_reminder｜>");
-            out.push_str(&message.content);
+            out.push_special("<｜latest_reminder｜>");
+            out.push_literal(&message.content);
         } else {
             anyhow::bail!("unsupported DeepSeek V4.1 role {:?}", message.role);
         }
@@ -461,15 +624,16 @@ fn format_prepared(
                 "invalid DeepSeek task"
             );
             if task == "action" {
-                out.push_str("<｜Assistant｜>");
-                out.push_str(if thinking { "<think>" } else { "</think>" });
+                out.push_special("<｜Assistant｜>");
+                out.push_special(if thinking { "<think>" } else { "</think>" });
             }
-            write!(out, "<｜{task}｜>").unwrap();
+            let task_token = format!("<｜{task}｜>");
+            out.push_special(&task_token);
             continue;
         }
         if next_assistant && (!turn.blocks.is_empty() || (system && index > 0)) {
-            out.push_str("<｜Assistant｜>");
-            out.push_str(
+            out.push_special("<｜Assistant｜>");
+            out.push_special(
                 if thinking && (retain || last_real_user.is_none_or(|last| index >= last)) {
                     "<think>"
                 } else {
@@ -479,7 +643,7 @@ fn format_prepared(
         }
     }
     anyhow::ensure!(
-        out.len() <= MAX_CHAT_TEMPLATE_PROMPT_BYTES,
+        out.text.len() <= MAX_CHAT_TEMPLATE_PROMPT_BYTES,
         "DeepSeek V4.1 prompt exceeds size limit"
     );
     Ok(out)

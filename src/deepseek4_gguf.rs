@@ -20,7 +20,7 @@ use half::{bf16, f16};
 use sha2::{Digest, Sha256};
 
 use crate::architectures::deepseek41::engram::FileIdentity;
-use crate::verified_file::{Pin, Verification, read_exact_at};
+use crate::verified_file::{Pin, Verification, read_exact_at, read_exact_vectored_at};
 
 use crate::gguf_limits::{
     MAX_GGUF_ARRAY_ELEMENTS, MAX_GGUF_HEADER_BYTES, MAX_GGUF_METADATA_COUNT, MAX_GGUF_TENSOR_COUNT,
@@ -526,6 +526,43 @@ impl RawTensor {
             dtype => anyhow::bail!("dense decode is not valid for packed type {dtype:?}"),
         }
     }
+
+    /// Decode a small packed `Q8_0` tensor (such as DeepSeek V4.1 1214
+    /// `hc_*_fn.weight`) into dense F32 on `device`.
+    pub(crate) fn dequantize_q8_0_to_f32(&self, device: &Device) -> Result<Tensor> {
+        anyhow::ensure!(
+            self.dtype == DeepSeek4DType::Q8_0,
+            "Q8_0 dequantization requires Q8_0 tensor, got {:?}",
+            self.dtype
+        );
+        let raw = self.to_bytes()?;
+        let elements = self
+            .shape
+            .iter()
+            .try_fold(1usize, |count, dim| count.checked_mul(*dim))
+            .context("GGUF Q8_0 tensor element count overflow")?;
+        anyhow::ensure!(
+            elements.is_multiple_of(32),
+            "Q8_0 tensor element count ({elements}) must be divisible by 32"
+        );
+        let blocks = elements / 32;
+        let expected_bytes = blocks
+            .checked_mul(34)
+            .context("GGUF Q8_0 tensor byte length overflow")?;
+        anyhow::ensure!(
+            raw.len() == expected_bytes,
+            "bad Q8_0 tensor byte length: expected {expected_bytes}, got {}",
+            raw.len()
+        );
+        let mut values = Vec::with_capacity(elements);
+        for block in raw.chunks_exact(34) {
+            let scale = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            for &q in &block[2..] {
+                values.push(scale * f32::from(q as i8));
+            }
+        }
+        Tensor::from_vec(values, self.shape.clone(), device).map_err(Into::into)
+    }
 }
 
 /// Parsed GGUF header. Tensor bytes remain on disk until `load_tensor` is
@@ -540,9 +577,40 @@ pub struct RawGgufContent {
 
 /// Maximum allocation/read for a lazy disk request (one Maya expert is ~2.3 MiB).
 pub const MAX_SOURCE_READ_BYTES: usize = 16 * 1024 * 1024;
-/// Lazy GPU expert-cache reservation, not an up-front allocation. The graph must
-/// enforce this bound against actual device allocations (including Metal buckets).
+/// Lazy GPU expert-cache baseline reservation, not an up-front allocation.
+/// The graph must enforce this bound against actual device allocations
+/// (including Metal buckets).
 pub const DEEPSEEK41_EXPERT_CACHE_BYTES: u64 = 72 * 1024 * 1024 * 1024;
+
+/// Maximum expert-cache budget when the host GPU working set can hold the
+/// entire 40-layer Q2_K_S routed-expert bank (~178.4 GB) in memory.
+const DEEPSEEK41_MAX_EXPERT_CACHE_BYTES: u64 = 180 * 1024 * 1024 * 1024;
+
+/// Adaptive expert-cache budget for `device`.
+///
+/// On non-Metal devices (and in CPU admission tests) this returns the baseline
+/// [`DEEPSEEK41_EXPERT_CACHE_BYTES`] (72 GiB). On Apple Silicon Metal it scales
+/// upward from `recommended_max_working_set_size()` within `[72 GiB, 180 GiB]`
+/// while preserving the runtime reserve, resident non-expert weights, and KV
+/// headroom.
+pub fn deepseek41_expert_cache_budget(device: &Device) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Device::Metal(metal) = device {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const RESIDENT_WEIGHTS_RESERVE: u64 = 12_500 * 1024 * 1024;
+        const WORKER_FIXED_AND_KV_RESERVE: u64 = 3 * GIB;
+        let ws = metal.device().recommended_max_working_set_size() as u64;
+        let admissible = (ws.saturating_sub(WORKER_FIXED_AND_KV_RESERVE) * 10 / 11)
+            .saturating_sub(RESIDENT_WEIGHTS_RESERVE);
+        let default_gib = (admissible / GIB).clamp(
+            DEEPSEEK41_EXPERT_CACHE_BYTES / GIB,
+            DEEPSEEK41_MAX_EXPERT_CACHE_BYTES / GIB,
+        );
+        return default_gib * GIB;
+    }
+    let _ = device;
+    DEEPSEEK41_EXPERT_CACHE_BYTES
+}
 
 // Production verification is deliberately locked to the one supported artifact.
 pub(crate) const MAYA_ARTIFACT_BYTES: u64 = 365_713_686_528;
@@ -646,21 +714,28 @@ fn verify_artifact(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinnedSplitIdentity {
+    GsqRcoCoder,
+    Flash1214Q2ks,
+}
+
 /// Immutable, opened GGUF source. No path reopening, mmap, or whole-bank cache.
 /// Metadata and spans are Arc-shared internally; callers may Arc-share the source.
 /// Each dynamic read is capped at `MAX_SOURCE_READ_BYTES`. Positional I/O permits
 /// concurrent readers without a shared seek cursor. Full identity is checked
-/// before and after every read, including empty reads.
-/// Keep the artifact immutable during inference: timestamp checks detect
-/// ordinary mutation, not a hostile writer able to restore file metadata.
-/// On macOS this descriptor disables read-ahead and page caching except while
-/// parsing the header. The 256 MiB parser budget is logical; OS read-ahead may
-/// fetch beyond it. Disk-only policies are restored before any source is exposed.
+/// before and after every read, including empty reads. Keep the artifact
+/// immutable during inference: timestamp checks detect ordinary mutation, not a
+/// hostile writer able to restore file metadata. On macOS this descriptor
+/// disables read-ahead and page caching except while parsing the header. The
+/// 256 MiB parser budget is logical; OS read-ahead may fetch beyond it.
+/// Disk-only policies are restored before any source is exposed.
 pub struct RawGgufSource {
     file: File,
     content: Arc<RawGgufContent>,
     identity: FileIdentity,
     verified_maya: bool,
+    verified_split: Option<PinnedSplitIdentity>,
     verification: Option<Verification>,
     parts: Vec<RawGgufSource>,
     tensor_parts: HashMap<String, usize>,
@@ -687,29 +762,86 @@ impl RawGgufSource {
     /// Retain and verify all six immutable Coder parts before tensor allocation.
     pub(crate) fn open_coder(path: &Path) -> Result<Self> {
         use crate::gsq_coder::{MODEL_ID, PARTS, PREFIX, REVISION};
+        let root = Self::open_pinned_six_part(
+            path,
+            "Coder",
+            MODEL_ID,
+            REVISION,
+            PREFIX,
+            &PARTS,
+            1,
+            PinnedSplitIdentity::GsqRcoCoder,
+        )?;
+        anyhow::ensure!(
+            root.content
+                .metadata
+                .get("deepseek41.expert_count")
+                .and_then(value_as_u64)
+                == Some(192),
+            "Coder metadata expert_count mismatch"
+        );
+        Ok(root)
+    }
+
+    /// Retain and verify all six immutable DeepSeek-V4.1-Flash-1214 Q2_K_S parts
+    /// before tensor allocation.
+    pub(crate) fn open_1214_q2ks(path: &Path) -> Result<Self> {
+        use crate::deepseek41_1214::{MODEL_ID, PARTS, PREFIX, REVISION};
+        let root = Self::open_pinned_six_part(
+            path,
+            "DeepSeek-V4.1-Flash-1214 Q2_K_S",
+            MODEL_ID,
+            REVISION,
+            PREFIX,
+            &PARTS,
+            3,
+            PinnedSplitIdentity::Flash1214Q2ks,
+        )?;
+        anyhow::ensure!(
+            root.content
+                .metadata
+                .get("deepseek41.expert_count")
+                .and_then(value_as_u64)
+                == Some(384),
+            "DeepSeek-V4.1-Flash-1214 metadata expert_count mismatch"
+        );
+        Ok(root)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_pinned_six_part(
+        path: &Path,
+        label: &str,
+        model_id: &str,
+        revision: &str,
+        prefix: &str,
+        parts_spec: &[(u64, &str); 6],
+        native_version: u32,
+        split_identity: PinnedSplitIdentity,
+    ) -> Result<Self> {
         let parent = path
             .parent()
             .context("split GGUF requires a parent directory")?;
         anyhow::ensure!(
             path.file_name().and_then(|s| s.to_str())
-                == Some(format!("{PREFIX}-00001-of-00006.gguf").as_str()),
-            "Coder entry must be canonical metadata shard one"
+                == Some(format!("{prefix}-00001-of-00006.gguf").as_str()),
+            "{label} entry must be canonical metadata shard one"
         );
         let mut parts = Vec::with_capacity(6);
-        for (index, &(expected_bytes, digest)) in PARTS.iter().enumerate() {
-            let part_path = parent.join(format!("{PREFIX}-{:05}-of-00006.gguf", index + 1));
+        for (index, &(expected_bytes, digest)) in parts_spec.iter().enumerate() {
+            let part_path = parent.join(format!("{prefix}-{:05}-of-00006.gguf", index + 1));
             let mut source = Self::new(
                 File::open(&part_path)
-                    .with_context(|| format!("missing Coder part {}", index + 1))?,
+                    .with_context(|| format!("missing {label} part {}", index + 1))?,
             )?;
             let mut expected_sha256 = [0u8; 32];
             for (i, byte) in expected_sha256.iter_mut().enumerate() {
                 *byte = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16)?;
             }
             let pin = Pin {
-                model_id: format!("{MODEL_ID}/{}", index + 1),
-                source_revision: REVISION.into(),
-                native_version: 1,
+                model_id: format!("{model_id}/{}", index + 1),
+                source_revision: revision.into(),
+                native_version,
                 expected_bytes,
                 expected_sha256,
             };
@@ -736,7 +868,7 @@ impl RawGgufSource {
             ] {
                 anyhow::ensure!(
                     c.metadata.get(key).and_then(value_as_u64) == Some(expected),
-                    "Coder part {} has invalid {key}",
+                    "{label} part {} has invalid {key}",
                     index + 1
                 );
             }
@@ -745,17 +877,17 @@ impl RawGgufSource {
                     .tensor_data_offset
                     .checked_add(info.offset)
                     .and_then(|start| start.checked_add(info.byte_len().ok()? as u64))
-                    .context("Coder tensor span overflow")?;
+                    .with_context(|| format!("{label} tensor span overflow"))?;
                 anyhow::ensure!(
                     end <= source.identity.length,
-                    "Coder tensor {name} extends outside its part"
+                    "{label} tensor {name} extends outside its part"
                 );
             }
             parts.push(source);
         }
         anyhow::ensure!(
             parts[0].content.tensor_infos.is_empty(),
-            "Coder metadata shard unexpectedly contains tensors"
+            "{label} metadata shard unexpectedly contains tensors"
         );
         let mut root = parts.remove(0);
         let mut merged = HashMap::new();
@@ -768,20 +900,22 @@ impl RawGgufSource {
                 root.tensor_parts.insert(name.clone(), index);
             }
         }
-        anyhow::ensure!(merged.len() == 1043, "Coder split tensor count mismatch");
+        anyhow::ensure!(merged.len() == 1043, "{label} split tensor count mismatch");
         Arc::get_mut(&mut root.content)
             .context("shared split header during construction")?
             .tensor_infos = merged;
+        root.verified_split = Some(split_identity);
         root.parts = parts;
         Ok(root)
     }
 
     pub(crate) fn require_verified_coder(&self) -> Result<()> {
         anyhow::ensure!(
-            self.parts.len() == 5
+            self.verified_split.is_some()
+                && self.parts.len() == 5
                 && self.verification.is_some()
                 && self.parts.iter().all(|p| p.verification.is_some()),
-            "Coder source lacks six pinned artifact proofs"
+            "split DeepSeek V4.1 source lacks six pinned artifact proofs"
         );
         check_source_identity(&self.file, self.identity)?;
         for part in &self.parts {
@@ -789,12 +923,26 @@ impl RawGgufSource {
         }
         Ok(())
     }
+
+    /// True for PLE-Engram V4.1 profiles (GSQ-RCO Coder and official 1214 Q2_K_S).
     pub(crate) fn is_coder(&self) -> bool {
-        !self.parts.is_empty()
+        self.content.metadata.contains_key("deepseek41.ple.layers")
+    }
+
+    /// True specifically for the 384-expert official 1214 Q2_K_S PLE profile.
+    pub(crate) fn is_1214_q2ks(&self) -> bool {
+        self.verified_split == Some(PinnedSplitIdentity::Flash1214Q2ks)
+            || (self.is_coder()
+                && self
+                    .content
+                    .metadata
+                    .get("deepseek41.expert_count")
+                    .and_then(value_as_u64)
+                    == Some(384))
     }
 
     pub(crate) fn require_verified_native(&self) -> Result<()> {
-        if self.is_coder() {
+        if self.is_coder() || self.verified_split.is_some() {
             self.require_verified_coder()
         } else {
             self.require_verified_maya()
@@ -873,6 +1021,7 @@ impl RawGgufSource {
             content,
             identity,
             verified_maya,
+            verified_split: None,
             verification,
             parts: Vec::new(),
             tensor_parts: HashMap::new(),
@@ -1081,6 +1230,19 @@ impl RawGgufSource {
         expert: usize,
         device: &Device,
     ) -> Result<RawTensor> {
+        let mut scratch = Vec::new();
+        self.read_expert_slice_with_scratch(name, expert, device, &mut scratch)
+    }
+
+    /// Load one first-dimension routed expert slice, reusing caller scratch
+    /// bytes to avoid per-slice allocation, zero-fill, and munmap overhead.
+    pub(crate) fn read_expert_slice_with_scratch(
+        &self,
+        name: &str,
+        expert: usize,
+        device: &Device,
+        scratch: &mut Vec<u8>,
+    ) -> Result<RawTensor> {
         let info = self
             .content
             .tensor_infos
@@ -1089,7 +1251,10 @@ impl RawGgufSource {
         let valid_dtype = if self.is_coder() {
             matches!(
                 info.dtype,
-                DeepSeek4DType::IQ1M | DeepSeek4DType::IQ2XXS | DeepSeek4DType::IQ2XS
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::Q2K
             )
         } else {
             info.dtype == DeepSeek4DType::IQ1S
@@ -1111,16 +1276,234 @@ impl RawGgufSource {
             length <= MAX_SOURCE_READ_BYTES,
             "GGUF source read exceeds bounded I/O limit"
         );
-        let allocating = profile::detail(Detail::ExpertUpload);
-        let mut bytes = vec![0; length];
-        drop(allocating);
-        self.read_tensor_into_selected(name, offset as u64, &mut bytes, read_exact_at, true)?;
+        if scratch.len() < length {
+            let allocating = profile::detail(Detail::ExpertUpload);
+            scratch.resize(length, 0);
+            drop(allocating);
+        }
+        self.read_tensor_into_selected(
+            name,
+            offset as u64,
+            &mut scratch[..length],
+            read_exact_at,
+            true,
+        )?;
         let _upload = profile::detail(Detail::ExpertUpload);
         RawTensor::new(
             info.shape[1..].to_vec(),
             info.dtype,
-            Tensor::from_vec(bytes, length, device)?,
+            Tensor::from_slice(&scratch[..length], length, device)?,
         )
+    }
+
+    /// Verify file identity across this source and all split parts once per
+    /// parallel expert batch instead of per individual matrix slice.
+    pub(crate) fn check_expert_identities(&self, pre: bool) -> Result<()> {
+        use crate::architectures::deepseek41::profile::{self, Detail};
+        let _metadata = profile::detail(if pre {
+            Detail::ExpertMetadataPre
+        } else {
+            Detail::ExpertMetadataPost
+        });
+        check_source_identity(&self.file, self.identity)?;
+        for part in &self.parts {
+            check_source_identity(&part.file, part.identity)?;
+        }
+        Ok(())
+    }
+
+    /// Read `count` contiguous expert slices starting at `start_expert` into
+    /// `out` without per-read identity checks. Callers MUST verify
+    /// `check_expert_identities(true)` before the batch and
+    /// `check_expert_identities(false)` after the batch before publishing any
+    /// tensor derived from these bytes.
+    pub(crate) fn read_expert_run_bytes_unchecked(
+        &self,
+        name: &str,
+        start_expert: usize,
+        count: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(Vec<usize>, DeepSeek4DType, usize)> {
+        self.read_expert_run_bytes_unchecked_inner(name, start_expert, count, self.is_coder(), out)
+    }
+
+    fn read_expert_run_bytes_unchecked_inner(
+        &self,
+        name: &str,
+        start_expert: usize,
+        count: usize,
+        coder: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(Vec<usize>, DeepSeek4DType, usize)> {
+        if let Some(&part) = self.tensor_parts.get(name) {
+            return self.parts[part].read_expert_run_bytes_unchecked_inner(
+                name,
+                start_expert,
+                count,
+                coder,
+                out,
+            );
+        }
+        use crate::architectures::deepseek41::profile::{self, Detail};
+        anyhow::ensure!(count > 0, "empty expert run read");
+        let info = self
+            .content
+            .tensor_infos
+            .get(name)
+            .context("missing expert bank")?;
+        let valid_dtype = if coder {
+            matches!(
+                info.dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::Q2K
+            )
+        } else {
+            info.dtype == DeepSeek4DType::IQ1S
+        };
+        anyhow::ensure!(
+            name.ends_with("_exps.weight") && info.shape.len() == 3 && valid_dtype,
+            "unsupported native expert bank layout"
+        );
+        let end_expert = start_expert
+            .checked_add(count)
+            .context("expert run end overflow")?;
+        anyhow::ensure!(end_expert <= info.shape[0], "expert run outside bank");
+        let elements = info.shape[1]
+            .checked_mul(info.shape[2])
+            .context("expert shape overflow")?;
+        let slice_len = info.dtype.byte_len(elements)?;
+        let total_len = slice_len
+            .checked_mul(count)
+            .context("expert run byte length overflow")?;
+        anyhow::ensure!(
+            total_len <= MAX_SOURCE_READ_BYTES,
+            "GGUF source read exceeds bounded I/O limit"
+        );
+        let offset = (start_expert as u64)
+            .checked_mul(slice_len as u64)
+            .context("expert offset overflow")?;
+        let end = offset
+            .checked_add(total_len as u64)
+            .context("GGUF read overflow")?;
+        anyhow::ensure!(
+            end <= info.byte_len()? as u64,
+            "GGUF read outside tensor span"
+        );
+        let start = self
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .and_then(|start| start.checked_add(offset))
+            .context("GGUF read offset overflow")?;
+        if out.len() < total_len {
+            let allocating = profile::detail(Detail::ExpertUpload);
+            out.resize(total_len, 0);
+            drop(allocating);
+        }
+        let reading = profile::read_detail(Detail::ExpertRead, total_len);
+        read_exact_at(&self.file, &mut out[..total_len], start)?;
+        profile::read_completed(&reading, total_len);
+        drop(reading);
+        Ok((info.shape[1..].to_vec(), info.dtype, slice_len))
+    }
+
+    /// Read `dsts.len()` contiguous expert slices starting at `start_expert`
+    /// directly into caller-provided disjoint destination slices (e.g., mapped
+    /// shared Metal buffer contents) via a single vectored `preadv` without
+    /// intermediate CPU copies or per-read identity checks.
+    ///
+    /// Callers MUST verify `check_expert_identities(true)` before the batch and
+    /// `check_expert_identities(false)` after the batch before publishing any
+    /// tensor backed by `dsts`.
+    pub(crate) fn read_expert_run_into_slices_unchecked(
+        &self,
+        name: &str,
+        start_expert: usize,
+        dsts: &mut [&mut [u8]],
+    ) -> Result<(Vec<usize>, DeepSeek4DType, usize)> {
+        self.read_expert_run_into_slices_unchecked_inner(name, start_expert, self.is_coder(), dsts)
+    }
+
+    fn read_expert_run_into_slices_unchecked_inner(
+        &self,
+        name: &str,
+        start_expert: usize,
+        coder: bool,
+        dsts: &mut [&mut [u8]],
+    ) -> Result<(Vec<usize>, DeepSeek4DType, usize)> {
+        if let Some(&part) = self.tensor_parts.get(name) {
+            return self.parts[part].read_expert_run_into_slices_unchecked_inner(
+                name,
+                start_expert,
+                coder,
+                dsts,
+            );
+        }
+        use crate::architectures::deepseek41::profile::{self, Detail};
+        let count = dsts.len();
+        anyhow::ensure!(count > 0, "empty expert run read");
+        let info = self
+            .content
+            .tensor_infos
+            .get(name)
+            .context("missing expert bank")?;
+        let valid_dtype = if coder {
+            matches!(
+                info.dtype,
+                DeepSeek4DType::IQ1M
+                    | DeepSeek4DType::IQ2XXS
+                    | DeepSeek4DType::IQ2XS
+                    | DeepSeek4DType::Q2K
+            )
+        } else {
+            info.dtype == DeepSeek4DType::IQ1S
+        };
+        anyhow::ensure!(
+            name.ends_with("_exps.weight") && info.shape.len() == 3 && valid_dtype,
+            "unsupported native expert bank layout"
+        );
+        let end_expert = start_expert
+            .checked_add(count)
+            .context("expert run end overflow")?;
+        anyhow::ensure!(end_expert <= info.shape[0], "expert run outside bank");
+        let elements = info.shape[1]
+            .checked_mul(info.shape[2])
+            .context("expert shape overflow")?;
+        let slice_len = info.dtype.byte_len(elements)?;
+        anyhow::ensure!(
+            dsts.iter().all(|s| s.len() == slice_len),
+            "expert run target slice length mismatch"
+        );
+        let total_len = slice_len
+            .checked_mul(count)
+            .context("expert run byte length overflow")?;
+        anyhow::ensure!(
+            total_len <= MAX_SOURCE_READ_BYTES,
+            "GGUF source read exceeds bounded I/O limit"
+        );
+        let offset = (start_expert as u64)
+            .checked_mul(slice_len as u64)
+            .context("expert offset overflow")?;
+        let end = offset
+            .checked_add(total_len as u64)
+            .context("GGUF read overflow")?;
+        anyhow::ensure!(
+            end <= info.byte_len()? as u64,
+            "GGUF read outside tensor span"
+        );
+        let start = self
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .and_then(|start| start.checked_add(offset))
+            .context("GGUF read offset overflow")?;
+        let reading = profile::read_detail(Detail::ExpertRead, total_len);
+        read_exact_vectored_at(&self.file, dsts, start)?;
+        profile::read_completed(&reading, total_len);
+        drop(reading);
+        Ok((info.shape[1..].to_vec(), info.dtype, slice_len))
     }
 }
 
@@ -2322,6 +2705,7 @@ pub(crate) mod fixtures {
             content,
             identity,
             verified_maya: true,
+            verified_split: None,
             verification: None,
             parts: Vec::new(),
             tensor_parts: HashMap::new(),
@@ -2348,6 +2732,7 @@ pub(crate) mod fixtures {
             content,
             identity,
             verified_maya: true,
+            verified_split: None,
             verification: Some(verification),
             parts: Vec::new(),
             tensor_parts: HashMap::new(),
@@ -2519,5 +2904,98 @@ pub(crate) mod fixtures {
             .set_len_sparse(data.checked_add(extent).unwrap_or(data))
             .unwrap();
         (file, data)
+    }
+
+    #[test]
+    fn deepseek4_single_file_coder_metadata_detected_by_is_coder() -> Result<()> {
+        let mut md = HashMap::new();
+        md.insert(
+            "deepseek41.ple.layers".to_owned(),
+            Value::Array(vec![Value::U32(1), Value::U32(14)]),
+        );
+        let shape = [2usize, 256, 256];
+        let (coder_file, _) = sparse(
+            &md,
+            &[(
+                "blk.0.ffn_gate_exps.weight",
+                &shape,
+                DeepSeek4DType::IQ1M.ggml_id(),
+                0,
+            )],
+        );
+        let coder_src = RawGgufSource::new(File::open(coder_file.path())?)?;
+        assert!(
+            coder_src.is_coder(),
+            "single-file GGUF with deepseek41.ple.layers must report is_coder() == true"
+        );
+        let slice = coder_src.read_expert_slice("blk.0.ffn_gate_exps.weight", 0, &Device::Cpu)?;
+        assert_eq!(slice.dtype(), DeepSeek4DType::IQ1M);
+
+        let (maya_file, _) = sparse(
+            &HashMap::new(),
+            &[(
+                "blk.0.ffn_gate_exps.weight",
+                &shape,
+                DeepSeek4DType::IQ1S.ggml_id(),
+                0,
+            )],
+        );
+        let maya_src = RawGgufSource::new(File::open(maya_file.path())?)?;
+        assert!(
+            !maya_src.is_coder(),
+            "GGUF without deepseek41.ple.layers must report is_coder() == false"
+        );
+        assert!(!maya_src.is_1214_q2ks());
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek4_1214_q2k_metadata_and_q8_hc_dequantize() -> Result<()> {
+        let mut md = HashMap::new();
+        md.insert(
+            "deepseek41.ple.layers".to_owned(),
+            Value::Array(vec![Value::U32(1), Value::U32(14)]),
+        );
+        md.insert("deepseek41.expert_count".to_owned(), Value::U32(384));
+        let shape = [2usize, 256, 256];
+        let (file, _) = sparse(
+            &md,
+            &[(
+                "blk.0.ffn_gate_exps.weight",
+                &shape,
+                DeepSeek4DType::Q2K.ggml_id(),
+                0,
+            )],
+        );
+        let src = RawGgufSource::new(File::open(file.path())?)?;
+        assert!(src.is_coder());
+        assert!(src.is_1214_q2ks());
+        let slice = src.read_expert_slice("blk.0.ffn_gate_exps.weight", 1, &Device::Cpu)?;
+        assert_eq!(slice.dtype(), DeepSeek4DType::Q2K);
+        assert_eq!(slice.shape(), &[256, 256]);
+        assert_eq!(slice.byte_len(), 256 * 84);
+
+        // Verify Q8_0 dequantization helper used by 1214 Hc::load.
+        let mut q8_bytes = Vec::with_capacity(68);
+        let scales = [f16::from_f32(0.25), f16::from_f32(-0.5)];
+        for (block_idx, scale) in scales.iter().enumerate() {
+            q8_bytes.extend_from_slice(&scale.to_le_bytes());
+            for i in 0..32i8 {
+                let q = if block_idx == 0 { i - 16 } else { 31 - i };
+                q8_bytes.push(q as u8);
+            }
+        }
+        let raw = RawTensor::new(
+            vec![2, 32],
+            DeepSeek4DType::Q8_0,
+            Tensor::from_vec(q8_bytes, 68, &Device::Cpu)?,
+        )?;
+        assert!(raw.to_dense(&Device::Cpu).is_err());
+        let decoded = raw.dequantize_q8_0_to_f32(&Device::Cpu)?.to_vec2::<f32>()?;
+        for (i, (&v0, &v1)) in decoded[0].iter().zip(&decoded[1]).enumerate().take(32) {
+            assert_eq!(v0, 0.25 * (i as i8 - 16) as f32);
+            assert_eq!(v1, -0.5 * (31 - i as i8) as f32);
+        }
+        Ok(())
     }
 }

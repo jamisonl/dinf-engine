@@ -456,6 +456,14 @@ impl IndexedMoeMatMul {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn accepts_metal_f16_input(&self, device: &candle_core::Device) -> bool {
+        match (&self.backend, device.as_metal_device()) {
+            (IndexedMoeBackend::Metal(metal), Ok(metal_dev)) => metal.accepts_f16_input(metal_dev),
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn forward_gate_up_silu_f16_with_metal_route_plan(
         &self,
         up: &Self,

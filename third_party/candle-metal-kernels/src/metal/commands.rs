@@ -23,32 +23,69 @@ static TIMING_INVALID_TIMESTAMP_BUFFERS: AtomicU64 = AtomicU64::new(0);
 static TIMING_GPU_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 
 static REGION_PROFILING_ENABLED: AtomicBool = AtomicBool::new(false);
-static PENDING_REGION_MARK: Mutex<Option<&'static str>> = Mutex::new(None);
 static REGION_TOTALS: Mutex<Option<HashMap<&'static str, (u64, u64)>>> = Mutex::new(None);
+
+thread_local! {
+    static PENDING_PIPELINE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_COMMIT_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CAPTURED_COMMIT_CB: std::cell::RefCell<Option<CommandBuffer>> =
+        const { std::cell::RefCell::new(None) };
+    static PENDING_REGION_MARK: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Request a non-blocking command buffer commit on the next `command_encoder()`
+/// call on this thread so queued GPU work starts executing while the host
+/// encodes subsequent work or waits on host I/O. The returned `CommandsGuard`
+/// always holds a fresh active compute encoder. Prefer
+/// [`Commands::commit_command_buffer`] when calling `Commands` directly.
+pub fn arm_command_buffer_commit() {
+    PENDING_PIPELINE_COMMIT.with(|flag| flag.set(true));
+}
+
+/// Request a non-blocking commit on the next `command_encoder()` call on this
+/// thread and capture a handle to the committed (or most recently committed)
+/// command buffer so the caller can wait specifically on that buffer without
+/// draining subsequent command buffers enqueued after it.
+pub fn arm_command_buffer_capture() {
+    PENDING_COMMIT_CAPTURE.with(|flag| flag.set(true));
+    CAPTURED_COMMIT_CB.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Take the command buffer handle captured by the preceding
+/// [`arm_command_buffer_capture`] + `command_encoder()` pair.
+pub fn take_captured_command_buffer() -> Option<CommandBuffer> {
+    CAPTURED_COMMIT_CB.with(|cell| cell.borrow_mut().take())
+}
+
+/// Wait for a specific committed [`CommandBuffer`] to complete and surface any
+/// GPU execution error, without draining newer command buffers queued behind it.
+pub fn wait_command_buffer(cb: &CommandBuffer) -> Result<(), MetalKernelError> {
+    Commands::ensure_completed(cb)
+}
 
 /// Enable or disable per-region GPU timestamp profiling on Metal.
 /// When disabled (the default), region marks are never queried.
 pub fn set_region_timing_enabled(enabled: bool) {
     REGION_PROFILING_ENABLED.store(enabled, Ordering::Relaxed);
     if !enabled {
-        if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
-            *pending = None;
-        }
+        PENDING_REGION_MARK.with(|cell| cell.set(None));
     }
 }
 
-/// Queue a region flush label for the next `command_encoder()` call.
+/// Queue a thread-local region flush label for the next `command_encoder()`
+/// call on this thread. The returned `CommandsGuard` always holds a fresh
+/// active compute encoder. Prefer [`Commands::flush_region`] when calling
+/// `Commands` directly.
 pub fn arm_region_flush(name: &'static str) {
-    if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
-        *pending = Some(name);
+    if REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
+        PENDING_REGION_MARK.with(|cell| cell.set(Some(name)));
     }
 }
 
 /// Clear accumulated per-region GPU timestamp totals.
 pub fn reset_region_timing() {
-    if let Ok(mut pending) = PENDING_REGION_MARK.lock() {
-        *pending = None;
-    }
+    PENDING_REGION_MARK.with(|cell| cell.set(None));
     if let Ok(mut totals) = REGION_TOTALS.lock() {
         if let Some(map) = totals.as_mut() {
             map.clear();
@@ -159,11 +196,19 @@ fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, 
 /// RAII guard for compute command encoder operations.
 pub struct CommandsGuard<'a> {
     guard: MutexGuard<'a, EntryState>,
+    compute_count: &'a AtomicUsize,
+    count_on_use: AtomicBool,
 }
 
 impl AsRef<ComputeCommandEncoder> for CommandsGuard<'_> {
     fn as_ref(&self) -> &ComputeCommandEncoder {
-        self.guard.current_encoder.as_ref().unwrap()
+        if self.count_on_use.swap(false, Ordering::AcqRel) {
+            self.compute_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.guard
+            .current_encoder
+            .as_ref()
+            .expect("CommandsGuard always holds an active ComputeCommandEncoder")
     }
 }
 
@@ -274,10 +319,7 @@ impl Commands {
             .ok()
             .and_then(|val| val.parse().ok());
 
-        if let Some(raw) = residency_set.raw() {
-            command_queue.addResidencySet(raw);
-            residency_set.enable_deferred_commit();
-        }
+        residency_set.attach_to_queue(&command_queue);
 
         let device = Device::new(command_queue.device());
         let cb = create_command_buffer(&command_queue)?;
@@ -309,26 +351,7 @@ impl Commands {
         }
     }
 
-    pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
-        let mut state_guard = self.state.lock().unwrap();
-        if REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
-            let pending_region = PENDING_REGION_MARK.lock().ok().and_then(|mut g| g.take());
-            if let Some(region) = pending_region {
-                if state_guard.current_encoder.is_some()
-                    || self.compute_count.load(Ordering::Acquire) > 0
-                {
-                    self.commit_swap_locked(&mut state_guard, 0, Some(region))?;
-                }
-                return Ok(CommandsGuard { guard: state_guard });
-            }
-        }
-        let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
-        let flush = count >= self.buffer_limit(state_guard.buffers_since_wait);
-
-        if flush {
-            self.commit_swap_locked(&mut state_guard, 1, None)?;
-        }
-
+    fn ensure_compute_encoder_locked(&self, state_guard: &mut EntryState) {
         if state_guard.current_encoder.is_none() {
             let fence = Arc::new(Fence::new(&self.device));
             let enc = state_guard.current.compute_command_encoder(&fence);
@@ -348,8 +371,81 @@ impl Commands {
             }
             state_guard.current_encoder = Some(enc);
         }
+    }
 
-        Ok(CommandsGuard { guard: state_guard })
+    /// Commit the current command buffer without blocking, tagging it with
+    /// `region` when region profiling is enabled. No-op when region profiling
+    /// is disabled or no work has been encoded since the last commit.
+    pub fn flush_region(&self, region: &'static str) -> Result<(), MetalKernelError> {
+        if !REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut state_guard = self.state.lock()?;
+        if self.compute_count.load(Ordering::Acquire) > 0 {
+            self.commit_swap_locked(&mut state_guard, 0, Some(region))?;
+        }
+        Ok(())
+    }
+
+    /// Commit the current command buffer without blocking so queued GPU work
+    /// starts executing immediately while the host encodes subsequent work or
+    /// waits on host I/O. No-op when no work has been encoded since the last
+    /// commit.
+    pub fn commit_command_buffer(&self) -> Result<(), MetalKernelError> {
+        let mut state_guard = self.state.lock()?;
+        if self.compute_count.load(Ordering::Acquire) > 0 {
+            self.commit_swap_locked(&mut state_guard, 0, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
+        let mut state_guard = self.state.lock()?;
+        // Unconditionally drain thread-local flags so toggling region
+        // profiling concurrently can never leak an armed commit into a later
+        // unrelated encoder acquisition.
+        let pending_region = PENDING_REGION_MARK.with(|cell| cell.take());
+        let pending_commit = PENDING_PIPELINE_COMMIT.with(|flag| flag.replace(false));
+        let pending_capture = PENDING_COMMIT_CAPTURE.with(|flag| flag.replace(false));
+        let region = if REGION_PROFILING_ENABLED.load(Ordering::Relaxed) {
+            pending_region
+        } else {
+            None
+        };
+        if region.is_some() || pending_commit || pending_capture {
+            if self.compute_count.load(Ordering::Acquire) > 0 {
+                self.commit_swap_locked(&mut state_guard, 0, region)?;
+            }
+            if pending_capture {
+                let latest = state_guard.in_flight.last().map(|(_, cb)| cb.clone());
+                CAPTURED_COMMIT_CB.with(|cell| *cell.borrow_mut() = latest);
+            }
+            // Always populate `current_encoder` so `CommandsGuard::as_ref()`
+            // can never panic. Defer incrementing `compute_count` until the
+            // caller actually accesses the encoder via `as_ref()`, keeping
+            // `let _ = metal.command_encoder()` flushes zero-work while still
+            // letting callers that encode on the returned guard flush cleanly.
+            self.ensure_compute_encoder_locked(&mut state_guard);
+            return Ok(CommandsGuard {
+                guard: state_guard,
+                compute_count: &self.compute_count,
+                count_on_use: AtomicBool::new(true),
+            });
+        }
+        let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
+        let flush = count >= self.buffer_limit(state_guard.buffers_since_wait);
+
+        if flush {
+            self.commit_swap_locked(&mut state_guard, 1, None)?;
+        }
+
+        self.ensure_compute_encoder_locked(&mut state_guard);
+
+        Ok(CommandsGuard {
+            guard: state_guard,
+            compute_count: &self.compute_count,
+            count_on_use: AtomicBool::new(false),
+        })
     }
 
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>, MetalKernelError> {
@@ -580,6 +676,11 @@ impl Commands {
 impl Drop for Commands {
     fn drop(&mut self) {
         let _ = self.flush();
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(enc) = state.current_encoder.take() {
+                self.end_encoding(enc);
+            }
+        }
     }
 }
 
@@ -836,5 +937,167 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    static REGION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RegionTimingResetGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl RegionTimingResetGuard {
+        fn acquire() -> Self {
+            let lock = REGION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            set_region_timing_enabled(false);
+            reset_region_timing();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for RegionTimingResetGuard {
+        fn drop(&mut self) {
+            set_region_timing_enabled(false);
+            reset_region_timing();
+        }
+    }
+
+    #[test]
+    fn armed_commit_and_region_flush_return_valid_active_encoder_guard(
+    ) -> Result<(), MetalKernelError> {
+        let Some(device) = Device::system_default() else {
+            assert!(
+                std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none(),
+                "Metal device required"
+            );
+            return Ok(());
+        };
+        let _reset = RegionTimingResetGuard::acquire();
+        let residency = ResidencySet::new(&device);
+        let commands = Commands::new(device.new_command_queue()?, &residency)?;
+
+        // 1. Arming commit when no prior work exists still returns a valid active encoder.
+        arm_command_buffer_commit();
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("armed-on-empty");
+            assert_eq!(commands.compute_count.load(Ordering::Acquire), 1);
+        }
+        // Prior work is present (`compute_count == 1`), so arming commit commits it
+        // and still returns a valid active encoder guard.
+        arm_command_buffer_commit();
+        {
+            let guard = commands.command_encoder()?;
+            // Dropping without using `as_ref()` leaves `compute_count == 0`.
+            drop(guard);
+            assert_eq!(commands.compute_count.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(commands.state.lock().unwrap().in_flight.len(), 1);
+
+        // Explicit `commit_command_buffer` is a no-op when `compute_count == 0`,
+        // and commits once real work is encoded.
+        commands.commit_command_buffer()?;
+        assert_eq!(commands.state.lock().unwrap().in_flight.len(), 1);
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("explicit-commit-work");
+        }
+        commands.commit_command_buffer()?;
+        assert_eq!(commands.state.lock().unwrap().in_flight.len(), 2);
+
+        // Explicit `flush_region` and armed `arm_region_flush` both tag and commit
+        // prior work while never returning a None-encoder guard.
+        set_region_timing_enabled(true);
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("region-a-work");
+        }
+        commands.flush_region("region_a")?;
+        assert_eq!(
+            commands.state.lock().unwrap().in_flight.last().unwrap().0,
+            Some("region_a")
+        );
+
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("region-b-work");
+        }
+        arm_region_flush("region_b");
+        arm_command_buffer_commit();
+        {
+            let guard = commands.command_encoder()?;
+            // Calling `as_ref()` / `set_label()` must never panic and marks the new
+            // buffer as used.
+            guard.set_label("after-region-b");
+            assert_eq!(commands.compute_count.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(
+            commands.state.lock().unwrap().in_flight.last().unwrap().0,
+            Some("region_b")
+        );
+        // The concurrently armed `PENDING_PIPELINE_COMMIT` was drained together with
+        // `region_b` so the next `command_encoder()` call does NOT spuriously commit.
+        let in_flight_before = commands.state.lock().unwrap().in_flight.len();
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("no-leaked-commit");
+        }
+        assert_eq!(
+            commands.state.lock().unwrap().in_flight.len(),
+            in_flight_before
+        );
+
+        commands.flush_and_wait_current()?;
+        Ok(())
+    }
+
+    #[test]
+    fn region_flush_is_thread_local_and_never_stolen_by_concurrent_thread(
+    ) -> Result<(), MetalKernelError> {
+        let Some(device) = Device::system_default() else {
+            assert!(
+                std::env::var_os("DINF_REQUIRE_METAL_TESTS").is_none(),
+                "Metal device required"
+            );
+            return Ok(());
+        };
+        let _reset = RegionTimingResetGuard::acquire();
+        set_region_timing_enabled(true);
+        let residency = ResidencySet::new(&device);
+        let commands = Commands::new(device.new_command_queue()?, &residency)?;
+
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("before-armed-region");
+        }
+        arm_region_flush("thread_a_region");
+
+        // Another thread acquiring an encoder before Thread A flushes must NOT steal
+        // Thread A's region mark and must receive a valid active encoder guard.
+        std::thread::scope(|scope| -> Result<(), MetalKernelError> {
+            let handle = scope.spawn(|| -> Result<(), MetalKernelError> {
+                let guard = commands.command_encoder()?;
+                guard.set_label("thread-b-encoder");
+                Ok(())
+            });
+            handle.join().unwrap()?;
+            Ok(())
+        })?;
+        assert!(
+            commands.state.lock().unwrap().in_flight.is_empty(),
+            "other thread must not steal Thread A's pending region mark"
+        );
+
+        {
+            let guard = commands.command_encoder()?;
+            guard.set_label("after-thread-a-region");
+        }
+        assert_eq!(
+            commands.state.lock().unwrap().in_flight.last().unwrap().0,
+            Some("thread_a_region")
+        );
+        commands.flush_and_wait_current()?;
+        Ok(())
     }
 }

@@ -61,9 +61,21 @@ impl Prefix<'_> {
                 )
             })
     }
+    #[cfg(test)]
     pub(crate) fn gather(&self, ids: &Tensor, width: usize) -> Result<Tensor> {
         let chunks = self.chunks().collect::<candle_core::Result<Vec<_>>>()?;
         Ok(super::ops::gather(ids, &chunks, width, self.len)?)
+    }
+    pub(crate) fn gather_with_raw(
+        &self,
+        raw: &Tensor,
+        ids: &Tensor,
+        width: usize,
+    ) -> Result<Tensor> {
+        let chunks = self.chunks().collect::<candle_core::Result<Vec<_>>>()?;
+        Ok(super::ops::gather_with_raw(
+            raw, ids, &chunks, width, self.len,
+        )?)
     }
 }
 
@@ -328,6 +340,43 @@ impl Rows {
         self.len = end;
         Ok(())
     }
+
+    /// O(1) prefix rollback for speculative verification. Sealed earlier pages
+    /// keep their identity; only the final partial chunk is narrowed if needed.
+    pub(crate) fn truncate(&mut self, new_len: usize) -> Result<()> {
+        ensure!(new_len <= self.len, "Maya cache truncate exceeds length");
+        if new_len == self.len {
+            return Ok(());
+        }
+        if new_len == 0 {
+            self.chunks.clear();
+            self.len = 0;
+            return Ok(());
+        }
+        let full_chunks = new_len / self.page_rows;
+        let rem = new_len % self.page_rows;
+        let keep_chunks = full_chunks + usize::from(rem > 0);
+        self.chunks.truncate(keep_chunks);
+        if rem > 0 {
+            let last = self.chunks.last_mut().expect("nonempty truncated chunk");
+            if last.dim(0)? > rem {
+                *last = retain_cached(last.narrow(0, 0, rem)?.contiguous()?)?;
+            }
+        }
+        self.len = new_len;
+        Ok(())
+    }
+}
+
+/// Tentative rollback state retained only between a speculative verification
+/// forward pass and its matching commit (or checkpoint abort).
+#[derive(Clone)]
+pub(crate) struct SpeculativeRollback {
+    pub(crate) start_pos: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) pre_raw: [Option<Tensor>; 40],
+    pub(crate) step_pending: [Vec<Option<(Tensor, Tensor)>>; 3],
+    pub(crate) step_histories: Vec<History>,
 }
 
 #[derive(Clone)]
@@ -354,6 +403,7 @@ pub struct DeepSeek41Cache {
     pub(crate) compressed: [Compressed; 4],
     pub(crate) history: History,
     pub(crate) position: usize,
+    pub(crate) speculative_rollback: Option<Box<SpeculativeRollback>>,
 }
 
 impl Default for DeepSeek41Cache {
@@ -363,11 +413,268 @@ impl Default for DeepSeek41Cache {
             compressed: std::array::from_fn(|_| Compressed::default()),
             history: History::default(),
             position: 0,
+            speculative_rollback: None,
         }
     }
 }
 
+/// Exported tensors of a validated `DeepSeek41Cache` for disk persistence.
+pub(crate) struct DeepSeek41ExportedCache {
+    pub(crate) position: usize,
+    pub(crate) raw: Vec<Tensor>,
+    pub(crate) compressed_rows: [(Tensor, Tensor); 4],
+    pub(crate) pending: [Option<(Tensor, Tensor)>; 3],
+    pub(crate) history_tail: [i32; 3],
+}
+
 impl DeepSeek41Cache {
+    /// Export every tensor of a validated non-empty cache in canonical shapes:
+    /// - `raw`: 40 tensors `[position.min(128), 512]` F32
+    /// - `compressed_rows`: 4 `(kv, index)` pairs shaped `[1, 1, position/ratio, width]` F32
+    /// - `pending`: 3 optional `(kv [1, 512], gate [1, 512])` pairs for odd positions
+    /// - `history_tail`: 3-element Engram compressed token history
+    pub(crate) fn export_tensors(&self) -> Result<DeepSeek41ExportedCache> {
+        ensure!(self.position > 0, "cannot export empty DeepSeek41 cache");
+        self.validate_frontier()?;
+        let mut raw = Vec::with_capacity(40);
+        for (layer, slot) in self.raw.iter().enumerate() {
+            let tensor = slot
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Maya raw cache for layer {layer}"))?;
+            raw.push(tensor.clone());
+        }
+        let flatten_rows = |rows: &Rows, width: usize| -> Result<Tensor> {
+            if rows.len == 0 {
+                return Ok(Tensor::zeros(
+                    (1, 1, 0, width),
+                    DType::F32,
+                    &candle_core::Device::Cpu,
+                )?);
+            }
+            let flat = if rows.chunks.len() == 1 {
+                rows.chunks[0].clone()
+            } else {
+                let refs: Vec<&Tensor> = rows.chunks.iter().collect();
+                Tensor::cat(&refs, 0)?
+            };
+            Ok(flat.reshape((1, 1, rows.len, width))?)
+        };
+        let compressed_rows = [
+            (
+                flatten_rows(&self.compressed[0].kv, 512)?,
+                flatten_rows(&self.compressed[0].index, 128)?,
+            ),
+            (
+                flatten_rows(&self.compressed[1].kv, 512)?,
+                flatten_rows(&self.compressed[1].index, 128)?,
+            ),
+            (
+                flatten_rows(&self.compressed[2].kv, 512)?,
+                flatten_rows(&self.compressed[2].index, 128)?,
+            ),
+            (
+                flatten_rows(&self.compressed[3].kv, 512)?,
+                flatten_rows(&self.compressed[3].index, 128)?,
+            ),
+        ];
+        let pending = [
+            self.compressed[0].pending.clone(),
+            self.compressed[1].pending.clone(),
+            self.compressed[2].pending.clone(),
+        ];
+        Ok(DeepSeek41ExportedCache {
+            position: self.position,
+            raw,
+            compressed_rows,
+            pending,
+            history_tail: self.history.compressed_tail(),
+        })
+    }
+
+    /// Reconstruct a validated `DeepSeek41Cache` from disk-restored tensors,
+    /// splitting compressed rows back into exact immutable pages with private
+    /// persistent backing.
+    pub(crate) fn import_tensors(
+        position: usize,
+        raw: Vec<Tensor>,
+        compressed_rows: [(Tensor, Tensor); 4],
+        pending: [Option<(Tensor, Tensor)>; 3],
+        history_tail: [i32; 3],
+    ) -> Result<Self> {
+        ensure!(
+            position > 0 && position <= 1_048_576,
+            "invalid restored Maya cache position {position}"
+        );
+        ensure!(
+            raw.len() == 40,
+            "expected 40 Maya raw windows, got {}",
+            raw.len()
+        );
+        let history = History::from_compressed(history_tail)?;
+        let expected_raw_rows = position.min(128);
+        let mut restored_raw: [Option<Tensor>; 40] = std::array::from_fn(|_| None);
+        for (dst, tensor) in restored_raw.iter_mut().zip(raw) {
+            ensure!(
+                tensor.dtype() == DType::F32 && tensor.dims() == [expected_raw_rows, 512],
+                "invalid restored Maya raw window shape {:?} {:?}",
+                tensor.dims(),
+                tensor.dtype()
+            );
+            *dst = Some(super::super::copy_persistent_tensor(&tensor)?);
+        }
+        let restore_rows = |tensor: Tensor,
+                            expected_len: usize,
+                            width: usize,
+                            page_rows: usize|
+         -> Result<Rows> {
+            ensure!(
+                tensor.dtype() == DType::F32 && tensor.dims() == [1, 1, expected_len, width],
+                "invalid restored Maya compressed rows shape {:?} {:?} (expected [1, 1, {expected_len}, {width}])",
+                tensor.dims(),
+                tensor.dtype()
+            );
+            let mut out = Rows::with_page_rows(page_rows);
+            if expected_len == 0 {
+                return Ok(out);
+            }
+            let flat = tensor.reshape((expected_len, width))?;
+            let mut offset = 0usize;
+            while offset < expected_len {
+                let take = (expected_len - offset).min(page_rows);
+                let chunk = super::super::copy_persistent_tensor(&flat.narrow(0, offset, take)?)?;
+                out.chunks.push(chunk);
+                offset += take;
+            }
+            out.len = expected_len;
+            Ok(out)
+        };
+        let mut pending_iter = pending.into_iter();
+        let mut restored_compressed: Vec<Compressed> = Vec::with_capacity(4);
+        for (owner, (kv_t, idx_t)) in compressed_rows.into_iter().enumerate() {
+            let ratio = if owner == 3 { 1 } else { 2 };
+            let expected_len = position / ratio;
+            let kv = restore_rows(kv_t, expected_len, 512, CHUNK_ROWS)?;
+            let index = restore_rows(idx_t, expected_len, 128, INDEX_PAGE_ROWS)?;
+            let owner_pending = if owner < 3 {
+                match pending_iter.next().flatten() {
+                    Some((pkv, pgate)) => {
+                        ensure!(
+                            position % 2 == 1
+                                && pkv.dtype() == DType::F32
+                                && pkv.dims() == [1, 512]
+                                && pgate.dtype() == DType::F32
+                                && pgate.dims() == [1, 512],
+                            "invalid restored Maya pending pair for owner {owner}"
+                        );
+                        Some((
+                            super::super::copy_persistent_tensor(&pkv)?,
+                            super::super::copy_persistent_tensor(&pgate)?,
+                        ))
+                    }
+                    None => {
+                        ensure!(
+                            position.is_multiple_of(2),
+                            "missing restored Maya pending pair for odd position {position}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            restored_compressed.push(Compressed {
+                kv,
+                index,
+                pending: owner_pending,
+            });
+        }
+        let compressed: [Compressed; 4] = restored_compressed
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Maya compressed owner count mismatch"))?;
+        let cache = Self {
+            raw: restored_raw,
+            compressed,
+            history,
+            position,
+            speculative_rollback: None,
+        };
+        cache.validate_frontier()?;
+        Ok(cache)
+    }
+
+    /// Commit an accepted prefix `0..=committed_row` of a tentative
+    /// speculative verification block and discard the remaining `discarded_rows`
+    /// without re-running the target model.
+    pub(crate) fn commit_speculative(
+        &mut self,
+        committed_row: usize,
+        discarded_rows: usize,
+    ) -> Result<()> {
+        let rollback = self.speculative_rollback.take().ok_or_else(|| {
+            anyhow::anyhow!("V4.1 speculative commit is unsupported without rollback state")
+        })?;
+        let replay_len = committed_row
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Maya speculative commit length overflow"))?;
+        ensure!(
+            replay_len.checked_add(discarded_rows) == Some(rollback.total_rows)
+                && rollback.total_rows >= 2
+                && rollback.total_rows <= 128
+                && self.position == rollback.start_pos + rollback.total_rows
+                && rollback.step_histories.len() == rollback.total_rows
+                && rollback
+                    .step_pending
+                    .iter()
+                    .all(|steps| steps.len() == rollback.total_rows),
+            "Maya speculative rollback metadata mismatch"
+        );
+        if discarded_rows == 0 {
+            self.validate_frontier()?;
+            return Ok(());
+        }
+        let end_pos = rollback.start_pos + replay_len;
+        for l in 0..40 {
+            let post = self.raw[l].as_ref().ok_or_else(|| {
+                anyhow::anyhow!("missing Maya post-verify raw cache for layer {l}")
+            })?;
+            let post_len = post.dim(0)?;
+            ensure!(
+                post_len >= rollback.total_rows,
+                "Maya post-verify raw window shorter than verified block"
+            );
+            let new_rows = post.narrow(0, post_len - rollback.total_rows, replay_len)?;
+            let next_raw = match &rollback.pre_raw[l] {
+                Some(pre) => {
+                    let pre_len = pre.dim(0)?;
+                    let keep_old = 128usize.saturating_sub(replay_len).min(pre_len);
+                    if keep_old == 0 {
+                        retain_cached(new_rows.contiguous()?)?
+                    } else {
+                        let old_tail = pre.narrow(0, pre_len - keep_old, keep_old)?;
+                        retain_cached(Tensor::cat(&[&old_tail, &new_rows], 0)?)?
+                    }
+                }
+                None => retain_cached(new_rows.contiguous()?)?,
+            };
+            self.raw[l] = Some(next_raw);
+        }
+        for owner in 0..4 {
+            let ratio = if owner == 3 { 1 } else { 2 };
+            let target_rows = end_pos / ratio;
+            self.compressed[owner].kv.truncate(target_rows)?;
+            self.compressed[owner].index.truncate(target_rows)?;
+            self.compressed[owner].pending = if owner < 3 {
+                rollback.step_pending[owner][committed_row].clone()
+            } else {
+                None
+            };
+        }
+        self.history = rollback.step_histories[committed_row].clone();
+        self.position = end_pos;
+        self.validate_frontier()?;
+        Ok(())
+    }
+
     /// Absolute next-token position, unaffected by the bounded raw windows.
     pub fn position(&self) -> usize {
         self.position
@@ -441,6 +748,19 @@ impl DeepSeek41Cache {
                 Tensor::cat(&[&retained, &row], 0)?
             }
         };
+        self.raw[layer] = Some(retain_cached(next)?);
+        Ok(self.raw[layer].as_ref().unwrap())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn append_raw_rope_qdq(
+        &mut self,
+        layer: usize,
+        kv: &Tensor,
+        rope: &super::math::Rope,
+        position: u32,
+    ) -> Result<&Tensor> {
+        let next = super::math::append_raw_rope_qdq(self.raw[layer].as_ref(), kv, rope, position)?;
         self.raw[layer] = Some(retain_cached(next)?);
         Ok(self.raw[layer].as_ref().unwrap())
     }

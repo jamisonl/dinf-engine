@@ -26,6 +26,23 @@ pub(crate) fn dense(w: &Weights, name: &str, d: &Device) -> Result<Tensor> {
     Ok(dense)
 }
 
+/// Decode a small hyper-connection projection (`[24, 20480]`) to dense F32 on
+/// `d`. Official `ggml-org` 1214 `Q2_K_S` quantizes `hc_*_fn.weight` as `Q8_0`
+/// (~1.97 MiB dense F32 each); Maya uses `F16` and Coder uses `F32`.
+pub(crate) fn dense_hc(w: &Weights, name: &str, d: &Device) -> Result<Tensor> {
+    let raw = raw(w, name)?;
+    let dense = if raw.dtype() == T::Q8_0 {
+        raw.dequantize_q8_0_to_f32(&Device::Cpu)?.to_device(d)?
+    } else {
+        raw.to_dense(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .to_device(d)?
+    };
+    #[cfg(all(test, target_os = "macos"))]
+    crate::deepseek4_gguf::observe_maya_dense_copy(raw, &dense)?;
+    Ok(dense)
+}
+
 pub(crate) fn linear(w: &Weights, name: &str, d: &Device) -> Result<DeepSeek4QMatMul> {
     DeepSeek4QMatMul::new_v41_on_device(Arc::clone(raw(w, name)?), d)
 }
@@ -164,7 +181,17 @@ fn coder_engram_layout(c: &RawGgufContent) -> Result<engram::Layout> {
 /// resident weight. Unknown tensors are rejected rather than eagerly loaded.
 pub(crate) fn validate_source(c: &RawGgufContent) -> Result<()> {
     let coder = c.metadata.contains_key("deepseek41.ple.layers");
-    let experts = if coder { 192 } else { 384 };
+    let experts = if coder {
+        let count = usize::try_from(integer(value(c, "expert_count")?)?)?;
+        ensure!(
+            matches!(count, 192 | 384),
+            "unsupported PLE DeepSeek V4.1 expert_count {count}"
+        );
+        count
+    } else {
+        384
+    };
+    let flash_1214 = coder && experts == 384;
     let mut expected = HashMap::<String, (T, Vec<usize>)>::new();
     let mut add = |name: String, dtype: T, shape: &[usize]| {
         expected.insert(name, (dtype, shape.to_vec()));
@@ -263,6 +290,20 @@ pub(crate) fn validate_source(c: &RawGgufContent) -> Result<()> {
             .with_context(|| format!("missing Maya tensor {name}"))?;
         let valid_dtype = if !coder {
             info.dtype == *dtype
+        } else if flash_1214 {
+            if name.ends_with("_exps.weight") {
+                info.dtype == T::Q2K
+            } else if name.contains("hc_") && name.ends_with("_fn.weight") {
+                info.dtype == T::Q8_0
+            } else if name.ends_with("ffn_gate_inp.weight") {
+                info.dtype == T::F32
+            } else if *dtype == T::Q8_0 || *dtype == T::F16 {
+                info.dtype == T::Q8_0
+            } else {
+                info.dtype == *dtype
+            }
+        } else if name == "token_embd.weight" {
+            matches!(info.dtype, T::Q8_0 | T::Q5K)
         } else if name.ends_with("_exps.weight") {
             matches!(info.dtype, T::IQ1M | T::IQ2XXS | T::IQ2XS)
         } else if name.contains("hc_") && name.ends_with("_fn.weight") {

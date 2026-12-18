@@ -132,7 +132,8 @@ kernel void norm_scale_native(
     device T* output [[buffer(2)]], constant uint& width [[buffer(3)]], constant float& eps [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
-    const uint start = row * width, base = tid * 4;
+    const ulong start = ulong(row) * ulong(width);
+    const uint base = tid * 4;
     const int count = min(4, max(0, int(width) - int(base)));
     float values[4];
     float sum = 0.0f;

@@ -2371,7 +2371,11 @@ kernel void dinf_qwen4_softmax_topk_256_u32_f32(
     threadgroup float tg_v[16];
 
     const ulong row_off = ulong(tok) * ulong(num_experts);
-    float v = (tid < num_experts) ? logits[row_off + tid] : -INFINITY;
+    float v = -INFINITY;
+    if (tid < num_experts) {
+        const float raw_v = logits[row_off + tid];
+        v = isnan(raw_v) ? -1.0e38f : clamp(raw_v, -1.0e38f, 1.0e38f);
+    }
 
     for (uint k = 0u; k < top_k; ++k) {
         const uint buf = k & 1u;
@@ -2402,7 +2406,7 @@ kernel void dinf_qwen4_softmax_topk_256_u32_f32(
             }
         }
         if (tid == 0u) {
-            tg_ids[k] = gi;
+            tg_ids[k] = min(gi, num_experts - 1u);
             tg_v[k] = gv;
         }
         if (tid == gi) {
@@ -2411,6 +2415,7 @@ kernel void dinf_qwen4_softmax_topk_256_u32_f32(
     }
 
     if (simd_id == 0u) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         const float g_max = tg_v[0];
         const float w_k = (simd_lane < top_k) ? exp(tg_v[simd_lane] - g_max) : 0.0f;
         const float denom = max(simd_sum(w_k), 1.0e-20f);
@@ -2439,7 +2444,8 @@ kernel void dinf_qwen4_softmax_topk_u32_f32(
     for (uint i = 0; i < 9u; ++i) {
         const uint idx = lane + i * 32u;
         if (idx < num_experts) {
-            const float v = logits[row_off + idx];
+            const float raw_v = logits[row_off + idx];
+            const float v = isnan(raw_v) ? -1.0e38f : clamp(raw_v, -1.0e38f, 1.0e38f);
             vals[i] = v;
             local_max = max(local_max, v);
         } else {
@@ -2459,11 +2465,13 @@ kernel void dinf_qwen4_softmax_topk_u32_f32(
             vals[i] = -1.0f;
         }
     }
-    const float inv_sum = 1.0f / simd_sum(local_sum);
+    const float total_sum = simd_sum(local_sum);
+    const float inv_sum = (total_sum > 0.0f && isfinite(total_sum)) ? (1.0f / total_sum) : 0.0f;
     #pragma unroll
     for (uint i = 0; i < 9u; ++i) {
         if (lane + i * 32u < num_experts) {
-            vals[i] *= inv_sum;
+            const float p = vals[i] * inv_sum;
+            vals[i] = isfinite(p) ? p : 0.0f;
         }
     }
 
@@ -2490,6 +2498,10 @@ kernel void dinf_qwen4_softmax_topk_u32_f32(
                 best_v = ov;
                 best_idx = oi;
             }
+        }
+        if (best_idx >= num_experts) {
+            best_idx = min(k, num_experts - 1u);
+            best_v = 0.0f;
         }
         #pragma unroll
         for (uint i = 0; i < 9u; ++i) {
@@ -6767,9 +6779,12 @@ fn metal_library(device: &MetalDevice) -> Result<candle_metal_kernels::metal::Li
     if let Some(lib) = guard.get(&device.id()) {
         return Ok(lib.clone());
     }
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
     let lib = device
         .metal_device()
-        .new_library_with_source(QWEN4_MSL, None)
+        .new_library_with_source(QWEN4_MSL, Some(&options))
         .map_err(candle_core::Error::wrap)?;
     guard.insert(device.id(), lib.clone());
     Ok(lib)

@@ -12,8 +12,7 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::{Buffer, ComputePipeline};
 use objc2_metal::{
-    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
-    MTLResource, MTLSize,
+    MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLResource, MTLSize,
 };
 
 pub(super) const THREADGROUP_SCRATCH_BYTES: usize = 8192;
@@ -105,7 +104,6 @@ fn supported_pipeline(device: &candle_core::MetalDevice) -> Option<ComputePipeli
                 return None;
             }
             let options = MTLCompileOptions::new();
-            options.setLanguageVersion(MTLLanguageVersion::Version4_0);
             // This legacy setter selects both safe arithmetic and precise functions.
             // Their separate setters require macOS 15; older systems must reach
             // the compile rejection/fallback without sending a missing selector.

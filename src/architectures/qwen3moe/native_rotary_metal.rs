@@ -214,7 +214,9 @@ mod bf16_guard_tests {
     #[test]
     fn actual_stored_weights_admit_only_metal_bf16() -> Result<()> {
         let cpu = Device::Cpu;
-        let metal = Device::new_metal(0)?;
+        let Some(metal) = crate::test_metal_device() else {
+            return Ok(());
+        };
         let input = Tensor::zeros((4, 256), DType::F32, &cpu)?;
         let bf16_cpu = QTensor::quantize(&input, GgmlDType::BF16)?;
         let bf16_metal = QTensor::quantize_onto(&input, GgmlDType::BF16, &metal)?;

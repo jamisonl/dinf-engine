@@ -2284,11 +2284,11 @@ fn parse_coder_metadata(md: &HashMap<String, gguf_file::Value>) -> Result<GgufMe
     canonical.insert("deepseek41.feed_forward_length".into(), Value::U32(2304));
     let parsed = parse_canonical_metadata(&canonical)?;
     anyhow::ensure!(
-        parsed.expert_count == 192
+        matches!(parsed.expert_count, 192 | 384)
             && parsed.expert_used_count == 6
             && parsed.expert_ffn_dim == 2304
             && parsed.context_length == 1048576,
-        "unsupported Coder expert/context geometry"
+        "unsupported PLE DeepSeek V4.1 expert/context geometry"
     );
     for (key, expected) in [
         ("attention.kv_source_layers", vec![2, 8, 14, 20]),
@@ -2738,7 +2738,9 @@ pub fn load_stage_tensors(
         );
         anyhow::ensure!(
             shard_paths.len() == 1
-                || (shard_paths.len() == 6 && crate::gsq_coder::is_entry(&shard_paths[0])),
+                || (shard_paths.len() == 6
+                    && (crate::gsq_coder::is_entry(&shard_paths[0])
+                        || crate::deepseek41_1214::is_entry(&shard_paths[0]))),
             "DeepSeek V4.1 split GGUF is unsupported"
         );
         return load_stage_tensors_deepseek41(&shard_paths[0], range, device);
@@ -2991,7 +2993,10 @@ impl StageTensorLoader {
 fn validate_deepseek41_tensors(content: &RawGgufContent, metadata: &GgufMetadata) -> Result<()> {
     use deepseek4_gguf::DeepSeek4DType as T;
     if content.metadata.contains_key("deepseek41.ple.layers") {
-        anyhow::ensure!(metadata.expert_count == 192, "Coder expert count mismatch");
+        anyhow::ensure!(
+            matches!(metadata.expert_count, 192 | 384),
+            "PLE DeepSeek V4.1 expert count mismatch"
+        );
         return crate::architectures::deepseek41::DeepSeek41Stage::validate_source(content);
     }
     anyhow::ensure!(
@@ -3058,6 +3063,8 @@ pub enum ExpectedNativeIdentity {
     Maya,
     /// The pinned six-part DeepSeek V4.1 GSQ-RCO Coder model.
     GsqRcoCoder,
+    /// The pinned six-part official DeepSeek V4.1 Flash 1214 Q2_K_S model.
+    Flash1214Q2ks,
 }
 
 /// A verified native GGUF source. The integrity check and the parsed
@@ -3075,6 +3082,7 @@ impl PreparedNativeSource {
         let source = match expected {
             ExpectedNativeIdentity::Maya => RawGgufSource::open_maya(path)?,
             ExpectedNativeIdentity::GsqRcoCoder => RawGgufSource::open_coder(path)?,
+            ExpectedNativeIdentity::Flash1214Q2ks => RawGgufSource::open_1214_q2ks(path)?,
         };
         Self::from_source(Arc::new(source))
     }
@@ -3136,6 +3144,59 @@ impl PreparedNativeSource {
     ) -> Result<StageTensors> {
         load_stage_tensors_from_maya_source(Arc::clone(&self.source), range, device)
     }
+
+    /// Canonical 16-hex-character disk KV cache fingerprint derived from the
+    /// retained, verified native descriptor(s). Never reopens the launch path.
+    pub fn disk_fingerprint(&self) -> Result<String> {
+        self.source.require_verified_native()?;
+        raw_source_disk_fingerprint(&self.source)
+            .context("failed to compute disk KV fingerprint for verified native source")
+    }
+}
+
+pub(crate) fn raw_source_disk_fingerprint(source: &RawGgufSource) -> Option<String> {
+    if source.is_1214_q2ks() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut hasher = Sha256::new();
+        hasher.update(b"dinf-native-1214-q2ks-v1");
+        hasher.update(crate::deepseek41_1214::MODEL_ID.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(crate::deepseek41_1214::REVISION.as_bytes());
+        hasher.update((crate::deepseek41_1214::PARTS.len() as u64).to_le_bytes());
+        for &(expected_bytes, digest) in &crate::deepseek41_1214::PARTS {
+            hasher.update(expected_bytes.to_le_bytes());
+            hasher.update(digest.as_bytes());
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut hex = String::with_capacity(16);
+        for byte in &digest[..8] {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Some(hex)
+    } else if source.is_coder() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut hasher = Sha256::new();
+        hasher.update(b"dinf-native-coder-v1");
+        hasher.update(crate::gsq_coder::MODEL_ID.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(crate::gsq_coder::REVISION.as_bytes());
+        hasher.update((crate::gsq_coder::PARTS.len() as u64).to_le_bytes());
+        for &(expected_bytes, digest) in &crate::gsq_coder::PARTS {
+            hasher.update(expected_bytes.to_le_bytes());
+            hasher.update(digest.as_bytes());
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut hex = String::with_capacity(16);
+        for byte in &digest[..8] {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Some(hex)
+    } else {
+        let mut file = source.clone_file().ok()?;
+        crate::disk_kv_cache::file_handle_fingerprint(&mut file)
+    }
 }
 
 fn load_stage_tensors_deepseek41(
@@ -3147,15 +3208,13 @@ fn load_stage_tensors_deepseek41(
         device.is_metal(),
         "DeepSeek V4.1 native loading currently requires Metal"
     );
-    let source = Arc::new(
-        if path.file_name().and_then(|s| s.to_str())
-            == Some(format!("{}-00001-of-00006.gguf", crate::gsq_coder::PREFIX).as_str())
-        {
-            RawGgufSource::open_coder(path)?
-        } else {
-            RawGgufSource::open_maya(path)?
-        },
-    );
+    let source = Arc::new(if crate::deepseek41_1214::is_entry(path) {
+        RawGgufSource::open_1214_q2ks(path)?
+    } else if crate::gsq_coder::is_entry(path) {
+        RawGgufSource::open_coder(path)?
+    } else {
+        RawGgufSource::open_maya(path)?
+    });
     load_stage_tensors_from_maya_source(source, range, device)
 }
 
@@ -3241,7 +3300,9 @@ fn estimate_deepseek41_profile(
         total_layers == metadata.num_layers,
         "DeepSeek V4.1 profile requires all 40 layers"
     );
-    let source = if crate::gsq_coder::is_entry(path) {
+    let source = if crate::deepseek41_1214::is_entry(path) {
+        RawGgufSource::open_1214_q2ks(path)?
+    } else if crate::gsq_coder::is_entry(path) {
         RawGgufSource::open_coder(path)?
     } else {
         RawGgufSource::new(std::fs::File::open(path)?)?
@@ -3257,6 +3318,7 @@ fn deepseek41_memory_profile(
     device: &Device,
 ) -> Result<StageMemoryProfile> {
     validate_layer_count(metadata.num_layers, "DeepSeek V4.1 profile layers")?;
+    let expert_cache_bytes = deepseek4_gguf::deepseek41_expert_cache_budget(device);
     let mut profile = StageMemoryProfile {
         model_id: model_id.into(),
         total_layers: metadata.num_layers,
@@ -3272,11 +3334,11 @@ fn deepseek41_memory_profile(
         tail_embedding_cpu_bytes: Some(0),
         head_embedding_cpu_transient_bytes: Some(0),
         tail_embedding_cpu_transient_bytes: Some(0),
-        common_gpu_bytes: DEEPSEEK41_EXPERT_CACHE_BYTES,
+        common_gpu_bytes: expert_cache_bytes,
         // Source header ownership and independent graph/cache host objects are
         // separate. This bounded allowance never includes disk weight payloads.
         common_cpu_bytes: deepseek41_header_memory_bytes(content)
-            + crate::architectures::deepseek41::experts::DEEPSEEK41_MODEL_HOST_BYTES,
+            + crate::architectures::deepseek41::experts::model_host_bytes(expert_cache_bytes),
         common_cpu_transient_bytes: deepseek4_gguf::MAX_SOURCE_READ_BYTES as u64,
         ..Default::default()
     };
@@ -4684,7 +4746,9 @@ pub fn estimate_stage_memory_profile(
     if architecture == "deepseek41" {
         anyhow::ensure!(
             shard_paths.len() == 1
-                || (shard_paths.len() == 6 && crate::gsq_coder::is_entry(&shard_paths[0])),
+                || (shard_paths.len() == 6
+                    && (crate::gsq_coder::is_entry(&shard_paths[0])
+                        || crate::deepseek41_1214::is_entry(&shard_paths[0]))),
             "DeepSeek V4.1 split GGUF is unsupported"
         );
         return estimate_deepseek41_profile(
@@ -5269,10 +5333,12 @@ fn deepseek4_tensor_memory_accounting(
     use deepseek4_gguf::DeepSeek4DType;
 
     let raw_bytes = info.byte_len()? as u64;
+    let hc_q8_dense =
+        info.dtype == DeepSeek4DType::Q8_0 && name.contains(".hc_") && name.ends_with("_fn.weight");
     let dense = matches!(
         info.dtype,
         DeepSeek4DType::F32 | DeepSeek4DType::F16 | DeepSeek4DType::BF16 | DeepSeek4DType::I32
-    );
+    ) || hc_q8_dense;
     let f32_bytes = if dense {
         dequantized_f32_bytes(info.element_count()?)
     } else {
@@ -10580,6 +10646,43 @@ mod maya_identity_cpu_tests {
             "prepared CPU fixture: one full pass/{} bytes, two warm hits/0 full bytes",
             bytes.len()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_native_source_disk_fingerprint_matches_file_and_never_reopens_path() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (file_a, _, bytes_a) = fixture()?;
+        let sha_a: [u8; 32] = Sha256::digest(&bytes_a).into();
+        let dir = tempfile::tempdir()?;
+        let launch = dir.path().join("launch.gguf");
+        let replacement = dir.path().join("replacement.gguf");
+        symlink(file_a.path(), &launch)?;
+
+        let expected_fp =
+            crate::disk_kv_cache::file_fingerprint(file_a.path()).expect("file fingerprint");
+        let prepared = PreparedNativeSource::from_source(Arc::new(verified_source(
+            File::open(&launch)?,
+            bytes_a.len() as u64,
+            &sha_a,
+        )?))?;
+        assert_eq!(prepared.disk_fingerprint()?, expected_fp);
+
+        // Replacing the launch symlink must not affect `disk_fingerprint()`,
+        // which reads strictly from the retained verified file descriptor.
+        std::fs::write(&replacement, b"different contents at launch path")?;
+        std::fs::remove_file(&launch)?;
+        symlink(&replacement, &launch)?;
+        assert_eq!(prepared.disk_fingerprint()?, expected_fp);
+
+        // Unverified PreparedNativeSource must fail closed.
+        let unverified = Arc::new(RawGgufSource::new(File::open(file_a.path())?)?);
+        let forged = PreparedNativeSource {
+            metadata: parse_gguf_metadata(&unverified.content().metadata)?,
+            source: unverified,
+        };
+        assert!(forged.disk_fingerprint().is_err());
         Ok(())
     }
 }

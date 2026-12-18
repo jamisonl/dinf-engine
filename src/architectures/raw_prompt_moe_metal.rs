@@ -310,8 +310,12 @@ kernel void dinf_sorted_gather_half_f16(
   const uint row = (flat % p.top_k) % p.input_rows;
   device const half *src = input + (ulong(token) * p.input_rows + row) * p.width + k;
   device half *dst = out + ulong(gid.y) * p.width + k;
-  *(device packed_half4 *)dst = *(device const packed_half4 *)src;
-  *(device packed_half4 *)(dst + 4) = *(device const packed_half4 *)(src + 4);
+  if (((ulong(src) | ulong(dst)) & 15ul) == 0ul) {
+    *(device uint4 *)dst = *(device const uint4 *)src;
+  } else {
+    *(device packed_half4 *)dst = *(device const packed_half4 *)src;
+    *(device packed_half4 *)(dst + 4) = *(device const packed_half4 *)(src + 4);
+  }
 }
 
 // out[token] = sum over its routes, in route order, of weight * sorted row.
@@ -334,8 +338,9 @@ kernel void dinf_sorted_route_sum(
     if (row != 0xffffffffu) {
       const float w = weights[flat];
       device const bfloat *src = routes + ulong(row) * hidden + column;
-      sum0 += float4(*(device const bfloat4 *)src) * w;
-      sum1 += float4(*(device const bfloat4 *)(src + 4)) * w;
+      const uint4 q = *(device const uint4 *)src;
+      sum0 = fma(float4(as_type<bfloat4>(q.xy)), float4(w), sum0);
+      sum1 = fma(float4(as_type<bfloat4>(q.zw)), float4(w), sum1);
     }
   }
   device float *dst = out + ulong(gid.y) * hidden + column;
@@ -444,7 +449,9 @@ fn tile_source(pair: bool, geometry: Geometry) -> String {
     let mat_n = matrices * rows;
     let threads = simdgroups * 32;
     let (mut declare, mut run, mut finish) = (String::new(), String::new(), String::new());
-    finish.push_str("    threadgroup float *s_out = (threadgroup float *)shared;\n");
+    if pair {
+        finish.push_str("    threadgroup float *s_out = (threadgroup float *)shared;\n");
+    }
     for (s, (size, first)) in geometry.runs().into_iter().enumerate() {
         let op = if size == sub { "matmul" } else { "matmul_tail" };
         write!(
@@ -494,21 +501,11 @@ fn tile_source(pair: bool, geometry: Geometry) -> String {
             write!(
                 finish,
                 "    if (int(tile.valid) > {first}) {{\n        \
-                 auto s_tensor = tensor(s_out, dextents<int32_t, 2>(mat_n, {size}));\n        \
-                 acc{s}.store(s_tensor);\n        \
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n        \
-                 const int valid_run = min(int(tile.valid) - {first}, {size});\n        \
-                 const int vecs = tile_n / 4;\n        \
-                 const int total_vec = valid_run * vecs;\n        \
-                 for (int idx = int(tid); idx < total_vec; idx += {threads}) {{\n            \
-                 const int r = (idx % vecs) * 4;\n            \
-                 const int route_in_run = idx / vecs;\n            \
-                 const int row = row_start + r;\n            \
-                 if (row + 3 < matrix_rows) {{\n                \
-                 const float4 v = *(threadgroup const float4 *)(s_out + route_in_run * mat_n + r) * scale;\n                \
-                 *(device bfloat4 *)(output + (ulong(tile.base) + {first} + route_in_run) * matrix_rows + row) = bfloat4(v);\n            \
-                 }}\n        }}\n        \
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n    }}\n"
+                 auto out_bf = {op}.get_destination_cooperative_tensor<\n            \
+                 decltype(input_tensor), decltype(tile0), bfloat>();\n        \
+                 FOR_UNROLL (ushort i = 0; i < acc{s}.get_capacity(); ++i) {{\n            \
+                 out_bf[i] = bfloat(acc{s}[i] * scale);\n        }}\n        \
+                 out_bf.store(out_tensor.slice(row_start, {first}));\n    }}\n"
             )
             .unwrap();
         }
@@ -529,7 +526,14 @@ fn tile_source(pair: bool, geometry: Geometry) -> String {
     let per_thread = matrices * rows * (k / 16) / (simdgroups * 32);
     let paired = u8::from(per_thread.is_multiple_of(2) && (k / 16).is_multiple_of(2));
     let output_type = if pair { "half" } else { "bfloat" };
-    let output_tensor = "";
+    let output_tensor = if pair {
+        ""
+    } else {
+        "    auto out_tensor = tensor(\n        \
+             output + ulong(tile.base) * matrix_rows,\n        \
+             dextents<int32_t, 2>(matrix_rows, int(tile.valid)),\n        \
+             array<int, 2>({1, matrix_rows}));\n"
+    };
     format!(
         r#"
 kernel void {name}(
@@ -1114,7 +1118,11 @@ pub(crate) fn forward(
             if let Some((scales, offset)) = scales {
                 encoder.set_input_buffer(6, Some(scales), *offset);
             }
-            let epilogue_bytes = geometry.sub * (if pair { 2 } else { 1 } * geometry.rows) * 4;
+            let epilogue_bytes = if pair {
+                geometry.sub * (2 * geometry.rows) * 4
+            } else {
+                0
+            };
             encoder.set_threadgroup_memory_length(
                 0,
                 (chunks * 32).max(epilogue_bytes).next_multiple_of(16),
